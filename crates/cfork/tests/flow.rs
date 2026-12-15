@@ -159,6 +159,21 @@ fn presence_and_messages() {
     assert!(p.fails(&["tell", "nobody", "x"]).contains("there are:"));
 }
 
+/// The new one was taken for a change of the old one, and that clashed with the deletion.
+#[test]
+fn who_deletes_a_file_can_make_it_again() {
+    let p = shop();
+    let mut a = p.agent("First");
+    a.bash("cat > scratch.ts <<'E'\nimport a;\nuse(1);\nend;\nE");
+    a.read("scratch.ts");
+    a.bash("rm -f scratch.ts");
+    let new = "import a;\nuse(2);\nend;\n";
+    assert!(!a.bash(&format!("cat > scratch.ts <<'E'\n{new}E")).contains("clash"));
+    assert_eq!(p.file("scratch.ts"), new);
+    let status = p.cfork(&["status"]);
+    assert!(!status.contains("clash"), "{status}");
+}
+
 /// Agents waited for a build that failed only at somebody else's half-finished lines.
 #[test]
 fn a_build_that_others_break_need_not_stop_anybody() {

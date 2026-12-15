@@ -649,6 +649,14 @@ impl Core {
         if bytes.len() > 1 << 20 || kinds::is_lock(path) {
             return merged;
         }
+        let of = |p: &Id| self.model.edit(*p).is_some() && self.model.path_of_edit(*p) == path;
+        if !self.model.files(&merged).contains_key(path)
+            && let Some(last) = (1..=through).rev().find(of)
+            && self.model.edit(last).is_some_and(|(e, _)| e.by == source.actor)
+        {
+            // Whoever deleted it makes a new one, also if that is much like the old one.
+            return merged;
+        }
         let versions = self.model.versions_at(path, 8, through);
         if versions.iter().any(|(_, text)| text == bytes) {
             return merged;
