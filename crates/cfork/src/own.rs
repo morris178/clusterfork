@@ -140,8 +140,9 @@ pub fn clear(repo: &Repo, app: &Path, own: &[String]) -> Result<()> {
 }
 
 /// Copies the project's ignored files to a new served directory, but for the server's own.
-/// Returns the `.env` files among them.
-pub fn ignored(repo: &Repo, app: &Path, own: &[String]) -> Result<Vec<String>> {
+/// Returns the `.env` files among them. Where programs are built, what the person has built stays out,
+/// and a file that is there already keeps its time, or `make` would go by the wrong ones.
+pub fn ignored(repo: &Repo, app: &Path, own: &[String], builds: bool) -> Result<Vec<String>> {
     let mut settings = vec![];
     let mut rules = Ignores::new(&repo.root, &repo.git);
     let tracked = repo.tracked()?;
@@ -160,14 +161,20 @@ pub fn ignored(repo: &Repo, app: &Path, own: &[String]) -> Result<Vec<String>> {
             }
             let kind = entry.file_type()?;
             if kind.is_dir() {
-                if !entry.path().join("CACHEDIR.TAG").exists()
-                    && !entry.path().join(".git").exists()
-                {
+                let has = |name: &str| entry.path().join(name).exists();
+                let built = has("CMakeCache.txt") || has("build.ninja") || name == ".build";
+                if !has("CACHEDIR.TAG") && !has(".git") && !(builds && built) {
                     todo.push(path);
                 }
             } else if kind.is_file() && rules.ignored(s, false) && !tracked.contains(s) {
+                if builds && is_built(&entry.path()) {
+                    continue;
+                }
+                let (from, to) = (entry.path(), app.join(&path));
                 fs::create_dir_all(app.join(&parent))?;
-                copy(&entry.path(), &app.join(&path))?;
+                if !builds || !same(&from, &to) {
+                    copy(&from, &to)?;
+                }
                 if name.to_string_lossy().starts_with(".env") {
                     settings.push(s.into());
                 }
@@ -175,6 +182,20 @@ pub fn ignored(repo: &Repo, app: &Path, own: &[String]) -> Result<Vec<String>> {
         }
     }
     Ok(settings)
+}
+
+/// What a compiler or a linker has made. The one here makes its own.
+fn is_built(path: &Path) -> bool {
+    let end = path.extension().and_then(|e| e.to_str()).unwrap_or_default();
+    let mut start = [0; 4];
+    let read = fs::File::open(path).and_then(|mut f| f.read_exact(&mut start));
+    matches!(end, "o" | "obj" | "a" | "so" | "dylib" | "d")
+        || read.is_ok() && matches!(&start, b"\x7fELF" | [0xce | 0xcf, 0xfa, 0xed, 0xfe])
+}
+
+fn same(a: &Path, b: &Path) -> bool {
+    let size = |p: &Path| p.metadata().map(|m| m.len()).ok();
+    size(a) == size(b) && matches!((fs::read(a), fs::read(b)), (Ok(a), Ok(b)) if a == b)
 }
 
 /// Gives the directory its own data: what an earlier run left, or a copy of the project's.

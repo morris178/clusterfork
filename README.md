@@ -27,7 +27,14 @@ cfork init       # hooks for Claude Code, and a short note for agents
 claude           # in as many terminals as you dare
 ```
 
-You need Linux, Git, a recent stable Rust and a C compiler. It isn't on crates.io. Nobody has tried it on macOS. On Windows itself it won't build. WSL 2 should do, but nobody has tried that either; keep the project in the Linux file system, not under `/mnt/c`.
+No Rust at hand? **From the first release on** there will be ready-made programs for Linux on x86_64 and aarch64, which need nothing but Git:
+
+```sh
+curl -L https://github.com/morris178/clusterfork/releases/latest/download/cfork-linux-$(uname -m).tar.gz | tar xz
+install -D cfork-linux-*/cfork ~/.local/bin/cfork    # or wherever your PATH leads
+```
+
+To build it, you need Linux, Git, a recent stable Rust and a C compiler. It isn't on crates.io. Nobody has tried it on macOS. On Windows itself it won't build. WSL 2 should do, but nobody has tried that either; keep the project in the Linux file system, not under `/mnt/c`.
 
 It works best with Claude Code, because that has hooks. `cfork init --t3` is for T3 Code. `cfork init --mcp` offers tools for reading and editing to other agents; they can also keep their own, but then Clusterfork only sees what ends up on disk. Sessions that were already running have to be restarted once.
 

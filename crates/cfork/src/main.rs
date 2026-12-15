@@ -1,6 +1,7 @@
 //! Clusterfork: many coding agents in one worktree.
 
 mod agents;
+mod builds;
 mod client;
 mod codex;
 mod commands;
@@ -187,6 +188,8 @@ enum Cmd {
     },
     /// Check that log, folder and setup are sound
     Doctor,
+    /// Clear the builds and packages that are kept between runs
+    Clean,
     /// Leave an ordinary folder: stop, remove hooks, put the log aside
     Eject,
     /// Batches of changed files in a view, one JSON line each
@@ -375,21 +378,21 @@ fn run(cli: Cli) -> Result<ExitCode> {
             } else {
                 command
             };
-            let args = json!({ "branch": branch, "without": without });
+            let mut args = json!({ "branch": branch, "without": without });
             let copy = ask("copy", args.clone());
             let copy = if known { copy } else { copy.context(dashes) }?.data;
-            let dir = PathBuf::from(copy["dir"].as_str().context("no directory")?);
             // Before the files are changed, which may be under somebody's running build.
-            let by = copy["by"].as_str().unwrap_or_default();
-            let _held = landing::hold(&dir, by, command.last().expect("not empty"))?;
+            let held = landing::hold(&repo, &copy, command.last().expect("not empty"))?;
+            let dir = &held.path;
+            args["dir"] = dir.to_str().context("a path that is not text")?.into();
             let r = ask("check_prepare", args)?;
             eprintln!(
                 "cfork: running on {} in {}",
                 r.data["view"].as_str().unwrap_or_default(),
                 dir.display()
             );
-            give_modules(&repo, &dir);
-            let status = landing::run_in(&dir, Command::new(&command[0]).args(&command[1..]));
+            give_modules(&repo, dir);
+            let status = landing::run_in(dir, Command::new(&command[0]).args(&command[1..]));
             return Ok(code(status.with_context(|| command[0].clone())?));
         }
         Cmd::Land { waited: Some(branch), .. } => {
@@ -454,6 +457,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             print(&if json { serde_json::to_string_pretty(&r.data)? } else { r.text });
         }
         Cmd::Doctor => return doctor(&repo),
+        Cmd::Clean => print(&builds::clean(&repo)?),
         Cmd::Eject => eject(&repo)?,
         Cmd::Watch { view } => {
             client::follow(&repo, json!({ "view": view }), |line| {
@@ -475,7 +479,6 @@ fn code(status: std::process::ExitStatus) -> ExitCode {
 fn land(repo: &Repo, mut args: Value, test: Option<String>) -> Result<String> {
     let ask = |name: &str, args: Value| client::ask(repo, name, args);
     let waited = args["waited"].is_string();
-    args["export"] = test.is_some().into();
     let mut held = None;
     let mut tries = 0;
     loop {
@@ -483,13 +486,14 @@ fn land(repo: &Repo, mut args: Value, test: Option<String>) -> Result<String> {
             let mut which = args.clone();
             which["land"] = true.into();
             let copy = ask("copy", which)?.data;
-            let dir = Path::new(copy["dir"].as_str().context("no directory")?);
-            held = Some(landing::hold(dir, copy["by"].as_str().unwrap_or_default(), test)?);
+            let copy = landing::hold(repo, &copy, test)?;
+            args["dir"] = copy.path.to_str().context("a path that is not text")?.into();
+            held = Some(copy);
         }
         let plan = ask("land_prepare", args.clone())?.data;
-        if let Some(test) = &test {
-            let dir = PathBuf::from(plan["dir"].as_str().context("no directory")?);
-            give_modules(repo, &dir);
+        if let (Some(test), Some(copy)) = (&test, &held) {
+            let dir = &copy.path;
+            give_modules(repo, dir);
             eprintln!("cfork: testing exactly what will be committed: {test}");
             let mut command = Command::new("sh");
             command.arg("-c").arg(test);
@@ -499,7 +503,7 @@ fn land(repo: &Repo, mut args: Value, test: Option<String>) -> Result<String> {
                 let file = std::fs::File::create(log)?;
                 command.stdout(file.try_clone()?).stderr(file);
             }
-            if !landing::run_in(&dir, &mut command)?.success() {
+            if !landing::run_in(dir, &mut command)?.success() {
                 bail!(
                     "not landed: `{test}` failed on the tree to be committed, in {}{}",
                     dir.display(),
@@ -580,6 +584,10 @@ fn doctor(repo: &Repo) -> Result<ExitCode> {
             Ok(r) => {
                 bad |= r.text.contains("BAD");
                 print(&r.text);
+                match builds::describe(repo) {
+                    Ok(text) => print(&format!("note  {text}")),
+                    Err(e) => print(&format!("note  {e:#}")),
+                }
             }
             Err(e) => {
                 bad = true;

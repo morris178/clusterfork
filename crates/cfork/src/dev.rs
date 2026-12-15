@@ -1,6 +1,7 @@
 //! Live directories. The daemon supplies immutable batches and takes notes.
 //! Everything slow (installs, gates, retries and child I/O) runs in the CLI.
 use crate::agents::Item;
+use crate::builds::{self, Kept, Kind};
 use crate::core::{Core, UNATTRIBUTED, ViewName};
 use crate::health::{Health, Server, Trouble};
 use crate::packages::{self, Install, manifest};
@@ -37,9 +38,9 @@ pub struct Args {
     /// Shell command for last-good. Defaults to cfork.gate or a project parser
     #[arg(long)]
     gate: Option<String>,
-    /// Maximum seconds per gate
-    #[arg(long, default_value_t = 5)]
-    timeout: u64,
+    /// Maximum seconds per gate. Default: 5, and 600 where it compiles
+    #[arg(long)]
+    timeout: Option<u64>,
     /// Minimum milliseconds between publications
     #[arg(long, default_value_t = 250)]
     interval: u64,
@@ -427,14 +428,27 @@ pub fn check_unless(cmd: &mut Command, limit: Duration, off: &AtomicBool) -> Res
                 return Ok(());
             }
             use std::os::unix::fs::FileExt;
-            let mut buf = [0; 1024];
+            let mut buf = vec![0; 1 << 18];
             let n = output.read_at(&mut buf, 0)?;
-            bail!("{status} {}", String::from_utf8_lossy(&buf[..n]).trim());
+            bail!("{status} {}", first_error(&String::from_utf8_lossy(&buf[..n])));
         }
         ensure!(start.elapsed() < limit, "timed out after {}s", limit.as_secs());
         ensure!(!STOP.load(Ordering::Relaxed) && !off.load(Ordering::Relaxed), "interrupted");
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+/// The beginning of what a check said, or of its first error: compilers may say a lot before.
+fn first_error(text: &str) -> &str {
+    let mut at = 0;
+    let found = text.split_inclusive('\n').find_map(|line| {
+        let from = at;
+        at += line.len();
+        (line.starts_with("error") || line.contains(": error") || line.contains(": fatal error"))
+            .then_some(from)
+    });
+    let text = text[found.unwrap_or(0)..].trim();
+    &text[..text.floor_char_boundary(1024)]
 }
 
 pub fn changed(before: &Files, after: &Files) -> Names {
@@ -469,20 +483,31 @@ struct Folder {
     deps: Option<String>,
     install: Install,
     guard: Option<(notify::RecommendedWatcher, BTreeSet<PathBuf>)>,
+    /// Programs are built here. Their build may copy files of the view again and again, which
+    /// fails if the copies are read-only, and writes lockfiles.
+    builds: bool,
+    /// In a folder that is kept: which files of a view are in it, or were about to be.
+    listed: Option<Names>,
 }
 
+/// Beside a folder that is kept between runs.
+const LIST: &str = "files";
+
 impl Folder {
-    fn new(repo: &Repo, root: PathBuf, own: &[String]) -> Result<Self> {
+    fn new(repo: &Repo, root: PathBuf, own: &[String], builds: bool) -> Result<Self> {
         fs::create_dir_all(&root)?;
-        let settings = own::ignored(repo, &root, own)?;
+        let settings = own::ignored(repo, &root, own, builds)?;
         if root.ends_with("app") {
             own::settings(repo, &root, own, &settings)?;
         }
-        Ok(Self { root, files: Files::new(), deps: None, install: Install::default(), guard: None })
+        // What an earlier run left keeps its times if it is still the same, and goes if the view
+        // does not have it any more.
+        let before = listed(&root).unwrap_or_default();
+        Ok(Self::adopt(root, &before, None, builds))
     }
 
-    /// One that an earlier program has filled. Files of the view are read-only there.
-    fn adopt(root: PathBuf, paths: &Names, deps: Option<String>) -> Self {
+    /// One that an earlier program has filled.
+    fn adopt(root: PathBuf, paths: &Names, deps: Option<String>, builds: bool) -> Self {
         let mut files = Files::new();
         for p in paths {
             let at = root.join(p);
@@ -490,7 +515,21 @@ impl Folder {
                 files.insert(p.clone(), Arc::new((bytes, m.permissions().mode() & 0o111 != 0)));
             }
         }
-        Self { root, files, deps, install: Install::default(), guard: None }
+        let listed = listed(&root);
+        Self { root, files, deps, install: Install::default(), guard: None, builds, listed }
+    }
+
+    /// Before they are written, so that none is forgotten after a crash.
+    fn list(&mut self, paths: &Names) -> Result<()> {
+        let Some(listed) = self.listed.as_mut().filter(|l| !paths.is_subset(l)) else {
+            return Ok(());
+        };
+        *listed = self.files.keys().chain(paths).cloned().collect();
+        let beside = self.root.parent().context("missing parent")?;
+        let mut new = tempfile::NamedTempFile::new_in(beside)?;
+        serde_json::to_writer(&mut new, listed)?;
+        new.persist(beside.join(LIST))?;
+        Ok(())
     }
 
     /// Gives it the packages these files ask for. `false` if they are still being installed, which
@@ -545,13 +584,21 @@ impl Folder {
         Ok(())
     }
 
+    fn mode(&self, exec: bool) -> u32 {
+        let mode = if exec { 0o555 } else { 0o444 };
+        if self.builds { mode | 0o200 } else { mode }
+    }
+
     fn verify(&mut self, path: &Path) -> Result<()> {
         let Some(p) = path.strip_prefix(&self.root).ok().and_then(Path::to_str) else {
             return Ok(());
         };
         let Some(state) = self.files.get(p) else { return Ok(()) };
+        if self.builds && kinds::is_lock(p) {
+            return Ok(());
+        }
         destination(&self.root, p)?;
-        let mode = if state.1 { 0o555 } else { 0o444 };
+        let mode = self.mode(state.1);
         if path
             .symlink_metadata()
             .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o777 == mode)
@@ -564,6 +611,7 @@ impl Folder {
     }
 
     fn apply(&mut self, next: &Files, paths: &Names) -> Result<()> {
+        self.list(paths)?;
         for path in paths.iter().filter(|p| !next.contains_key(*p)) {
             let dest = destination(&self.root, path)?;
             match fs::remove_file(&dest) {
@@ -588,16 +636,17 @@ impl Folder {
             // Stage outside the watched tree, on the same filesystem.
             let mut tmp = tempfile::NamedTempFile::new_in(self.root.parent().unwrap())?;
             tmp.write_all(&file.0)?;
-            tmp.as_file().set_permissions(fs::Permissions::from_mode(if file.1 {
-                0o555
-            } else {
-                0o444
-            }))?;
+            tmp.as_file().set_permissions(fs::Permissions::from_mode(self.mode(file.1)))?;
             tmp.persist(&dest).with_context(|| format!("publishing {path}"))?;
             self.files.insert(path.clone(), file.clone());
         }
         self.watch(paths)
     }
+}
+
+fn listed(root: &Path) -> Option<Names> {
+    let text = fs::read(root.parent()?.join(LIST)).ok()?;
+    Some(serde_json::from_slice(&text).unwrap_or_default())
 }
 
 // ---- last-good ----
@@ -615,26 +664,127 @@ fn js_config(p: &str) -> bool {
     matches!(p.rsplit('/').next(), Some("tsconfig.json" | "jsconfig.json"))
 }
 
+/// How long one check may take that only reads files, and one that compiles.
+const READING: Duration = Duration::from_secs(5);
+const COMPILING: Duration = Duration::from_secs(600);
+/// The first time everything is compiled, which is nobody's fault.
+const FROM_ZERO: Duration = Duration::from_secs(1800);
+/// Beside its folder: what has been compiled there.
+const BUILT: &str = "built";
+
 struct Gate {
     dir: Folder,
     command: Option<String>,
-    timeout: Duration,
+    timeout: Option<Duration>,
+    /// What has been compiled in this folder, so that only changes are left to do.
+    built: Names,
+    /// What does not compile here even without anybody's work.
+    off: BTreeSet<(Kind, String)>,
+    failed: Option<(Kind, String)>,
+    /// Keeps the folder for the next time, where something is compiled in it.
+    _kept: Option<Kept>,
 }
 
 impl Gate {
+    fn new(repo: &Repo, args: &Args, beside: &Path, view: &str, files: &Files) -> Result<Self> {
+        let command = args.gate.clone();
+        let command = command.or_else(|| repo.text(&["config", "cfork.gate"]).ok());
+        let command = command.filter(|s| !s.is_empty());
+        let candidate = beside.join("candidate");
+        let _ = fs::remove_dir_all(&candidate);
+        let projects = builds::projects(files);
+        let (root, kept) = if projects.is_empty() {
+            (candidate, None)
+        } else {
+            let kept = Kept::take(repo, builds::GATE, view, "a server's check", false)?;
+            let list = kept.path.with_file_name(LIST);
+            if !list.exists() {
+                fs::write(list, "[]")?;
+            }
+            (kept.path.clone(), Some(kept))
+        };
+        let built = fs::read_to_string(root.with_file_name(BUILT)).unwrap_or_default();
+        if command.is_none() {
+            let covered = |p: &String| {
+                projects.iter().any(|(k, dir)| builds::within(dir, p).is_some_and(|p| k.reads(p)))
+            };
+            let missed: BTreeSet<_> =
+                files.keys().filter(|p| !covered(p)).filter_map(|p| builds::compiled(p)).collect();
+            if !missed.is_empty() {
+                eprintln!(
+                    "cfork dev: last-good has no check of its own for the {} here and lets every \
+                     change of it through. Give it one: git config cfork.gate '<command>'",
+                    missed.into_iter().collect::<Vec<_>>().join(", ")
+                );
+            }
+        }
+        Ok(Self {
+            dir: Folder::new(repo, root, &[], kept.is_some())?,
+            command,
+            timeout: args.timeout.map(Duration::from_secs),
+            built: built.lines().map(String::from).collect(),
+            off: BTreeSet::new(),
+            failed: None,
+            _kept: kept,
+        })
+    }
+
     /// Whether it can test these files now. If not, it sees to that.
     fn ready(&mut self, repo: &Repo, files: &Files) -> bool {
         // What went wrong comes out in the test.
         !matches!(self.dir.packages(repo, files), Ok(false))
     }
 
-    fn test(&mut self, repo: &Repo, next: &Files, paths: &Names) -> Result<()> {
-        ensure!(self.dir.packages(repo, next)?, "its packages are still being installed");
-        self.dir.apply(next, &changed(&self.dir.files, next))?;
-        let root = &self.dir.root;
-        if let Some(script) = &self.command {
-            return check(Command::new("sh").args(["-c", script]).current_dir(root), self.timeout);
+    /// How long to look for a point in the past at which everything was fine.
+    fn patience(&self) -> Duration {
+        self.timeout.unwrap_or(if self._kept.is_some() { 12 * READING } else { READING })
+    }
+
+    /// Something that compiles `what`. The first time it may take as long as that takes.
+    fn compile(&mut self, what: &str, run: impl Fn(Duration) -> Result<()>) -> Result<()> {
+        if self.built.contains(what) {
+            return run(self.timeout.unwrap_or(COMPILING));
         }
+        eprintln!(
+            "cfork dev: last-good runs {what} here for the first time. That can take a while; \
+             what it builds is kept"
+        );
+        run(FROM_ZERO)?;
+        self.built.insert(what.into());
+        let all: Vec<_> = self.built.iter().map(String::as_str).collect();
+        Ok(fs::write(self.dir.root.with_file_name(BUILT), all.join("\n"))?)
+    }
+
+    fn test(&mut self, repo: &Repo, next: &Files, paths: &Names) -> Result<()> {
+        let done = self.test_all(repo, next, paths);
+        // Paths as in the project.
+        let root = format!("{}/", self.dir.root.display());
+        done.map_err(|e| match format!("{e:#}") {
+            text if text.contains(&root) => anyhow!("{}", text.replace(&root, "")),
+            _ => e,
+        })
+    }
+
+    fn test_all(&mut self, repo: &Repo, next: &Files, paths: &Names) -> Result<()> {
+        self.failed = None;
+        ensure!(self.dir.packages(repo, next)?, "its packages are still being installed");
+        // CMake looks for the files there are only when it is told to.
+        let moved = paths.iter().any(|p| self.dir.files.contains_key(p) != next.contains_key(p));
+        self.dir.apply(next, &changed(&self.dir.files, next))?;
+        let root = self.dir.root.clone();
+        let projects = builds::projects(next);
+        if let Some(script) = self.command.clone() {
+            let run = |limit| {
+                let mut command = Command::new("sh");
+                builds::environment(&mut command, &root);
+                check(command.args(["-c", &script]).current_dir(&root), limit)
+            };
+            if projects.is_empty() {
+                return run(self.timeout.unwrap_or(READING));
+            }
+            return self.compile(&format!("`{script}`"), run);
+        }
+        let limit = self.timeout.unwrap_or(READING);
         // Removing a target (including an imported asset) or changing
         // aliases can break imports in otherwise unchanged modules.
         let scan_all = paths.iter().any(|p| !next.contains_key(p) || js_config(p));
@@ -658,26 +808,97 @@ impl Gate {
                 Command::new("node")
                     .args(["--no-warnings", "--experimental-vm-modules", "-e", PARSE])
                     .arg(list.path())
-                    .current_dir(root),
-                self.timeout,
+                    .current_dir(&root),
+                limit,
             )?;
         }
         if !py.is_empty() {
             let ast = "import ast,sys; [ast.parse(open(p,'rb').read(),p) for p in sys.argv[1:]]";
             check(
-                Command::new("python3").args(["-c", ast]).args(py).current_dir(root),
-                self.timeout.saturating_sub(start.elapsed()),
+                Command::new("python3").args(["-c", ast]).args(py).current_dir(&root),
+                limit.saturating_sub(start.elapsed()),
             )?;
         }
-        if next.contains_key("Cargo.toml")
-            && paths.iter().any(|p| p.ends_with(".rs") || p.ends_with("Cargo.toml"))
-        {
-            check(
-                Command::new("cargo").args(["check", "--offline", "--quiet"]).current_dir(root),
-                self.timeout.saturating_sub(start.elapsed()),
-            )?;
+        for (kind, dir) in projects {
+            // A file of any kind may be compiled in, so its removal counts.
+            let touched = paths.iter().filter_map(|p| Some((p, builds::within(&dir, p)?)));
+            let mut touched =
+                touched.filter(|(p, inside)| kind.reads(inside) || !next.contains_key(*p));
+            let touched = touched.next().is_some();
+            let project = (kind, dir);
+            if !touched || self.off.contains(&project) {
+                continue;
+            }
+            if let Err(e) = self.build(kind, &project.1, moved) {
+                self.failed = Some(project);
+                return Err(e);
+            }
         }
         Ok(())
+    }
+
+    fn build(&mut self, kind: Kind, dir: &str, moved: bool) -> Result<()> {
+        let at = self.dir.root.join(dir);
+        let run = |program: &str, args: &[&str], more: &[(&str, &str)], limit| {
+            let mut command = Command::new(program);
+            builds::environment(&mut command, &at);
+            check(command.args(args).envs(more.iter().copied()).current_dir(&at), limit)
+        };
+        // Without the network first: it may be slow, and is not needed for most changes.
+        let offline = |first: Result<()>, sign: &str, again: &dyn Fn() -> Result<()>| match first {
+            Err(e) if e.to_string().contains(sign) => again(),
+            done => done,
+        };
+        let place = if dir.is_empty() { String::new() } else { format!(" in {dir}") };
+        match kind {
+            Kind::Rust => self.compile(&format!("`cargo check`{place}"), |limit| {
+                let args = ["check", "--quiet", "--offline"];
+                offline(run("cargo", &args, &[], limit), "--offline", &|| {
+                    run("cargo", &args[..2], &[], limit)
+                })
+            }),
+            Kind::Go => self.compile(&format!("`go build`{place}"), |limit| {
+                let args = ["build", "-o", "/dev/null", "./..."];
+                offline(run("go", &args, &[("GOPROXY", "off")], limit), "GOPROXY=off", &|| {
+                    run("go", &args, &[], limit)
+                })
+            }),
+            Kind::Cmake => {
+                let name = if dir.is_empty() { "cmake".into() } else { format!("cmake-{dir}") };
+                let to = self.dir.root.with_file_name(name);
+                let fresh = !to.join("CMakeCache.txt").exists();
+                let to = to.to_str().context("a path that is not text")?.to_string();
+                self.compile(&format!("`cmake --build`{place}"), |limit| {
+                    if fresh || moved {
+                        run("cmake", &["-S", ".", "-B", &to], &[], limit)?;
+                    }
+                    run("cmake", &["--build", &to, "--parallel"], &[], limit)
+                })
+            }
+            Kind::Make => {
+                self.compile(&format!("`make`{place}"), |limit| run("make", &[], &[], limit))
+            }
+            Kind::Swift => self.compile(&format!("`swift build`{place}"), |limit| {
+                run("swift", &["build"], &[], limit)
+            }),
+        }
+    }
+
+    /// Goes on without a check that fails although nobody has changed anything. It may lack a
+    /// tool or an option. Rust at the root has always had to pass.
+    fn give_up(&mut self, why: &str) -> bool {
+        let Some(project) = self.failed.take() else { return false };
+        if project == (Kind::Rust, String::new()) {
+            return false;
+        }
+        let place = if project.1.is_empty() { String::new() } else { format!(" in {}", project.1) };
+        eprintln!(
+            "cfork dev: last-good goes on without compiling the {:?} project{place}, because that \
+             fails even without anybody's work: {why}\nGive it a check that works: git config \
+             cfork.gate '<command>'",
+            project.0
+        );
+        self.off.insert(project)
     }
 }
 
@@ -811,10 +1032,19 @@ impl LastGood {
         while let Err(e) = gate.test(repo, &accepted, &accepted.keys().cloned().collect()) {
             ensure!(!STOP.load(Ordering::Relaxed), "interrupted");
             if history.log.is_empty() {
-                ensure!(running, "base failed last-good: {e:#}");
+                if gate.give_up(&format!("{e:#}")) {
+                    // Perhaps that was all there was to it.
+                    history.log.extend(tail.drain(..).rev());
+                    (accepted, projected) = (strict.clone(), None);
+                    continue;
+                }
+                ensure!(
+                    running,
+                    "base failed last-good: {e:#}\nIf that is the wrong check: --gate '<command>'"
+                );
                 break;
             }
-            let keep = if start.elapsed() >= gate.timeout { 0 } else { history.log.len() - 1 };
+            let keep = if start.elapsed() >= gate.patience() { 0 } else { history.log.len() - 1 };
             tail.extend(history.log.drain(keep..).rev());
             let (files, engine) = history.project()?;
             accepted = files;
@@ -887,7 +1117,9 @@ impl LastGood {
                 let others: Vec<&str> = history.held.keys().map(String::as_str).collect();
                 let others = others.join(", ");
                 let why = e.to_string();
-                let why = why.trim_start_matches("exit status: 1").trim();
+                let why = why.strip_prefix("exit status: ").map_or(&why[..], |w| {
+                    w.trim_start_matches(|c: char| c.is_ascii_digit()).trim()
+                });
                 let why = if why.is_empty() { "the check fails" } else { why };
                 eprintln!("cfork dev: last-good held {b}: {why}");
                 if fine {
@@ -1140,14 +1372,15 @@ fn server(
     Group::with_output(&mut cmd)
 }
 
-fn list(path: &Path) -> Result<()> {
+fn list(repo: &Repo) -> Result<()> {
     use rustix::fs::{FlockOperation, flock};
-    if !path.is_dir() {
-        return Ok(());
+    let mut all: Vec<_> =
+        builds::slots(repo, builds::DEV)?.iter().map(|s| s.join("lock")).collect();
+    if let Ok(dir) = fs::read_dir(repo.views().join(".dev")) {
+        all.extend(dir.flatten().map(|e| e.path().join("server")));
     }
-    for entry in fs::read_dir(path)? {
-        let dir = entry?.path();
-        let Ok(mut f) = fs::File::open(dir.join("server")) else { continue };
+    for entry in all {
+        let Ok(mut f) = fs::File::open(entry) else { continue };
         if flock(&f, FlockOperation::NonBlockingLockShared).is_ok() {
             continue;
         }
@@ -1201,7 +1434,7 @@ impl Live {
         let app = root.path.join("app");
         let mut folder = match before {
             Some(h) => {
-                let mut folder = Folder::adopt(app, &h.paths, h.deps.clone());
+                let mut folder = Folder::adopt(app, &h.paths, h.deps.clone(), false);
                 if h.keys != packages::KEYS && h.deps.is_some() {
                     // The same packages by another name. No reason to install them again.
                     folder.deps = Some(packages::key(&folder.files));
@@ -1209,7 +1442,7 @@ impl Live {
                 folder
             }
             None => {
-                let folder = Folder::new(repo, app, &root.own)?;
+                let folder = Folder::new(repo, app, &root.own, false)?;
                 own::give(repo, &folder.root, &root.own, args.fresh)?;
                 folder
             }
@@ -1217,18 +1450,9 @@ impl Live {
         let mut strict = Files::new();
         let mut good = None;
         if first.view == "last-good" {
-            let command = args
-                .gate
-                .clone()
-                .or_else(|| repo.text(&["config", "cfork.gate"]).ok())
-                .filter(|s| !s.is_empty());
-            let candidate = root.path.join("candidate");
-            let _ = fs::remove_dir_all(&candidate);
-            let gate = Gate {
-                dir: Folder::new(repo, candidate, &[])?,
-                command,
-                timeout: Duration::from_secs(args.timeout),
-            };
+            let mut files = Files::new();
+            update(&mut files, first.files.clone());
+            let gate = Gate::new(repo, args, &root.path, &first.view, &files)?;
             let (mut last, files) = LastGood::start(repo, gate, &mut first, before.is_some())?;
             last.told.extend(before.iter().flat_map(|h| h.told.iter().cloned()));
             (good, strict) = (Some(last), files);
@@ -1452,7 +1676,8 @@ impl Live {
 
 // ---- the process ----
 
-/// The server's directory: temporary, or kept for the data of its own in it.
+/// The server's directory: temporary, or kept for the data of its own in it or for what is built
+/// there.
 struct Root {
     repo: Repo,
     path: PathBuf,
@@ -1460,8 +1685,22 @@ struct Root {
 }
 
 impl Root {
-    fn new(repo: &Repo, home: &Path, name: &str, own: Vec<String>) -> Result<(Self, fs::File)> {
+    /// With `builds` what is built in there is kept for the next run.
+    fn new(
+        repo: &Repo,
+        home: &Path,
+        name: &str,
+        own: Vec<String>,
+        builds: bool,
+    ) -> Result<(Self, fs::File)> {
         use rustix::fs::{FlockOperation, flock};
+        if builds && own.is_empty() {
+            let mut kept = Kept::take(repo, builds::DEV, name, "", false)?;
+            let path = kept.path.parent().context("no parent")?.to_path_buf();
+            let root = Self { repo: repo.clone(), path, own };
+            root.keep()?;
+            return Ok((root, kept.lock.take().context("a server inside a server")?));
+        }
         let path = if own.is_empty() {
             tempfile::tempdir_in(home)?.keep()
         } else {
@@ -1492,8 +1731,25 @@ impl Root {
         }
         entry.set_len(0)?;
         let root = Self { repo: repo.clone(), path, own };
-        root.clear()?;
+        if !builds || !root.keeps() {
+            root.clear()?;
+        }
+        if builds {
+            fs::write(root.path.join(builds::DATA), serde_json::to_vec(&root.own)?)?;
+            root.keep()?;
+        }
         Ok((root, entry))
+    }
+
+    fn keeps(&self) -> bool {
+        self.path.join(LIST).exists()
+    }
+
+    fn keep(&self) -> Result<()> {
+        if !self.keeps() {
+            fs::write(self.path.join(LIST), "[]")?;
+        }
+        Ok(())
     }
 
     /// Takes away everything but the data. Also what was left after a crash.
@@ -1518,6 +1774,10 @@ impl Root {
 
 impl Drop for Root {
     fn drop(&mut self) {
+        if self.keeps() {
+            let _ = fs::remove_dir_all(self.path.join("candidate"));
+            return builds::done(&self.repo, &self.path.join("app"));
+        }
         let done = if self.own.is_empty() {
             fs::remove_dir_all(&self.path).map_err(Into::into)
         } else {
@@ -1611,7 +1871,7 @@ impl Running {
 pub fn run(repo: &Repo, here: &Path, args: Args) -> Result<ExitCode> {
     let home = repo.views().join(".dev");
     if args.list {
-        list(&home)?;
+        list(repo)?;
         return Ok(ExitCode::SUCCESS);
     }
     let view = args.view.as_deref().context("missing view")?;
@@ -1661,7 +1921,7 @@ pub fn run(repo: &Repo, here: &Path, args: Args) -> Result<ExitCode> {
             (root, running, live, h.troubles)
         }
         None => {
-            let (root, mut lock) = Root::new(repo, &home, &format!("{view}@{me}"), own)?;
+            let (root, mut lock) = Root::new(repo, &home, &format!("{view}@{me}"), own, false)?;
             let live = Live::start(repo, &root, &args, first, None)?;
             let socket = TcpListener::bind(("127.0.0.1", args.port.unwrap_or(0)))?;
             let port = socket.local_addr()?.port();

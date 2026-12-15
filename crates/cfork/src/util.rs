@@ -28,6 +28,15 @@ pub fn plural(n: usize, what: &str) -> String {
     format!("{n} {what}{}", if n == 1 { "" } else { "s" })
 }
 
+/// A size as people say it.
+pub fn bytes(n: u64) -> String {
+    match n as f64 / f64::from(1 << 20) {
+        mb if mb < 1.0 => "less than 1 MB".into(),
+        mb if mb < 1000.0 => format!("{mb:.0} MB"),
+        mb => format!("{:.1} GB", mb / 1024.0),
+    }
+}
+
 /// The beginning of a long sentence.
 pub fn short(text: &str) -> String {
     let short: String = text.chars().take(70).collect();

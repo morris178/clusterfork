@@ -69,14 +69,15 @@ Whole-folder Git commands by agents (`git stash`, `git reset --hard`, `git check
 | `cfork hide <branch\|e12>`, `cfork unhide …` | Take a branch or a single edit out of the folder, with what was built on it, and put it back. An agent whose branch is hidden goes on in a private copy. |
 | `cfork yield <e12>` | Settle a clash by keeping what is in the file |
 | `cfork try --hidden <name>` | Start a private attempt that others don't see |
-| `cfork check [merged\|mine\|<branch>] -- <command>` | Run a command on an exact copy of the folder, which is merged and the default, or of one branch with what it builds on. Also `--without <name>`. Without a command it runs `git config cfork.test`. Two checks of the same view take turns, and the second says whom it waits for. |
+| `cfork check [merged\|mine\|<branch>] -- <command>` | Run a command on an exact copy of the folder, which is merged and the default, or of one branch with what it builds on. Also `--without <name>`. Without a command it runs `git config cfork.test`. Two checks of the same view take turns, and the second says whom it waits for. What a compiler leaves there is [used again](#kept-builds) by the next check, also of another view. |
 | `cfork dev <view> [--own <path>] [--fresh] -- <command>`, `cfork dev --list` | Run a dev server on a view, if you like with data of its own, or list this project's servers |
 | `cfork land <branch> -m "…" [--test "…"]` | Commit a branch together with what it builds on. Your index and everybody else's work stay as they are. The test command runs on exactly the tree to be committed, with its own copy of `node_modules`; `git config cfork.test "pnpm build"` sets a default. |
 | `cfork land --dry-run` | Only say what the commit would contain: files, lines of others that come along and what of yours builds on them, what is left out, what stands in the way |
 | `cfork land --after <agent>` | Land by itself once that agent has landed, with the test if there is one. The asker gets a message with the result and may end its turn meanwhile. `--cancel` calls it off. |
 | `cfork land --all -m "…"` | Commit everything in the folder, tested like a branch. Refused while other agents with uncommitted work are in the middle of a turn, as their files may be half done; it names them and the files. `--unfinished` commits them as they are. |
 | `cfork report [--json] [--last MINUTES]` | How a run went: edits, refusals, clashes and how long they were open, notes and their size, repeated reads, time spent waiting for Clusterfork |
-| `cfork doctor` | Check the log, the folder and the setup |
+| `cfork doctor` | Check the log, the folder and the setup, and say how much disk the kept builds take |
+| `cfork clean` | Clear [kept builds](#kept-builds) and installed packages that are not in use |
 | `cfork stop` | Stop the daemon; the next command starts it again |
 | `cfork eject` | Stop, remove the hooks, move the log to `.git/cfork-ejected-…` |
 
@@ -132,11 +133,48 @@ cfork dev last-good --gate 'npm run typecheck' --timeout 8 -- npm run dev
 git config cfork.gate 'npm run typecheck'
 ```
 
-`--gate` takes precedence over the Git setting. The command runs through `sh -c` in the candidate directory. A nonzero exit or timeout holds that branch. The default timeout is five seconds. Each preview runs its own checks outside the daemon.
+`--gate` takes precedence over the Git setting. The command runs through `sh -c` in the candidate directory. A nonzero exit or timeout holds that branch. The default timeout is five seconds, and ten minutes in a project that is compiled. Each preview runs its own checks outside the daemon.
 
 By default the gate parses changed JavaScript and TypeScript with the project's Babel, esbuild or TypeScript parser, falling back to Node's module parser. It checks that static relative imports and re-exports resolve to files, including aliases in the nearest `tsconfig.json` or `jsconfig.json`. Deletions and alias changes trigger a check of all remaining modules. Use a project command for package resolution, dynamic imports, inherited aliases, framework templates or type checking.
 
-The default gate also checks Python syntax and plain JSON (skipping `tsconfig.json` and `jsconfig.json`), and runs `cargo check --offline` for Rust changes in a Cargo project. Other files pass through.
+The default gate also checks Python syntax and plain JSON (skipping `tsconfig.json` and `jsconfig.json`). Where something is compiled, it compiles what changed:
+
+| Project file | Check |
+|---|---|
+| `Cargo.toml` | `cargo check` |
+| `go.mod` | `go build ./...`, without keeping the program |
+| `CMakeLists.txt` | `cmake --build`, in a build directory of its own with CMake's defaults |
+| `Makefile` with C or C++ files | `make` |
+| `Package.swift` | `swift build` (never tried with a real Swift) |
+
+- The project file counts at the root, or else one directory below it, as in `src-tauri/`. A nested one deeper down is left alone.
+- Cargo and Go are run without the network first, and with it only if they say that something has to be fetched.
+- The first build in a new directory may take up to 30 minutes, also with a `--timeout`. Nobody's work is held for that. The result is [kept](#kept-builds), so the next start is quick.
+- If such a build fails without anybody's work, for example because a library or an option is missing, last-good says so and goes on without it. Only for a `Cargo.toml` at the root it refuses to start, as it always has.
+- For C, C++, Zig, Java and others without any of these files there is no check. It says so at the start; set `git config cfork.gate` for them.
+- While a change is compiled, the server goes on with what was good before. Other saves wait until that is done.
+
+Other files pass through.
+
+### Kept builds
+
+A compiler that starts from zero for every check is no fun. So `cfork check`, the tests of `cfork land`, the gate of last-good and programs that `cfork dev` builds keep their directories, with `target/`, `build/` and whatever else is made there. They are under `.builds` in the project's cache. Your own `target/` is never used or changed, also if `CARGO_TARGET_DIR` points all projects to one place.
+
+- Cargo, make and CMake go by absolute paths and file times. That is why the whole directory is kept, at the same path, and only files that differ from the last run are written.
+- Checks and landings share their directories, whatever the view. Going from one branch to another compiles the difference.
+- One user at a time. A second check of the same view waits. Another view gets a directory of its own if all are in use, and then that one starts from zero, once.
+- Together they may take 20 GB per project; `git config cfork.cache 40g` changes that. The ones used longest ago are cleared first, and everything that nobody has used for 30 days. A single one over the limit starts from zero the next time, and says so.
+- `cfork doctor` says how much there is, `cfork clean` clears what is not in use, installed packages included. Data of `--own` stays.
+
+Measured with Clusterfork's own tests, `cargo test --no-run` on a 6-core desktop:
+
+| | In the project folder | `cfork check` |
+|---|---|---|
+| From zero | 167 s | 168 s |
+| Again, nothing changed | 0.1 s | 0.2 to 0.3 s |
+| After a change in one file | 4.3 s | 2.6 s |
+| Then another branch, without that change | | 2.3 s |
+| The same as a landing's test, commit included | | 2.5 s |
 
 ### What goes into the directory
 

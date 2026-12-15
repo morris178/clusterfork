@@ -2,22 +2,21 @@
 //! wait for somebody else's.
 
 use crate::agents::{Agent, Item};
+use crate::builds::{self, Kept};
 use crate::commands::{Reply, say};
 use crate::core::{Core, UNATTRIBUTED};
 use crate::git_out::{FileNow, commit_tree, export, land_files, sync_index, write_tree};
 use crate::notes::ranges;
+use crate::repo::Repo;
 use crate::store::Entry;
 use crate::util::{self, plural};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use cfork_core::{At, Id, Target};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::File;
-use std::io::{Read, Seek, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::time::Duration;
 
 const EVERYBODY: &str = "everybody";
 
@@ -392,16 +391,15 @@ impl Core {
             message.push_str(&format!("Clusterfork-{trailer}: {other}\n"));
         }
         let commit = commit_tree(&self.repo, &tree, self.model.head.as_deref(), &message)?;
-        let dir = self.repo.views().join(format!("land-{branch}"));
-        if args["export"] == true {
-            export(&self.repo, &tree, &dir)?;
+        if args["dir"].is_string() {
+            export(&self.repo, &tree, &self.copy_given(args)?)?;
         }
         let paths: Vec<&String> = files.iter().map(|f| &f.0).collect();
         Ok(Reply {
             text: String::new(),
             data: json!({
                 "branch": branch, "commit": commit, "parent": self.model.head, "edits": set,
-                "dir": dir, "files": paths, "with": with, "along": plan.along, "left": plan.left, "hidden": plan.hidden,
+                "files": paths, "with": with, "along": plan.along, "left": plan.left, "hidden": plan.hidden,
                 "waited": args["waited"], "untested": args["untested"],
             }),
         })
@@ -777,9 +775,9 @@ impl Core {
 
     // ---- copies to run something in ----
 
-    /// Which directory a check or a landing uses, and who asks, so that two do not use it at once.
+    /// What a check or a landing runs on, and who asks, so that two do not use one copy at once.
     pub fn copy_named(&self, args: &Value, me: &str, by: &str) -> Result<Reply> {
-        let name = if args["land"] == true {
+        let view = if args["land"] == true {
             let name = match args["waited"].as_str() {
                 Some(branch) => branch.into(),
                 None if args["all"] == true => EVERYBODY.into(),
@@ -789,8 +787,14 @@ impl Core {
         } else {
             format!("check-{}", self.view_to_check(args, me)?.0)
         };
-        let dir = self.repo.views().join(name);
-        Ok(Reply { text: String::new(), data: json!({ "dir": dir, "by": by }) })
+        Ok(Reply { text: String::new(), data: json!({ "view": view, "by": by }) })
+    }
+
+    /// The copy that whoever asks has taken for this.
+    fn copy_given(&self, args: &Value) -> Result<PathBuf> {
+        let dir = PathBuf::from(args["dir"].as_str().context("no directory")?);
+        ensure!(builds::is_kept(&self.repo, &dir), "{} is not a copy of ours", dir.display());
+        Ok(dir)
     }
 
     fn view_to_check(&self, args: &Value, me: &str) -> Result<(String, At)> {
@@ -816,9 +820,8 @@ impl Core {
         let (name, at) = self.view_to_check(args, me)?;
         let files = land_files(&self.model, &self.repo, &self.model.landed_at(), &at)?;
         let tree = write_tree(&self.repo, self.model.head.as_deref(), &files)?;
-        let dir = self.repo.views().join(format!("check-{name}"));
-        export(&self.repo, &tree, &dir)?;
-        Ok(Reply { text: String::new(), data: json!({ "dir": dir, "view": name }) })
+        export(&self.repo, &tree, &self.copy_given(args)?)?;
+        Ok(Reply { text: String::new(), data: json!({ "view": name }) })
     }
 }
 
@@ -845,50 +848,17 @@ fn is_landing(pid: u32) -> bool {
 
 // ---- in the command's own process ----
 
-/// Keeps a copy for one command at a time. Whoever comes second waits and is told for whom.
-pub struct Held(#[allow(dead_code, reason = "held for its lock")] Option<File>);
-
-/// Set for what runs in a copy, which would wait for itself if it wanted the same one.
-const INSIDE: &str = "CFORK_COPY";
-
-pub fn hold(dir: &Path, by: &str, command: &str) -> Result<Held> {
-    use rustix::fs::{FlockOperation, flock};
-    if std::env::var_os(INSIDE).is_some_and(|d| d == dir.as_os_str()) {
-        return Ok(Held(None));
-    }
-    let mut path = dir.as_os_str().to_owned();
-    path.push(".lock");
-    if let Some(parent) = dir.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let mut file =
-        File::options().read(true).write(true).create(true).truncate(false).open(path)?;
-    let mut told = String::new();
-    loop {
-        match flock(&file, FlockOperation::NonBlockingLockExclusive) {
-            Ok(()) => break,
-            Err(rustix::io::Errno::WOULDBLOCK | rustix::io::Errno::INTR) => {}
-            Err(e) => return Err(e).context("waiting for the copy"),
-        }
-        let mut who = String::new();
-        file.rewind()?;
-        file.read_to_string(&mut who)?;
-        if !who.is_empty() && who != told {
-            eprintln!("cfork: waiting for {who}, in the same copy");
-            told = who;
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
+/// Takes a copy for one command. Whoever wants the same view waits and is told for whom.
+pub fn hold(repo: &Repo, copy: &Value, command: &str) -> Result<Kept> {
     let short: String = command.lines().next().unwrap_or_default().chars().take(80).collect();
-    file.set_len(0)?;
-    file.rewind()?;
-    write!(file, "{by}, who runs `{short}`")?;
-    Ok(Held(Some(file)))
+    let who = format!("{}, who runs `{short}`", copy["by"].as_str().unwrap_or_default());
+    Kept::take(repo, builds::RUN, copy["view"].as_str().context("no view")?, &who, true)
 }
 
 /// Runs something in a copy and says whether it went well.
 pub fn run_in(dir: &Path, command: &mut Command) -> Result<std::process::ExitStatus> {
-    Ok(command.current_dir(dir).env(INSIDE, dir).status()?)
+    builds::environment(command, dir);
+    Ok(command.current_dir(dir).status()?)
 }
 
 /// The last lines a test wrote, for a message.
