@@ -111,8 +111,25 @@ pub enum Hooks {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Codex {
+    pub program: String,
+    /// Where it keeps its sessions, if not in the usual place.
+    pub home: Option<String>,
+}
+
+/// The program an agent runs in, as far as it makes a difference here.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub enum Harness {
+    #[default]
+    Claude,
+    Codex,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Agent {
     pub key: String,
+    #[serde(default)]
+    pub harness: Harness,
     pub session: String,
     /// The harness's id of a subagent.
     pub sub: Option<String>,
@@ -134,6 +151,9 @@ pub struct Agent {
     /// T3 Code's thread and its command line tool.
     pub thread: Option<String>,
     pub t3: Option<String>,
+    /// For what `codex queue` needs.
+    #[serde(default)]
+    pub codex: Option<Codex>,
     pub last: i64,
     /// Finished its turn and waits for a prompt.
     pub idle: bool,
@@ -164,8 +184,12 @@ pub struct Agent {
 impl Agent {
     pub fn hook_warning(&self) -> Option<String> {
         (self.live() && self.sub.is_none() && matches!(self.hooks, Hooks::Missing)).then(|| format!(
-            "Warning for {}: no hook events from this session. Shell edits may be credited to the person. Restart the agent in this project with cfork hooks enabled.",
-            self.name
+            "Warning for {}: no hook events from this session. Shell edits may be credited to the person. {}",
+            self.name,
+            match self.harness {
+                Harness::Claude => "Restart the agent in this project with cfork hooks enabled.",
+                Harness::Codex => "Codex runs hooks once the user has trusted them: /hooks in Codex.",
+            }
         ))
     }
 

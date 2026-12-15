@@ -14,6 +14,8 @@ use std::time::{Duration, Instant};
 pub fn environment() -> Value {
     let names = [
         "CLAUDE_CODE_SESSION_ID",
+        "CODEX_SESSION_ID",
+        "CODEX_THREAD_ID",
         "CFORK_SESSION",
         "CFORK_BRANCH",
         "T3CODE_THREAD_ID",
@@ -125,13 +127,23 @@ fn dial(repo: &Repo) -> std::io::Result<UnixStream> {
     Ok(stream)
 }
 
+fn in_codex() -> bool {
+    std::env::var_os("CODEX_THREAD_ID").is_some()
+}
+
 pub fn running(repo: &Repo) -> bool {
     dial(repo).is_ok()
 }
 
 pub(crate) fn connect(repo: &Repo, until: Instant) -> Result<UnixStream> {
-    if let Ok(stream) = dial(repo) {
-        return Ok(stream);
+    match dial(repo) {
+        Ok(stream) => return Ok(stream),
+        // Another daemon could not be reached either.
+        Err(e) if e.kind() == ErrorKind::PermissionDenied && in_codex() => bail!(
+            "Codex's sandbox keeps this command from Clusterfork's daemon. Run the same command \
+             again with permission to run outside the sandbox."
+        ),
+        Err(_) => {}
     }
     if !repo.initialised() {
         bail!("Clusterfork is not set up in {}; run `cfork init`", repo.root.display());
@@ -158,6 +170,8 @@ pub fn start(repo: &Repo, create: bool, until: Instant) -> Result<UnixStream> {
         // Not the session that happens to start it: the daemon serves everybody.
         for var in [
             "CLAUDE_CODE_SESSION_ID",
+            "CODEX_SESSION_ID",
+            "CODEX_THREAD_ID",
             "T3CODE_THREAD_ID",
             "CFORK_BRANCH",
             "CFORK_SESSION",
@@ -203,21 +217,32 @@ pub const HOOK_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Never fails and never makes the harness wait long: whatever goes wrong, the edit is on disk
 /// and is found there.
-pub fn hook() {
+pub fn hook(codex: bool) {
     let mut input = String::new();
     if std::io::stdin().read_line(&mut input).is_err() {
         return;
     }
     let _ = std::io::Read::read_to_string(&mut std::io::stdin(), &mut input);
     let Ok(args) = serde_json::from_str::<Value>(&input) else { return };
-    let start =
-        std::env::var("CLAUDE_PROJECT_DIR").ok().or_else(|| args["cwd"].as_str().map(String::from));
+    // Codex may have been started by Claude Code, for another project.
+    let project = std::env::var("CLAUDE_PROJECT_DIR").ok().filter(|_| !codex);
+    let start = project.or_else(|| args["cwd"].as_str().map(String::from));
     let Some(repo) = start.and_then(|s| Repo::find(s.as_ref()).ok()) else { return };
     if !repo.initialised() {
         return;
     }
     let mut env = environment();
+    env["CFORK_HARNESS"] = if codex { "codex" } else { "claude" }.into();
     let event = args["hook_event_name"].as_str().unwrap_or_default();
+    if codex && event == "UserPromptSubmit" {
+        // The daemon may have another PATH, or none of the person's settings.
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let found = std::env::split_paths(&path).map(|d| d.join("codex")).find(|p| p.is_file());
+        if let Some(program) = found.as_ref().and_then(|p| p.to_str()) {
+            env["CFORK_CODEX"] = program.into();
+            env["CODEX_HOME"] = std::env::var("CODEX_HOME").unwrap_or_default().into();
+        }
+    }
     let waiting = repo.state().join("waiting");
     let name = format!("{:020}-{}.json", crate::util::now_ms(), std::process::id());
     if event == "UserPromptSubmit" {

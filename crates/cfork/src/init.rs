@@ -32,6 +32,16 @@ const HOOKS: &[(&str, Option<&str>)] = &[
     ("SubagentStop", None),
     ("SessionEnd", None),
 ];
+/// The same for Codex. It has no event for a group of calls, and none for a call that failed.
+const CODEX_HOOKS: &[(&str, Option<&str>)] = &[
+    ("SessionStart", None),
+    ("UserPromptSubmit", None),
+    ("PreToolUse", Some("^(Bash|apply_patch|mcp__.*)$")),
+    ("PostToolUse", Some("^(Bash|apply_patch|mcp__.*)$")),
+    ("Stop", None),
+    ("SubagentStop", None),
+    ("SessionEnd", None),
+];
 /// Commands an agent may run without asking.
 const ALLOWED: &[&str] = &["status", "why", "tell", "log", "diff", "yield"];
 
@@ -44,10 +54,54 @@ struct Touched {
     after: String,
 }
 
+/// Files that hold the path of cfork on this computer and stay out of Git.
+pub const OWN: &[&str] =
+    &[".claude/settings.local.json", ".codex/hooks.json", ".codex/rules/clusterfork.rules"];
+
 pub struct Options {
+    pub codex: bool,
     pub t3: bool,
     pub mcp: bool,
     pub instructions: bool,
+}
+
+/// What only the person can do: Codex runs nothing from a project that they have not looked at.
+pub const CODEX_TRUST: &str = "\
+Codex runs a project's hooks only after you have allowed them. Once, in this folder: start `codex`, \
+trust the folder if it asks, and at \"Hooks need review\" look at the hooks that call cfork and \
+trust them. Later, /hooks shows the same list. Without that, Codex agents get no notes and their \
+edits count as yours.";
+
+/// Whether somebody here works with Codex.
+pub fn codex_in_use(repo: &Repo) -> bool {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    repo.root.join(".codex").is_dir()
+        || std::env::split_paths(&path).any(|d| d.join("codex").is_file())
+}
+
+fn codex_rules() -> String {
+    let names: Vec<String> = ALLOWED.iter().map(|c| format!("\"{c}\"")).collect();
+    format!(
+        "# From `cfork init`: what agents may run without asking. It has to be outside the sandbox,\n\
+         # which would keep these commands from Clusterfork's daemon.\n\
+         prefix_rule(pattern = [\"cfork\", [{}]], decision = \"allow\")\n",
+        names.join(", ")
+    )
+}
+
+/// Adds our hooks after those that are there.
+fn add_hooks(all: &mut Value, hooks: &[(&str, Option<&str>)], handler: impl Fn(&str) -> Value) {
+    for (event, matcher) in hooks {
+        let mut entry = json!({ "hooks": [handler(event)] });
+        if let Some(m) = matcher {
+            entry["matcher"] = (*m).into();
+        }
+        let list = &mut all["hooks"][event];
+        if !list.is_array() {
+            *list = json!([]);
+        }
+        list.as_array_mut().expect("made one").push(entry);
+    }
 }
 
 fn record(repo: &Repo) -> PathBuf {
@@ -69,22 +123,29 @@ pub fn install(repo: &Repo, options: &Options) -> Result<Vec<String>> {
         me.into()
     };
 
+    // First, so that nobody takes these files for somebody's work.
+    let ours = OWN.iter().filter(|f| options.codex || !f.starts_with(".codex"));
+    let ours: String = ours
+        .filter(|f| repo.run(&["check-ignore", "-q", f]).is_err())
+        .map(|f| format!("/{f}\n"))
+        .collect();
+    if !ours.is_empty() {
+        let common = fs::read_to_string(repo.git.join("commondir"));
+        let common = common.map_or(repo.git.clone(), |to| repo.git.join(to.trim()));
+        change(&mut touched, &common.join("info/exclude"), |old| {
+            let gap = if old.is_empty() || old.ends_with('\n') { "" } else { "\n" };
+            Ok(format!("{old}{gap}{ours}"))
+        })?;
+    }
+
     let settings = root.join(".claude/settings.local.json");
     change(&mut touched, &settings, |old| {
         let mut all = parse(old, &settings)?;
-        for (event, matcher) in HOOKS {
-            let mut entry = json!({ "hooks": [
-                { "type": "command", "command": format!("{quoted} hook"), "timeout": 30 }
-            ]});
-            if let Some(m) = matcher {
-                entry["matcher"] = (*m).into();
-            }
-            let list = &mut all["hooks"][event];
-            if !list.is_array() {
-                *list = json!([]);
-            }
-            list.as_array_mut().expect("made one").push(entry);
-        }
+        add_hooks(
+            &mut all,
+            HOOKS,
+            |_| json!({ "type": "command", "command": format!("{quoted} hook"), "timeout": 30 }),
+        );
         let allow = &mut all["permissions"]["allow"];
         if !allow.is_array() {
             *allow = json!([]);
@@ -106,15 +167,34 @@ pub fn install(repo: &Repo, options: &Options) -> Result<Vec<String>> {
         }
         Ok(pretty(&all))
     })?;
-    said.push("hooks in .claude/settings.local.json".into());
+    said.push("hooks for Claude Code in .claude/settings.local.json".into());
 
-    if repo.run(&["check-ignore", "-q", ".claude/settings.local.json"]).is_err() {
-        let common = fs::read_to_string(repo.git.join("commondir"));
-        let common = common.map_or(repo.git.clone(), |to| repo.git.join(to.trim()));
-        change(&mut touched, &common.join("info/exclude"), |old| {
-            let gap = if old.is_empty() || old.ends_with('\n') { "" } else { "\n" };
-            Ok(format!("{old}{gap}/.claude/settings.local.json\n"))
+    if options.codex {
+        let path = root.join(".codex/hooks.json");
+        change(&mut touched, &path, |old| {
+            let mut all = parse(old, &path)?;
+            add_hooks(&mut all, CODEX_HOOKS, |event| {
+                // Codex gives the end of a session no more than 3 seconds.
+                let time = if event == "SessionEnd" { 3 } else { 30 };
+                let command = format!("{quoted} hook codex");
+                let mut hook = json!({ "type": "command", "command": command, "timeout": time });
+                if matches!(event, "UserPromptSubmit" | "PostToolUse") {
+                    // Longer notes than 2500 tokens would go to a file. Ours are cut already.
+                    hook["additionalContextLimit"] = 8000.into();
+                }
+                hook
+            });
+            Ok(pretty(&all))
         })?;
+        change(&mut touched, &root.join(".codex/rules/clusterfork.rules"), |_| Ok(codex_rules()))?;
+        said.push("hooks and rules for Codex in .codex".into());
+        if repo.run(&["ls-files", "--error-unmatch", ".codex/hooks.json"]).is_ok() {
+            said.push(
+                "note: .codex/hooks.json is in Git. What was added is for this computer only. \
+                 `cfork land` leaves it out; don't commit it yourself either."
+                    .into(),
+            );
+        }
     }
 
     if options.mcp {
@@ -128,7 +208,7 @@ pub fn install(repo: &Repo, options: &Options) -> Result<Vec<String>> {
     }
 
     if options.instructions {
-        for name in instruction_files(root) {
+        for name in instruction_files(root, options.codex) {
             change(&mut touched, &root.join(&name), |old| {
                 if old.split_once(START).is_some_and(|(_, rest)| rest.contains(END)) {
                     return Ok(old.to_owned());
@@ -161,14 +241,16 @@ pub fn install(repo: &Repo, options: &Options) -> Result<Vec<String>> {
     Ok(said)
 }
 
-/// CLAUDE.md and AGENTS.md as far as they exist, but each text once.
-fn instruction_files(root: &Path) -> Vec<String> {
+/// CLAUDE.md for Claude Code and AGENTS.md for Codex, and whichever else exists, but each text
+/// once: neither of them reads the other's file by itself.
+fn instruction_files(root: &Path, codex: bool) -> Vec<String> {
     let names = ["CLAUDE.md", "AGENTS.md"];
     let there: Vec<&str> = names.into_iter().filter(|n| root.join(n).is_file()).collect();
     let claude = fs::read_to_string(root.join("CLAUDE.md")).unwrap_or_default();
     let linked = fs::canonicalize(root.join("CLAUDE.md")).ok()
         == fs::canonicalize(root.join("AGENTS.md")).ok();
     match there[..] {
+        [] | ["CLAUDE.md"] if codex => vec!["CLAUDE.md".into(), "AGENTS.md".into()],
         [] => vec!["CLAUDE.md".into()],
         // Claude Code does not read AGENTS.md by itself.
         ["AGENTS.md"] => vec!["AGENTS.md".into(), "CLAUDE.md".into()],
@@ -229,9 +311,12 @@ pub fn uninstall(repo: &Repo) -> Result<Vec<String>> {
             Some(text) => fs::write(&t.path, text)?,
             None => {
                 fs::remove_file(&t.path)?;
-                // `.claude`, if it was ours alone.
-                if let Some(dir) = t.path.parent().filter(|d| *d != repo.root) {
-                    let _ = fs::remove_dir(dir);
+                // `.claude` and `.codex`, if they were ours alone.
+                let above = t.path.ancestors().skip(1).take_while(|d| *d != repo.root);
+                for dir in above.filter(|d| d.starts_with(&repo.root)) {
+                    if fs::remove_dir(dir).is_err() {
+                        break;
+                    }
                 }
             }
         }
@@ -246,7 +331,13 @@ pub fn uninstall(repo: &Repo) -> Result<Vec<String>> {
 fn take_out(now: &str, t: &Touched) -> Result<String> {
     let name = t.path.file_name().unwrap_or_default().to_string_lossy().to_string();
     if name == "exclude" {
-        return Ok(now.replacen("/.claude/settings.local.json\n", "", 1));
+        let before = t.before.as_deref().unwrap_or_default();
+        let ours = OWN.iter().map(|f| format!("/{f}\n"));
+        let ours = ours.filter(|l| t.after.contains(&l[..]) && !before.contains(&l[..]));
+        return Ok(ours.fold(now.into(), |text, l| text.replacen(&l, "", 1)));
+    }
+    if name.ends_with(".rules") {
+        return Ok(now.replacen(&t.after, "", 1));
     }
     if !name.ends_with(".json") {
         let Some((head, tail)) = now.split_once(START) else { return Ok(now.into()) };
@@ -263,6 +354,7 @@ fn take_out(now: &str, t: &Touched) -> Result<String> {
                 !e["hooks"].as_array().is_some_and(|h| {
                     h.iter().any(|h| {
                         h["command"].as_str().is_some_and(|c| {
+                            let c = c.strip_suffix(" codex").unwrap_or(c);
                             c.ends_with("cfork hook") || c.ends_with("cfork' hook")
                         })
                     })

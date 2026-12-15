@@ -534,7 +534,7 @@ fn a_dirty_start_loses_nothing() {
     std::fs::remove_file(p.root.join("gone.txt")).unwrap();
     p.git(&["add", "new.txt"]);
     let (before, staged) = (p.tree(), p.git(&["diff", "--cached"]));
-    p.cfork(&["init", "--no-instructions"]);
+    p.cfork(&["init", "--no-instructions", "--no-codex"]);
     let settings = p.file(".claude/settings.local.json");
     std::fs::remove_dir_all(p.root.join(".claude")).unwrap();
     assert_eq!(p.tree(), before);

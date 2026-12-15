@@ -220,6 +220,35 @@ pub fn merge3(base: &[u8], ours: &[u8], theirs: &[u8]) -> Option<Vec<u8>> {
     Some(out.join(&b'\n'))
 }
 
+/// The change from `base` to `new`, made to `now` even where that has other lines by now.
+pub fn impose(base: &[u8], new: &[u8], now: &[u8]) -> Vec<u8> {
+    let (b, n, o) = (lines(base), lines(new), lines(now));
+    let others = hunks(&b, &o);
+    let place = |at: usize, end: bool| {
+        let mut shift = 0;
+        for h in &others {
+            if at <= h.old.start {
+                break;
+            }
+            if at < h.old.end {
+                return if end { h.new.end } else { h.new.start };
+            }
+            shift = h.new.end as isize - h.old.end as isize;
+        }
+        at.saturating_add_signed(shift)
+    };
+    let mut out: Vec<&[u8]> = Vec::new();
+    let mut done = 0;
+    for h in hunks(&b, &n) {
+        let start = place(h.old.start, false).max(done);
+        out.extend(&o[done..start]);
+        out.extend(&n[h.new]);
+        done = place(h.old.end, true).max(start);
+    }
+    out.extend(&o[done..]);
+    out.join(&b'\n')
+}
+
 pub fn show(line: &[u8]) -> String {
     let text = String::from_utf8_lossy(line);
     let text = text.trim_end();

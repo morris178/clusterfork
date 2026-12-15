@@ -53,8 +53,10 @@ impl Ignores {
         let common = common.map_or(git.to_path_buf(), |to| git.join(to.trim()));
         exclude.add(common.join("info/exclude"));
         let mut local = GitignoreBuilder::new(root);
-        // Holds our own hooks; personal to each checkout.
-        let _ = local.add_line(None, "/.claude/settings.local.json");
+        // Hold our own hooks; personal to each checkout.
+        for file in crate::init::OWN {
+            let _ = local.add_line(None, &format!("/{file}"));
+        }
         let _ = local.add_line(None, "/.claude/worktrees/");
         // What nearly every `.gitignore` has, for projects that have none yet. Files that Git
         // tracks and those that a `.gitignore` asks for are not affected.

@@ -2,6 +2,7 @@
 
 mod agents;
 mod client;
+mod codex;
 mod commands;
 mod core;
 mod daemon;
@@ -21,6 +22,7 @@ mod names;
 mod notes;
 mod own;
 mod packages;
+mod patch;
 mod repo;
 mod shell;
 mod store;
@@ -54,6 +56,12 @@ enum Cmd {
         /// Also make T3 Code threads work in the project folder
         #[arg(long)]
         t3: bool,
+        /// Set up Codex even if it is not installed here
+        #[arg(long, conflicts_with = "no_codex")]
+        codex: bool,
+        /// Leave Codex out
+        #[arg(long)]
+        no_codex: bool,
         /// Also offer the tools over MCP, for harnesses without hooks
         #[arg(long)]
         mcp: bool,
@@ -189,7 +197,10 @@ enum Cmd {
     },
     /// Called by the harness
     #[command(hide = true)]
-    Hook,
+    Hook {
+        /// Which one calls, if not Claude Code
+        harness: Option<String>,
+    },
     /// Called by the harness
     #[command(hide = true)]
     Mcp,
@@ -223,8 +234,8 @@ fn print(text: &str) {
 }
 
 fn run(cli: Cli) -> Result<ExitCode> {
-    if matches!(cli.command, Cmd::Hook) {
-        client::hook();
+    if let Cmd::Hook { harness } = &cli.command {
+        client::hook(harness.as_deref() == Some("codex"));
         return Ok(ExitCode::SUCCESS);
     }
     if let Cmd::Daemon { root, create } = &cli.command {
@@ -259,14 +270,15 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 "Clusterfork is off here. The log is kept; `cfork init` goes on from it, `cfork eject` puts it aside.",
             );
         }
-        Cmd::Init { t3, mcp, no_instructions, .. } => {
+        Cmd::Init { t3, codex, no_codex, mcp, no_instructions, .. } => {
             let new = !repo.initialised();
             if new {
                 client::start(&repo, true, Instant::now() + Duration::from_secs(600))?;
             }
             // What changes now is our doing and nobody's work.
             ask("ping", json!({ "init": true }))?;
-            let options = init::Options { t3, mcp, instructions: !no_instructions };
+            let codex = codex || !no_codex && init::codex_in_use(&repo);
+            let options = init::Options { codex, t3, mcp, instructions: !no_instructions };
             let did = init::install(&repo, &options)?;
             ask("ping", json!({ "init": false }))?;
             print(&format!("{} is ready for several agents:", repo.root.display()));
@@ -284,6 +296,9 @@ fn run(cli: Cli) -> Result<ExitCode> {
             print(
                 "Start agents in this folder as usual. Sessions that are already running have to be restarted.",
             );
+            if codex {
+                print(init::CODEX_TRUST);
+            }
         }
         Cmd::Status { json } => {
             let r = ask("status", json!({}))?;
@@ -447,7 +462,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             })?;
         }
         Cmd::Mcp => mcp::run(&repo)?,
-        Cmd::Hook | Cmd::Daemon { .. } => unreachable!("handled above"),
+        Cmd::Hook { .. } | Cmd::Daemon { .. } => unreachable!("handled above"),
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -549,7 +564,7 @@ fn doctor(repo: &Repo) -> Result<ExitCode> {
             .map(|c| c.trim_matches('\'').to_string())
     });
     match command {
-        Some(c) => line(Path::new(&c).is_file(), format!("hooks call {c}")),
+        Some(c) => line(Path::new(&c).is_file(), format!("Claude Code's hooks call {c}")),
         None => line(false, "no hooks in .claude/settings.local.json; run `cfork init`".into()),
     }
     let path = std::env::var_os("PATH").unwrap_or_default();

@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
-const CFORK: &str = env!("CARGO_BIN_EXE_cfork");
+pub const CFORK: &str = env!("CARGO_BIN_EXE_cfork");
 static COUNT: AtomicU32 = AtomicU32::new(0);
 
 pub struct Project {
@@ -66,7 +66,7 @@ impl Project {
     /// With Clusterfork set up, but without its instructions, to keep logs short.
     pub fn new(files: &[(&str, &str)]) -> Project {
         let p = Project::bare(files);
-        p.cfork(&["init", "--no-instructions"]);
+        p.cfork(&["init", "--no-instructions", "--no-codex"]);
         p
     }
 

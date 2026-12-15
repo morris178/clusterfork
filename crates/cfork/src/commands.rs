@@ -1,6 +1,6 @@
 //! What the command line and the MCP server ask of the daemon.
 
-use crate::agents::{Agent, Copy, Hooks, Item};
+use crate::agents::{Agent, Copy, Harness, Hooks, Item};
 use crate::core::{Core, UNATTRIBUTED, apply_tool};
 use crate::measure::Measure;
 use crate::model::{self, Change};
@@ -22,8 +22,18 @@ pub fn say(text: impl Into<String>) -> Result<Reply> {
 }
 
 pub fn session(env: &Value) -> Option<&str> {
+    sessions(env).into_iter().next()
+}
+
+/// More than one if an agent has started another one in its shell: that has both names.
+fn sessions(env: &Value) -> Vec<&str> {
     let var = |name: &str| env[name].as_str().filter(|v| !v.is_empty());
-    var("CFORK_SESSION").or_else(|| var("CLAUDE_CODE_SESSION_ID"))
+    if let Some(one) = var("CFORK_SESSION") {
+        return vec![one];
+    }
+    // Codex's own name for a subagent is the thread; the session is the one all of them share.
+    let codex = var("CODEX_SESSION_ID").or_else(|| var("CODEX_THREAD_ID"));
+    codex.into_iter().chain(var("CLAUDE_CODE_SESSION_ID")).collect()
 }
 
 impl Core {
@@ -121,15 +131,26 @@ impl Core {
         {
             return Some(key.clone());
         }
-        let session = session(env)?.to_string();
-        // A subagent has its parent's session; its running command gives it away.
+        let sessions = sessions(env);
+        let session = sessions.first()?.to_string();
+        // Codex says which subagent it is.
+        if let Some(thread) = env["CODEX_THREAD_ID"].as_str()
+            && let sub = format!("{session}/{thread}")
+            && self.agents.contains_key(&sub)
+            && sessions.len() == 1
+        {
+            return Some(sub);
+        }
+        // A subagent has its parent's session; its running command gives it away. So does that of
+        // an agent in another one's shell, which started last.
         let shell = self.shells.iter().rev().find(|s| {
             !s.background
                 && s.command.contains("cfork")
-                && self.agents.get(&s.agent).is_some_and(|a| a.session == session)
+                && self.agents.get(&s.agent).is_some_and(|a| sessions.contains(&&a.session[..]))
         });
-        if let Some(s) = shell {
-            return Some(s.agent.clone());
+        if let Some(key) = shell.map(|s| s.agent.clone()) {
+            self.learn_thread(&key, env);
+            return Some(key);
         }
         if !self.agents.contains_key(&session) {
             self.meet(&session, env, None);
@@ -146,8 +167,26 @@ impl Core {
         }
         agent.last = util::now_ms();
         agent.ended = false;
+        self.learn_thread(&session, env);
         self.touch(&session);
         Some(session)
+    }
+
+    /// T3 Code runs all its Codex threads in one process, so hooks cannot say which one it is.
+    /// The agent's own commands can.
+    fn learn_thread(&mut self, key: &str, env: &Value) {
+        let var = |name: &str| env[name].as_str().filter(|v| !v.is_empty()).map(String::from);
+        if let Some(thread) = var("T3CODE_THREAD_ID")
+            && let Some(agent) = self.agents.get_mut(key)
+            && agent.harness == Harness::Codex
+            && agent.sub.is_none()
+            && agent.thread.is_none()
+            && env["CODEX_THREAD_ID"].as_str() == Some(&agent.session)
+        {
+            agent.thread = Some(thread);
+            agent.t3 = agent.t3.take().or_else(|| var("T3CODE_CLI_PATH"));
+            self.touch(key);
+        }
     }
 
     pub fn branch_named(&self, text: &str, me: &str) -> Result<String> {
@@ -504,9 +543,9 @@ impl Core {
             let name = agent.name.clone();
             let entry = Entry::Tell { from: from.into(), to: name.clone(), text: text.into() };
             let idle = agent.idle;
-            // Nothing would reach an idle agent before its next prompt. In T3 Code this is one.
+            // Nothing would reach an idle agent before its next prompt. Where its host can do that, this is one.
             if self.wake(&key, &format!("[clusterfork] message from {from}: {text}")) {
-                said.push(format!("{name} was idle, so it got this as a new turn in T3 Code."));
+                said.push(format!("{name} was idle, so it gets this as a new turn."));
                 self.model.store.note(self.model.pos(), &entry)?;
                 continue;
             }
@@ -526,14 +565,29 @@ impl Core {
     /// for what cannot wait for its next prompt.
     pub fn wake(&self, key: &str, text: &str) -> bool {
         let Some(agent) = self.agents.get(key).filter(|a| a.idle) else { return false };
-        let (Some(thread), Some(t3)) = (&agent.thread, &agent.t3) else { return false };
-        let sent = std::process::Command::new(t3)
-            .args(["thread", "send", thread, text])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn();
-        sent.is_ok()
+        let mut command = match (&agent.thread, &agent.t3, &agent.codex) {
+            (Some(thread), Some(t3), _) => {
+                let mut c = std::process::Command::new(t3);
+                c.args(["thread", "send", thread, text]);
+                c
+            }
+            // An open session looks into its queue every few seconds. In T3 Code that would be a
+            // turn T3 Code knows nothing of.
+            (None, None, Some(codex)) if !agent.ended && agent.sub.is_none() => {
+                let mut c = std::process::Command::new(&codex.program);
+                c.args(["queue", "--thread", &agent.session, "--message", text]);
+                if let Some(home) = &codex.home {
+                    c.env("CODEX_HOME", home);
+                }
+                c
+            }
+            _ => return false,
+        };
+        let null = std::process::Stdio::null;
+        let sent = command.stdin(null()).stdout(null()).stderr(null()).spawn();
+        let Ok(mut sent) = sent else { return false };
+        std::thread::spawn(move || sent.wait());
+        true
     }
 
     // ---- hiding ----
@@ -805,7 +859,7 @@ impl Core {
             .count();
         out.push(format!(
             "note  edits by tool {}, recovered {}, by shell {}, found on disk {}, unattributed {unsure}",
-            count("edit") + count("write") + count("multiedit") + count("mcp"),
+            count("edit") + count("write") + count("multiedit") + count("patch") + count("mcp"),
             count("recovered"),
             count("shell"),
             count("disk"),

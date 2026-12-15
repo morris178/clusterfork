@@ -859,6 +859,10 @@ impl Parser {
         if step.words.first().is_some_and(|w| matches!(w.as_str(), "cd" | "pushd")) {
             let to = match step.words.get(1).map(String::as_str) {
                 Some("-") => self.before.clone(),
+                Some(to) if to == "~" || to.starts_with("~/") => {
+                    let home = std::env::var_os("HOME").unwrap_or_default();
+                    clean(&Path::new(&home).join(to[1..].trim_start_matches('/')))
+                }
                 Some(to) => clean(&self.dir.join(to)),
                 None => std::env::var_os("HOME").map_or(self.dir.clone(), PathBuf::from),
             };

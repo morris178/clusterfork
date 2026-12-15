@@ -1,4 +1,4 @@
-//! The daemon's side of Claude Code's hooks.
+//! The daemon's side of the hooks of Claude Code and Codex. What only Codex does is in `codex.rs`.
 //!
 //! What was found out by trying (Claude Code 2.1.347), and what follows from it:
 //! - Edit works on a file that changed since it was read if `old_string` still matches, and then
@@ -8,7 +8,7 @@
 //!   PreToolUse runs and no PostToolUse or PostToolUseFailure follows. Only PostToolBatch reports
 //!   it, with the full input. There the edit is applied to the copy the model had read.
 
-use crate::agents::{Agent, Copy, Hooks, Item, Pending};
+use crate::agents::{Agent, Codex, Copy, Harness, Hooks, Item, Pending};
 use crate::core::{Core, apply_tool, same_text};
 use crate::kinds;
 use crate::measure::Measure;
@@ -58,6 +58,18 @@ impl Core {
                 context(&event, [hello, news].into_iter().flatten().collect::<Vec<_>>())
             }
             "PreToolUse" => self.before_tool(&key, tool, input),
+            "PostToolUse" if self.is_codex(&key) => {
+                // No event for a whole group of calls, so every one brings what is new.
+                let old = match tool {
+                    "apply_patch" => self.after_patch(&key, input),
+                    _ => {
+                        self.after_tool(&key, tool, input, false);
+                        BTreeSet::new()
+                    }
+                };
+                let news = self.deliver_after(&key, None, &old);
+                context(&event, news.into_iter().collect())
+            }
             "PostToolUse" | "PostToolUseFailure" => {
                 let mut out = self.after_tool(&key, tool, input, event == "PostToolUseFailure");
                 let agent = self.agents.get_mut(&key).expect("identified");
@@ -162,7 +174,8 @@ impl Core {
                 if !self.agents.contains_key(&key) {
                     let parent = self.agents.get(session)?.clone();
                     let kind = input["agent_type"].as_str().unwrap_or("helper");
-                    let kind = if kind == "general-purpose" { "helper" } else { kind };
+                    let plain = matches!(kind, "general-purpose" | "default");
+                    let kind = if plain { "helper" } else { kind };
                     let kind = util::slug(kind).unwrap_or_else(|| "helper".into());
                     let taken = self.agents.values().map(|a| a.name.clone()).collect();
                     let name = util::unique(&format!("{}/{kind}", parent.branch), &taken);
@@ -203,6 +216,10 @@ impl Core {
         let said = || prompt.map(util::tasks).into_iter().flatten().map(|t| t.0).collect();
         let doing = task.as_ref().map(|(_, sentence)| util::short(sentence));
         let thread = text("T3CODE_THREAD_ID");
+        let of_codex = |name: &str| env[name].as_str() == Some(session);
+        let codex = env["CFORK_HARNESS"] == "codex"
+            || env["CFORK_HARNESS"].is_null()
+                && (of_codex("CODEX_SESSION_ID") || of_codex("CODEX_THREAD_ID"));
         if !self.agents.contains_key(session) {
             // A thread that got a new session goes on with its branch, unless the other session
             // is still at it: then this one was started by it.
@@ -228,6 +245,7 @@ impl Core {
             let names = self.agents.values().filter(|a| !a.ended).map(|a| a.name.clone()).collect();
             let agent = Agent {
                 key: session.into(),
+                harness: if codex { Harness::Codex } else { Harness::Claude },
                 session: session.into(),
                 sub: None,
                 name: util::unique(&branch, &names),
@@ -239,6 +257,7 @@ impl Core {
                 said: said(),
                 thread,
                 t3: text("T3CODE_CLI_PATH"),
+                codex: None,
                 last: util::now_ms(),
                 idle: false,
                 ended: false,
@@ -269,6 +288,10 @@ impl Core {
                 agent.name = agent.branch.clone();
                 agent.named = true;
             }
+        }
+        if let Some(program) = text("CFORK_CODEX") {
+            let agent = self.agents.get_mut(session).expect("there by now");
+            agent.codex = Some(Codex { program, home: text("CODEX_HOME") });
         }
         self.touch(session);
     }
@@ -309,14 +332,17 @@ impl Core {
                 "permissionDecisionReason": reason,
             }});
         }
+        if tool == "apply_patch" {
+            return self.before_patch(key, input);
+        }
         if self.private.contains_key(&branch) {
-            return match self.redirect(&branch, tool, input) {
-                Some(args) => json!({ "hookSpecificOutput": {
-                    "hookEventName": "PreToolUse",
-                    "updatedInput": args,
-                }}),
-                None => Value::Null,
-            };
+            let Some(args) = self.redirect(&branch, tool, input) else { return Value::Null };
+            let mut out = json!({ "hookEventName": "PreToolUse", "updatedInput": args });
+            if self.is_codex(key) {
+                // Codex wants this with every new input. It asks the person all the same.
+                out["permissionDecision"] = "allow".into();
+            }
+            return json!({ "hookSpecificOutput": out });
         }
         if EDITS.contains(&tool) {
             let Some(path) = self.path_in(args, input) else { return Value::Null };
@@ -347,7 +373,7 @@ impl Core {
         self.shells.push(Shell::new(key, call, &command, &dir, since));
     }
 
-    fn dir_of(&self, input: &Value) -> PathBuf {
+    pub fn dir_of(&self, input: &Value) -> PathBuf {
         input["cwd"].as_str().map_or(self.repo.root.clone(), PathBuf::from)
     }
 
@@ -525,7 +551,8 @@ impl Core {
                 return Value::Null;
             }
             let shell = self.shells.remove(i);
-            self.read_by_shell(key, &shell, from);
+            let output = response.as_str().or(response["stdout"].as_str()).unwrap_or_default();
+            self.read_by_shell(key, &shell, from, output);
             // `pnpm dev &` goes on, and writes files now and then.
             if let Some(left) = shell.detached() {
                 self.shells.retain(|s| s.agent != key || s.command != left.command);
@@ -581,29 +608,41 @@ impl Core {
         }
     }
 
-    /// A command that names a file has probably shown it, as with `cat` and `sed -n`.
-    fn read_by_shell(&mut self, key: &str, shell: &Shell, from: u64) {
+    /// A command that names a file has probably shown it, as with `cat` and `sed -n`. Its output
+    /// says which version that was: the file may have changed since.
+    fn read_by_shell(&mut self, key: &str, shell: &Shell, from: u64, output: &str) {
         let merged = self.model.merged();
         let files = self.model.files(&merged);
         let named = shell.shows(&self.repo.root);
         let named = named.into_iter().filter(|p| files.contains_key(p)).take(20);
         let named: Vec<String> = named.collect();
+        let alone = named.len() == 1;
         for path in named {
-            let Some(text) =
-                self.model.content(&merged, &path).and_then(|t| String::from_utf8(t).ok())
-            else {
-                continue;
-            };
-            if text.len() > 1 << 20 {
-                continue;
-            }
             // What its own command wrote is no news to it.
             let file = files.get(&path).copied();
             let name = self.agents[key].name.clone();
             let own = (from + 1..=merged.pos).any(|p| {
                 self.model.edit(p).is_some_and(|(e, _)| Some(e.file) == file && e.by.author == name)
             });
-            self.after_read(key, &path, Copy { at: merged.clone(), text }, own);
+            let mut versions = self.model.versions(&path, 8);
+            versions.retain(|(_, text)| text.len() <= 1 << 20);
+            let shown = shown_by(&versions, output, alone).unwrap_or_else(|| {
+                // Nothing to go by. Then it was the oldest of those it can have been, so that
+                // nobody's change counts as seen by mistake. The version at `pos` was current
+                // until the next event.
+                let time = |pos: u64| self.model.event(pos + 1).map(|(_, meta)| meta.time);
+                let in_time = |v: &&(At, Vec<u8>)| time(v.0.pos).is_none_or(|t| t >= shell.since);
+                (versions.iter().take_while(in_time).count().saturating_sub(1), false)
+            });
+            let (which, whole) = if own { (0, true) } else { shown };
+            let Some((at, text)) = versions.into_iter().nth(which) else { continue };
+            let Ok(text) = String::from_utf8(text) else { continue };
+            self.after_read(key, &path, Copy { at, text }, whole);
+            if which > 0
+                && let Some(agent) = self.agents.get_mut(key)
+            {
+                agent.watch.insert(path.clone());
+            }
             self.presence(key, &path);
         }
     }
@@ -767,7 +806,13 @@ impl Core {
         if self.shells.iter().any(mine) {
             self.shells.iter_mut().filter(|s| mine(s)).for_each(|s| s.done = true);
             self.sync();
-            self.shells.retain(|s| !mine(s));
+            if self.is_codex(key) {
+                // Codex lets a command go on after the turn, and reports its end when it looks
+                // at it again.
+                self.shells.iter_mut().filter(|s| mine(s)).for_each(|s| s.background = true);
+            } else {
+                self.shells.retain(|s| !mine(s));
+            }
         }
         self.pending.retain(|_, calls| {
             calls.retain(|p| p.agent != key);
@@ -794,6 +839,44 @@ impl Core {
         self.agents.get_mut(key).expect("identified").idle = true;
         Value::Null
     }
+}
+
+/// Which version of a file a command has printed, and whether all of it.
+fn shown_by(versions: &[(At, Vec<u8>)], output: &str, alone: bool) -> Option<(usize, bool)> {
+    let output = output.replace('\r', "");
+    // As `nl` and `cat -n` do it.
+    let bare = |l: &str| {
+        let rest = l.trim_start().trim_start_matches(|c: char| c.is_ascii_digit());
+        match rest.len() < l.trim_start().len() {
+            true => rest.strip_prefix('\t').or(rest.strip_prefix("  ")).map(String::from),
+            false => None,
+        }
+    };
+    let numbered: Option<Vec<String>> = output.lines().map(bare).collect();
+    let numbered = numbered.map(|l| l.join("\n")).unwrap_or_default();
+    let texts = || versions.iter().map(|v| String::from_utf8_lossy(&v.1).replace('\r', ""));
+    for output in [&output, &numbered] {
+        let all = |t: &String| !t.trim().is_empty() && has_lines(output, t.trim_end());
+        if let Some(i) = texts().position(|t| all(&t)) {
+            return Some((i, true));
+        }
+        let part = output.trim_matches('\n');
+        if alone
+            && !part.trim().is_empty()
+            && let Some(i) = texts().position(|t| has_lines(&t, part))
+        {
+            return Some((i, false));
+        }
+    }
+    None
+}
+
+/// Whether the lines of one text follow each other in another.
+fn has_lines(text: &str, part: &str) -> bool {
+    text.match_indices(part).any(|(i, _)| {
+        let rest = &text[i + part.len()..];
+        (i == 0 || text[..i].ends_with('\n')) && (rest.is_empty() || rest.starts_with('\n'))
+    })
 }
 
 fn context(event: &str, parts: Vec<String>) -> Value {
@@ -861,8 +944,22 @@ fn git_guard(command: &str, dir: &Path, root: &Path, branch: &str) -> Option<Str
 
 #[cfg(test)]
 mod tests {
-    use super::git_guard;
+    use super::{git_guard, shown_by};
+    use cfork_core::At;
     use std::path::Path;
+
+    #[test]
+    fn output_tells_the_version() {
+        let versions = ["a\nb2\nc\n", "a\nb\nc\n"].map(|t| (At::merged(0), t.into()));
+        let shown = |output: &str, alone| shown_by(&versions, output, alone);
+        assert_eq!(shown("a\nb\nc\n", true), Some((1, true)));
+        assert_eq!(shown("x\na\nb2\nc\ny\n", false), Some((0, true)));
+        assert_eq!(shown("     1\ta\n     2\tb\n     3\tc\n", true), Some((1, true)));
+        assert_eq!(shown("b\nc\n", true), Some((1, false)));
+        assert_eq!(shown("b\nc\n", false), None);
+        assert_eq!(shown("a.py:2:b\n", true), None);
+        assert_eq!(shown("", true), None);
+    }
 
     #[test]
     fn guarded_git() {
@@ -882,5 +979,6 @@ mod tests {
         assert!(!hit("cat > README.md <<E\ngit commit -m x\nE"));
         assert!(!hit("cd ../other && git commit -m x"));
         assert!(hit("git -C . commit -m x"));
+        assert!(!hit("cd ~/other && git commit -m x"));
     }
 }

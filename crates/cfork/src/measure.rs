@@ -151,7 +151,9 @@ impl Core {
             let how = match (&e.by.author[..], &meta.how[..]) {
                 (UNATTRIBUTED, _) => "of unclear origin",
                 (UPSTREAM | "git", _) | (_, "git") => "by Git",
-                (_, "edit" | "write" | "multiedit" | "notebookedit" | "mcp") => "by edit tools",
+                (_, "edit" | "write" | "multiedit" | "notebookedit" | "patch" | "mcp") => {
+                    "by edit tools"
+                }
                 (_, "recovered") => "recovered after a tool refused",
                 (_, "shell") => "by shell commands",
                 (_, "init") => "already there",

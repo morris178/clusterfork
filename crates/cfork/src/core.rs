@@ -562,7 +562,9 @@ impl Core {
             if kinds::is_lock(path) {
                 self.check_lock(source, path);
             }
-            self.after_write(source.key.as_deref(), path, &done, None);
+            // From an old version: its author knows what it wrote, not what that was merged with.
+            let old = (seen != merged).then_some(("Write", &serde_json::Value::Null));
+            self.after_write(source.key.as_deref(), path, &done, old);
         }
         self.tree.adopt(path, Some((hash, *exec)));
         Ok(())
@@ -964,7 +966,7 @@ impl Core {
         let now = self.model.merged();
         let copy = match (tool, agent.knows.get(path)) {
             // The model knows its copy and what it did to that, not what others did.
-            (Some((tool @ ("Edit" | "MultiEdit"), input)), Some(know)) => {
+            (Some((tool @ ("Edit" | "MultiEdit" | "Patch"), input)), Some(know)) => {
                 let text = apply_tool(tool, input, know.mind.text.as_bytes());
                 let text = text.and_then(|t| String::from_utf8(t).ok());
                 text.map(|text| Copy { at: know.mind.at.clone().plus(edit), text })
@@ -1776,6 +1778,7 @@ pub fn apply_tool(tool: &str, input: &serde_json::Value, text: &[u8]) -> Option<
             Some(text)
         }
         "Write" => Some(input["content"].as_str()?.as_bytes().to_vec()),
+        "Patch" => crate::patch::apply(input["patch"].as_str()?, text),
         _ => None,
     }
 }
