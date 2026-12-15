@@ -314,6 +314,28 @@ pub struct Run {
     said: String,
 }
 
+pub struct Background {
+    child: Child,
+}
+
+impl Background {
+    /// As Claude Code does it at the time limit: the shell and its process group.
+    pub fn kill(&mut self) {
+        kill(format!("-{}", self.child.id()));
+        self.child.wait().unwrap();
+    }
+
+    pub fn wait(&mut self) {
+        self.child.wait().unwrap();
+    }
+}
+
+impl Drop for Background {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
 pub struct Call {
     id: String,
     path: String,
@@ -506,11 +528,8 @@ impl<'a> Agent<'a> {
             Err(said) => return Run { id, input: Value::Null, child: None, said },
         };
         let child = self
-            .p
-            .command("sh")
+            .claude("sh")
             .args(["-c", input["command"].as_str().unwrap()])
-            .env("CLAUDE_CODE_SESSION_ID", &self.session)
-            .env("CLAUDE_PROJECT_DIR", &self.p.root)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -535,6 +554,42 @@ impl<'a> Agent<'a> {
             }),
         );
         format!("{text}{}", self.batch(&run.id, "Bash", &run.input, &text))
+    }
+
+    /// With `run_in_background`: in a session of its own, with the output in a file. What ends it
+    /// does not matter, no hook tells.
+    pub fn background(&self, command: &str) -> Background {
+        let (id, task) = (self.id(), format!("b{}", COUNT.fetch_add(1, Ordering::Relaxed)));
+        let input = json!({ "command": command, "run_in_background": true });
+        let input = self.pre(&id, "Bash", input).unwrap();
+        let path = self.p.home.join(format!("{task}.output"));
+        let file = std::fs::File::create(&path).unwrap();
+        let child = self
+            .claude("setsid")
+            .args(["sh", "-c", input["command"].as_str().unwrap()])
+            .stdin(Stdio::null())
+            .stdout(file.try_clone().unwrap())
+            .stderr(file)
+            .spawn()
+            .unwrap();
+        self.hook(
+            "PostToolUse",
+            json!({
+                "tool_name": "Bash", "tool_input": input, "tool_use_id": id,
+                "tool_response": { "stdout": "", "stderr": "", "interrupted": false,
+                    "backgroundTaskId": task, "backgroundOutputPath": path },
+            }),
+        );
+        self.batch(&id, "Bash", &input, &format!("Command running in background with ID: {task}."));
+        Background { child }
+    }
+
+    /// As Claude Code starts a program.
+    fn claude(&self, program: &str) -> Command {
+        let mut c = self.command(program);
+        c.env("CLAUDE_PROJECT_DIR", &self.p.root);
+        c.env("CLAUDE_PID", std::process::id().to_string());
+        c
     }
 
     /// Output and notes.

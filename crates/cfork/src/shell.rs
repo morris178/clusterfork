@@ -4,6 +4,7 @@
 //! of it is a file that changed. Which of the running commands was it?
 
 use crate::kinds::{self, Reach};
+use crate::running::Running;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Component, Path, PathBuf};
@@ -57,6 +58,9 @@ pub struct Shell {
     /// It has come to its end, so whatever it wrote is complete.
     #[serde(default)]
     pub done: bool,
+    /// How to tell whether a command in the background still runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub running: Option<Running>,
 }
 
 /// A change found on disk, as far as it helps to find its author.
@@ -129,6 +133,11 @@ impl Shell {
     pub fn shows(&self, root: &Path) -> BTreeSet<String> {
         let viewers = self.steps.iter().filter(|s| VIEWERS.contains(&s.program().0));
         viewers.flat_map(|s| s.words.iter().skip(1).filter_map(|w| s.resolve(root, w))).collect()
+    }
+
+    /// Whether it is known to run, or to have run until a moment ago.
+    pub fn is_sure(&self, now: i64) -> bool {
+        self.running.as_ref().is_none_or(|r| r.is_sure(now))
     }
 
     /// What goes on when the command itself is done.
@@ -950,6 +959,7 @@ impl Shell {
             since,
             background: false,
             done: false,
+            running: None,
         }
     }
 }

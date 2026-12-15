@@ -13,6 +13,7 @@ use crate::core::{Core, apply_tool, same_text};
 use crate::kinds;
 use crate::measure::Measure;
 use crate::model::{self, Change};
+use crate::running::Running;
 use crate::shell::{self, Shell};
 use crate::store::Meta;
 use crate::util;
@@ -548,14 +549,23 @@ impl Core {
                 return Value::Null;
             };
             if background {
-                self.shells[i].background = true;
+                let path = response["backgroundOutputPath"].as_str().map(String::from);
+                let task = response["backgroundTaskId"].as_str().unwrap_or_default();
+                let output = path.unwrap_or_else(|| format!("/{task}.output"));
+                let shell = &mut self.shells[i];
+                let detached = shell.detached().is_some();
+                shell.running = Some(Running::new(Some(output), detached, util::now_ms()));
+                shell.background = true;
                 return Value::Null;
             }
             let shell = self.shells.remove(i);
             let output = response.as_str().or(response["stdout"].as_str()).unwrap_or_default();
             self.read_by_shell(key, &shell, from, output);
             // `pnpm dev &` goes on, and writes files now and then.
-            if let Some(left) = shell.detached() {
+            if let Some(mut left) = shell.detached() {
+                if !self.is_codex(key) {
+                    left.running = Some(Running::new(None, true, util::now_ms()));
+                }
                 self.shells.retain(|s| s.agent != key || s.command != left.command);
                 self.shells.push(left);
             }

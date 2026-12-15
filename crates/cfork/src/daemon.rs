@@ -170,6 +170,7 @@ pub fn run(repo: Repo, create: bool) -> Result<()> {
                 if let Err(e) = core.sweep() {
                     eprintln!("checking displaced files: {e:#}");
                 }
+                core.end_commands();
                 core.forget_issues();
                 core.sweep_apps();
                 core.hear_waiting(crate::client::HOOK_TIMEOUT.as_millis() as i64 + 1000);

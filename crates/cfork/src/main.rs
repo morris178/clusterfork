@@ -27,6 +27,7 @@ mod packages;
 mod patch;
 mod program;
 mod repo;
+mod running;
 mod shell;
 mod store;
 mod titles;

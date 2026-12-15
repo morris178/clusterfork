@@ -1,7 +1,7 @@
 //! The daemon's state and the one path every change takes: into the log, then onto disk, then to
 //! the agents and subscribers it concerns.
 
-use crate::agents::{Agent, Copy, Issue, Item, Know, Pending};
+use crate::agents::{Agent, Copy, Harness, Issue, Item, Know, Pending};
 use crate::health::Apps;
 use crate::json;
 use crate::kinds;
@@ -191,7 +191,10 @@ impl Core {
         let mut calls =
             model.store.load::<VecDeque<(String, String)>>("mcp_calls")?.pop().unwrap_or_default();
         calls.retain(|(_, key)| agents.contains_key(key));
-        let shells = model.store.load::<Vec<Shell>>("commands")?.pop().unwrap_or_default();
+        let mut shells = model.store.load::<Vec<Shell>>("commands")?.pop().unwrap_or_default();
+        // Older daemons kept those that had long ended, and nothing to tell them by.
+        let codex = |s: &Shell| agents.get(&s.agent).is_some_and(|a| a.harness == Harness::Codex);
+        shells.retain(|s| !s.background || s.running.is_some() || codex(s));
         let pending = model.store.load::<BTreeMap<String, Vec<Pending>>>("edits")?.pop();
         let issues = model.store.load::<BTreeMap<String, Issue>>("issues")?.pop();
         let mut tree = Tree::new(&repo.root, &repo.git, dir.join("tmp"))?;
@@ -274,9 +277,11 @@ impl Core {
         }
         // First what hooks could not deliver, then what changed while nobody was looking, then
         // whatever we had not written yet.
+        let over = core.ended_commands();
         core.hear_waiting(0);
         core.sync();
         core.opening = false;
+        core.shells.retain(|s| !over.contains(&s.call));
         let all: BTreeSet<String> = core.model.files(&core.model.merged()).into_keys().collect();
         let all = all.union(&core.tree.paths().cloned().collect()).cloned().collect();
         core.settle(core.model.pos(), all, "start");
@@ -514,6 +519,36 @@ impl Core {
         }
     }
 
+    /// Ends the background commands that do not run any more, so that nothing that happens from
+    /// now on counts as theirs.
+    pub fn end_commands(&mut self) {
+        let over = self.ended_commands();
+        if over.is_empty() {
+            return;
+        }
+        self.shells.iter_mut().filter(|s| over.contains(&s.call)).for_each(|s| s.done = true);
+        // The last thing they wrote.
+        self.sync();
+        self.shells.retain(|s| !over.contains(&s.call));
+    }
+
+    fn ended_commands(&mut self) -> BTreeSet<String> {
+        let now = util::now_ms();
+        let mut over = BTreeSet::new();
+        for i in 0..self.shells.len() {
+            let Some(mut running) = self.shells[i].running.take() else { continue };
+            let others = self.shells.iter().filter_map(|s| s.running.as_ref());
+            let taken = others.flat_map(|r| r.sessions()).collect();
+            let shell = &mut self.shells[i];
+            let agent = self.agents.get(&shell.agent).map_or("", |a| &a.session);
+            if running.look(agent, shell.since, &taken, now) == Some(false) {
+                over.insert(shell.call.clone());
+            }
+            shell.running = Some(running);
+        }
+        over
+    }
+
     /// Whether somebody is in the middle of writing the file. On a busy machine that takes a
     /// while.
     fn half_written(&self, f: &Found) -> bool {
@@ -734,7 +769,9 @@ impl Core {
         // The person rarely saves a file in the few seconds an unknown command takes, but often
         // enough during a long one. Then it cannot be told.
         let late = best == Evidence::Unclear && may.iter().all(|s| now - s.since > 10_000);
-        if !late && may.iter().all(|s| s.agent == may[0].agent) {
+        // A background command that may have ended before this: only its own text tells.
+        let sure = |s: &Shell| best == Evidence::Exact || s.is_sure(now);
+        if !late && may.iter().all(|s| s.agent == may[0].agent && sure(s)) {
             return by_shell(may[0], best < Evidence::Sweep).unwrap_or_else(human);
         }
         // `pnpm add zod` and `pnpm add jose` at once: whose word is in the new lines? What both
@@ -758,7 +795,9 @@ impl Core {
             let scores: Vec<(usize, usize)> = may.iter().map(score).collect();
             let top = scores.iter().copied().max().unwrap_or_default();
             let mut first = may.iter().zip(&scores).filter(|(_, n)| **n == top && top > (0, 0));
-            if let (Some((only, _)), None) = (first.next(), first.next()) {
+            if let (Some((only, n)), None) = (first.next(), first.next())
+                && (sure(only) || n.0 > 0)
+            {
                 return by_shell(only, true).unwrap_or_else(human);
             }
         }

@@ -241,7 +241,7 @@ Errors that name a tracked `file:line` are reported as described above, after 2.
 | `cfork` in an agent's shell | `CLAUDE_CODE_SESSION_ID`, or Codex's `CODEX_SESSION_ID` and, for subagents, `CODEX_THREAD_ID` |
 | You | `git config user.name` |
 
-A change that no edit tool reported is matched with the shell commands that were running: the one that names the file, else the only one that can have written it, else the one whose words are in the new lines. If that doesn't settle it, the change is recorded as `unattributed`. If no agent's command was running, it was you.
+A change that no edit tool reported is matched with the shell commands that were running: the one that names the file, else the only one that can have written it, else the one whose words are in the new lines. If that doesn't settle it, the change is recorded as `unattributed`. If no agent's command was running, it was you. A command that an agent left running, in the background or with `&`, counts for as long as one of its processes lives; Clusterfork looks every second, because no hook reports its end. What changed while that could not be seen, such as during a restart of the daemon, is `unattributed`, unless the command has that very text in it.
 
 ## Good to know
 
