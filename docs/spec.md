@@ -356,7 +356,8 @@ One binary, four roles: daemon (owns the log, computes views, writes served dire
 | 2 | Daemon, SQLite log, CLI | Built |
 | 3 | `cfork dev` with strict and `last-good` views | Built |
 | 4 | MCP server and Claude Code hooks; two T3 Code threads in one project, with `cfork init --t3` (section 17) | Built |
-| 4b | `cfork ui`, and Codex support | Not started |
+| 4b | Codex hooks, with the same notes as Claude Code. What differs is in the [manual](../crates/cfork/README.md#codex) | Built |
+| 4c | `cfork ui` | Not started |
 | 5 | Landing, then the trial | Landing built. Three rounds with three or four agents done, without the comparison arms of section 14 |
 
 ## 17. T3 Code integration [D as a requirement; design P]

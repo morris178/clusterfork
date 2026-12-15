@@ -478,6 +478,8 @@ fn init_adds_its_part_and_takes_out_no_more() {
         assert_eq!(p.file(file).matches("clusterfork:start").count(), 1, "{file}");
     }
     assert!(!p.cfork(&["status"]).contains(".codex/hooks.json"), "{}", p.cfork(&["status"]));
+    let doctor = p.cfork(&["doctor"]);
+    assert!(doctor.contains("ok    Codex's hooks call "), "{doctor}");
     // The same again: what has been allowed stays allowed.
     p.cfork(&["init", "--codex"]);
     assert_eq!(serde_json::from_str::<Value>(&p.file(".codex/hooks.json")).unwrap(), hooks);

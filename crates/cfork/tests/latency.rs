@@ -5,6 +5,8 @@ mod harness;
 
 use harness::*;
 use serde_json::json;
+use std::io::Write;
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 fn time(name: &str, n: usize, mut what: impl FnMut(usize)) {
@@ -84,6 +86,37 @@ fn latency() {
         }
         print("PreToolUse, Edit", &mut pre);
         print("PostToolUse, Edit", &mut post);
+        let codex = |event: &str, i: usize, path: &str, old: &str, new: &str| {
+            let patch = format!(
+                "*** Begin Patch\n*** Update File: {path}\n@@\n-{old}\n+{new}\n*** End Patch"
+            );
+            let input = json!({ "session_id": "codex", "cwd": p.root, "hook_event_name": event,
+                "tool_name": "apply_patch", "tool_use_id": format!("patch{i}"),
+                "tool_input": { "command": patch }, "tool_response": "Exit code: 0\nSuccess" });
+            let mut child = p
+                .command(CFORK)
+                .args(["hook", "codex"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap();
+            child.stdin.take().unwrap().write_all(input.to_string().as_bytes()).unwrap();
+            assert!(child.wait().unwrap().success());
+        };
+        let (mut pre, mut post) = (Vec::new(), Vec::new());
+        for (i, (path, _)) in files.iter().enumerate().take(50) {
+            let old = format!("def function_{i}_3(): return 3");
+            let new = format!("def function_{i}_3(): return 0");
+            let start = Instant::now();
+            codex("PreToolUse", i, path, &old, &new);
+            pre.push(start.elapsed());
+            p.put(path, &p.file(path).replacen(&old, &new, 1));
+            let start = Instant::now();
+            codex("PostToolUse", i, path, &old, &new);
+            post.push(start.elapsed());
+        }
+        print("Codex: PreToolUse, apply_patch", &mut pre);
+        print("Codex: PostToolUse, apply_patch", &mut post);
         time("PostToolBatch", 50, |_| drop(a.hook("PostToolBatch", json!({ "tool_calls": [] }))));
         time("Bash, all three hooks and `true`", 50, |_| drop(a.bash("true")));
         time("cfork status", 20, |_| drop(p.cfork(&["status"])));

@@ -1,6 +1,6 @@
 # cfork
 
-Lets several coding agents work in one folder at the same time. Every agent has its own branch, the folder always shows everybody's work together, and agents are told when somebody else's change affects theirs. Works with Claude Code, in a terminal or in T3 Code.
+Lets several coding agents work in one folder at the same time. Every agent has its own branch, the folder always shows everybody's work together, and agents are told when somebody else's change affects theirs. Works with Claude Code and Codex, also with both in one folder, in a terminal or in T3 Code.
 
 Why it is built this way is in [`docs/spec.md`](../../docs/spec.md).
 
@@ -13,7 +13,7 @@ cd my-project        # a Git repository, with or without commits
 cfork init           # add --t3 if you use T3 Code
 ```
 
-Then start as many Claude Code sessions in that folder as you like. Sessions that were already running have to be restarted, because Claude Code reads its hooks at the start.
+Then start as many Claude Code and Codex sessions in that folder as you like. Sessions that were already running have to be restarted, because hooks are read at the start. Codex also wants to be [told once](#codex) that it may run them.
 
 ```sh
 cfork status                               # who is doing what
@@ -25,7 +25,7 @@ cfork land --all -m "First version"        # or everybody's
 cfork eject                                # back to an ordinary folder, with all files as they are
 ```
 
-`init` adds hooks to `.claude/settings.local.json` and a short paragraph for agents to `CLAUDE.md` or `AGENTS.md`. It changes nothing else, and `cfork init --remove` takes exactly that out again. Uncommitted changes you already have are kept and count as yours. Everything Clusterfork records is in `.git/cfork/`.
+`init` adds hooks to `.claude/settings.local.json` and a short paragraph for agents to `CLAUDE.md` or `AGENTS.md`. If Codex is installed or the project has a `.codex` directory, it also adds hooks to `.codex/hooks.json` and a rule for `cfork` commands in `.codex/rules/`, and the paragraph is in both files. `--codex` and `--no-codex` decide that for you. These hook files are entered in `.git/info/exclude`, as they name the path of `cfork` on your computer. It changes nothing else, and `cfork init --remove` takes exactly that out again. Uncommitted changes you already have are kept and count as yours. Everything Clusterfork records is in `.git/cfork/`.
 
 The daemon starts by itself with the first command or hook and needs no care. With systemd it moves to a scope of its own, so that it outlives the session that started it. It stops after four hours without any, and everything is on disk before that.
 
@@ -52,7 +52,7 @@ What gets no more than one line:
 - a file the agent has only read, unless its own edits use a definition that changed there. Once it edits the file, it is shown what it missed.
 - a change that one of several running commands made, for the agents whose commands they were: it may be their own
 
-Nobody hears about their own edits, and nobody has to read a file again to stay up to date. If Claude Code refuses an edit because the file changed in the meantime, Clusterfork applies it to the version the agent had read, merges it and tells the agent that it's done.
+Nobody hears about their own edits, and nobody has to read a file again to stay up to date. If Claude Code refuses an edit because the file changed in the meantime, Clusterfork applies it to the version the agent had read, merges it and tells the agent that it's done. A patch of Codex's that no longer fits is brought up to date before Codex applies it.
 
 Whole-folder Git commands by agents (`git stash`, `git reset --hard`, `git checkout .`, `git commit -a` and the like) are stopped with a hint at the alternative, because they would hit everybody's work. `CFORK_ALLOW_GIT=1` in front of the command overrides that.
 
@@ -60,12 +60,12 @@ Whole-folder Git commands by agents (`git stash`, `git reset --hard`, `git check
 
 | Command | |
 |---|---|
-| `cfork init [--t3] [--mcp] [--remove]` | Set the repository up, or undo that. `--t3` makes T3 Code start threads in this folder instead of a worktree. |
+| `cfork init [--t3] [--codex\|--no-codex] [--mcp] [--remove]` | Set the repository up, or undo that. `--t3` makes T3 Code start threads in this folder instead of a worktree. |
 | `cfork status [--json]` | Branches, what they changed, open clashes |
 | `cfork why <file>:<line>` | Who wrote a line and with which task, and what was there before |
 | `cfork log [branch\|file] [-n N]` | What was recorded, newest first |
 | `cfork diff <branch>` | A branch's uncommitted work as a patch |
-| `cfork tell <branch\|human\|all> <text>` | Message an agent. A working agent reads it with its next step, while a message typed into its chat may wait until its turn ends. In T3 Code an idle agent is woken up. |
+| `cfork tell <branch\|human\|all> <text>` | Message an agent. A working agent reads it with its next step, while a message typed into its chat may wait until its turn ends. An idle agent is woken up in T3 Code, and Codex also in a terminal. |
 | `cfork hide <branch\|e12>`, `cfork unhide …` | Take a branch or a single edit out of the folder, with what was built on it, and put it back. An agent whose branch is hidden goes on in a private copy. |
 | `cfork yield <e12>` | Settle a clash by keeping what is in the file |
 | `cfork try --hidden <name>` | Start a private attempt that others don't see |
@@ -118,7 +118,7 @@ Start the app with `cfork dev`, not with `npm run dev` in the project folder. Th
 - Paths outside the project, paths that lead out of it through a link, and files that Git tracks are refused. A link inside an own directory that leads elsewhere is left out.
 - It does not cover a database server. There, give each agent a database of its own in `.env`.
 
-When the app stops working, whoever caused it is told within seconds, once, with the error and the place. In T3 Code an idle agent is woken up for that. Everybody else sees in `cfork status` and `cfork why <file>:<line>` what is broken, on which server and since when, and who knows about it. When it works again the note is taken back, or those who have read it are told.
+When the app stops working, whoever caused it is told within seconds, once, with the error and the place. Where an idle agent can be woken up, it is. Everybody else sees in `cfork status` and `cfork why <file>:<line>` what is broken, on which server and since when, and who knows about it. When it works again the note is taken back, or those who have read it are told.
 
 An error on a server that an agent started with `--own` concerns that agent and is shown to nobody else. Only if no server without `--own` shows merged or last-good is the author of the line told too, as nobody else would find it. React's hydration warnings, with the component tree it prints, don't count as a broken app: a browser extension is enough to cause one. An error that only the browser reported is over once the app was rebuilt without it, about ten seconds later.
 
@@ -236,7 +236,7 @@ Errors that name a tracked `file:line` are reported as described above, after 2.
 | Agent | `session_id` in the hook input, plus `agent_id` for subagents |
 | Thread in T3 Code | `T3CODE_THREAD_ID`. A new session in the same thread continues its branch. |
 | Branch name | `CFORK_BRANCH`, or the title of the thread in T3 Code, or the first words of the first prompt. T3 Code is asked in the background, so a branch starts with its prompt's name and gets the title a few seconds later, if it has no edits by then. The old name still works in commands. |
-| `cfork` in an agent's shell | `CLAUDE_CODE_SESSION_ID` |
+| `cfork` in an agent's shell | `CLAUDE_CODE_SESSION_ID`, or Codex's `CODEX_SESSION_ID` and, for subagents, `CODEX_THREAD_ID` |
 | You | `git config user.name` |
 
 A change that no edit tool reported is matched with the shell commands that were running: the one that names the file, else the only one that can have written it, else the one whose words are in the new lines. If that doesn't settle it, the change is recorded as `unattributed`. If no agent's command was running, it was you.
@@ -254,9 +254,30 @@ A change that no edit tool reported is matched with the shell commands that were
 - **If somebody commits while a landing is being tested**, it is put together and tested again on top of that commit, up to three times.
 - **`land` doesn't run Git commit hooks**, and it refuses a branch that has an open clash.
 
+## Codex
+
+Codex runs a project's hooks only after you have allowed them. Once per project: start `codex` in the folder, trust the folder if it asks, and at "Hooks need review" look at the hooks that call `cfork` and trust them. `/hooks` shows the list later. Codex asks again if the path of `cfork` changes. Until then, Codex agents get no notes, and their edits count as yours. That also goes for `codex exec` and T3 Code, which don't ask.
+
+After that, Codex agents get the same notes, branches and commands as Claude Code, and the two can write to each other. What is different:
+
+| | Claude Code | Codex |
+|---|---|---|
+| Setup | Hooks run at once | You allow them once per project |
+| Notes during a turn | After each group of tool calls | After each shell command, patch or MCP call. A refused patch brings none; they come with the next call. |
+| An edit made from an old version | Merged after Claude Code has refused it | The patch is rewritten before it is applied. If you approve patches yourself, you see the rewritten one. One that fits no version the agent can have seen is refused by Codex as usual. |
+| What the agent has read | Known from its Read tool | Only guessed from what its shell commands printed. In doubt it counts as not read, so it may be told about a change it has seen, or asked to settle a clash that is none. |
+| Subagents | Have their own names | The same, but as Codex calls nearly all of them "default", they are listed as "helper" |
+| `cfork` commands | `status`, `why`, `tell`, `log`, `diff` and `yield` run without asking | The same six, by a rule, outside the sandbox. Others, such as `land`, `check` and `dev`, can't reach Clusterfork from inside the sandbox, so Codex has to ask you. Where nobody can be asked, as in `codex exec`, they fail and say why. |
+| An agent whose branch is hidden | Goes on in a private copy | The same, but the copy is outside of what the sandbox lets it write to, so Codex asks you |
+| Waking an idle agent in a terminal | Not possible; it reads the message with your next prompt | Yes, through `codex queue`, after about ten seconds, while the session is open |
+| Waking an idle agent in T3 Code | Yes | Yes, once the agent has run any `cfork` command. Before that, nobody knows which thread it is. |
+| A long note at the end of a turn | No limit met so far | Codex shows at most 2500 tokens of it |
+
+Tried with codex-cli 0.177.4: `codex exec`, a terminal session, Claude Code and Codex in the same files, and Codex's app server started as T3 Code does it. T3 Code itself with Codex has not been tried.
+
 ## Known limits
 
-- Only Claude Code has hooks here so far. Other harnesses can use `cfork init --mcp`; their built-in edits still arrive, but as found on disk.
+- Only Claude Code and Codex have hooks here, and [not everything is the same in Codex](#codex). Other harnesses can use `cfork init --mcp`; their built-in edits still arrive, but as found on disk.
 - If the daemon is killed, the next one puts back together what was being written, including saves that had not been recorded yet. That holds on Linux with the project and its Git directory on one local file system. It does not cover a power cut. Leftovers from older versions of Clusterfork, which don't say which file they belong to, go to `.git/cfork/recovered/`.
 - On file systems without read leases, such as network ones, a save that an editor is only halfway through can be recorded as it is at that moment.
 - A hook waits about 3 seconds for the daemon. After that the agent goes on and the report is queued, so nothing is lost, but notes come later.
@@ -283,10 +304,23 @@ Found out with version 2.1.347, because the documentation leaves some of it open
 
 MCP tools are behind a search step in Claude Code and cost an extra round trip, and the hooks are just as exact. That is why the built-in tools are the default and MCP is optional.
 
+## What Codex tells its hooks
+
+Found out with codex-cli 0.177.4:
+
+- `session_id` is the thread. Tool calls of subagents have the session of their parent, plus `agent_id` and `agent_type`.
+- The environment of hooks has no ID. That of shell commands has `CODEX_SESSION_ID`, the main session, and `CODEX_THREAD_ID`, which in a subagent is its own. In T3 Code all threads share one Codex process, so only commands have `T3CODE_THREAD_ID`.
+- `apply_patch` has the whole patch in `tool_input.command`, and the result is a text without the old contents. If the patch doesn't fit, nothing is written and there is no PostToolUse.
+- A patch written as a heredoc in the shell arrives as an `apply_patch` call of its own, and the shell command around it gets no PostToolUse.
+- `updatedInput` from PreToolUse needs `permissionDecision: "allow"`. That doesn't answer for the user: Codex still asks, with the new input.
+- `additionalContext` reaches the model from PostToolUse and UserPromptSubmit, as does the reason of a refused call or a blocked Stop.
+- SessionEnd has at most three seconds.
+- The sandbox `workspace-write` blocks connections to Unix sockets and writing to `.git` and `.codex`.
+
 ## For developers
 
 ```sh
-cargo test -p cfork                                                       # drives hooks and commands like Claude Code does
+cargo test -p cfork                                                       # drives hooks and commands like Claude Code and Codex do
 crates/cfork/tests/load.sh                                                # the same on an overloaded machine, with hook times; about 10 minutes
 cargo test --release -p cfork --test latency -- --ignored --nocapture     # single calls
 cargo test --release -p cfork --test crowd -- --ignored --nocapture       # a long day of four agents
@@ -299,6 +333,6 @@ What a hook call costs an agent, the start of the process included, measured by 
 | Other work on the machine, no load from the script | 8 ms | 44 ms | 0.6 s |
 | 15 busy processes and 2 that write to the disk on top | 14 to 31 ms | 170 to 290 ms | 2.0 s |
 
-In two real runs with four Claude Code agents each, `cfork report` had a median of about 1 ms, 4 to 6 ms at 95% and 17 ms as the longest. In a project of 5000 files, a Bash call waits about 80 ms for its three hooks together.
+In two real runs with four Claude Code agents each, `cfork report` had a median of about 1 ms, 4 to 6 ms at 95% and 17 ms as the longest. In a project of 5000 files, a Bash call waits about 80 ms for its three hooks together. Codex's hooks take as long as Claude Code's: in the `latency` test a patch waited 2 ms before and 2 ms after, and 3 and 30 ms in a project of 5000 files (medians).
 
 To follow the folder or any branch from another process, use the daemon's socket, as `cfork watch [view]` does: it prints one line of JSON per batch of changed files, the first with every path there is. In Rust it is `Core::subscribe` and `Core::snapshot`.

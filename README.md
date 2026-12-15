@@ -23,8 +23,8 @@ In one folder they find out while they are still working. It is less quiet, but 
 cargo install --git https://github.com/morris178/clusterfork cfork
 
 cd my-project    # a Git repository
-cfork init       # hooks for Claude Code, and a short note for agents
-claude           # in as many terminals as you dare
+cfork init       # hooks for Claude Code and Codex, and a short note for agents
+claude           # or codex, in as many terminals as you dare
 ```
 
 No Rust at hand? **From the first release on** there will be ready-made programs for Linux on x86_64 and aarch64, which need nothing but Git:
@@ -36,7 +36,7 @@ install -D cfork-linux-*/cfork ~/.local/bin/cfork    # or wherever your PATH lea
 
 To build it, you need Linux, Git, a recent stable Rust and a C compiler. It isn't on crates.io. Nobody has tried it on macOS. On Windows itself it won't build. WSL 2 should do, but nobody has tried that either; keep the project in the Linux file system, not under `/mnt/c`.
 
-It works best with Claude Code, because that has hooks. `cfork init --t3` is for T3 Code. `cfork init --mcp` offers tools for reading and editing to other agents; they can also keep their own, but then Clusterfork only sees what ends up on disk. Sessions that were already running have to be restarted once.
+It works with Claude Code and Codex, also at the same table. Codex wants to be asked first: start `codex` in the folder once and trust the hooks that call `cfork`, or its agents get no notes. [What else is different there](crates/cfork/README.md#codex). `cfork init --t3` is for T3 Code. `cfork init --mcp` offers tools for reading and editing to all other agents; they can also keep their own, but then Clusterfork only sees what ends up on disk. Sessions that were already running have to be restarted once.
 
 | | |
 |---|---|
@@ -111,7 +111,7 @@ It does actually help with the load.
 
 - [The page](https://morris178.github.io/clusterfork/): with a toy to make a mess in
 - [Manual](crates/cfork/README.md): all commands, live previews, known limits
-- [Skill for agents](skills/clusterfork/SKILL.md): copy the folder into your project's `.claude/skills/`
+- [Skill for agents](skills/clusterfork/SKILL.md): copy the folder into your project's `.claude/skills/`, and for Codex into `.agents/skills/`
 - [Why it is built this way](docs/spec.md), and the [exact rules](docs/engine-semantics.md)
 
 ## Licence

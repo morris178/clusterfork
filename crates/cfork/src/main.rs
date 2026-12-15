@@ -560,17 +560,29 @@ fn doctor(repo: &Repo) -> Result<ExitCode> {
         print(&format!("{}   {text}", if ok { "ok " } else { "BAD" }));
     };
     line(repo.initialised(), format!("set up in {}", repo.root.display()));
-    let settings =
-        std::fs::read_to_string(repo.root.join(".claude/settings.local.json")).unwrap_or_default();
-    let command = settings.lines().find_map(|l| {
-        let c = l.trim().strip_prefix("\"command\": \"")?.trim_end_matches([',', '"']);
-        c.strip_suffix(" hook")
-            .filter(|c| c.trim_matches('\'').ends_with("cfork"))
-            .map(|c| c.trim_matches('\'').to_string())
-    });
-    match command {
+    let command = |file: &str, end: &str| {
+        let settings = std::fs::read_to_string(repo.root.join(file)).unwrap_or_default();
+        settings.lines().find_map(|l| {
+            let c = l.trim().strip_prefix("\"command\": \"")?.trim_end_matches([',', '"']);
+            c.strip_suffix(end)
+                .filter(|c| c.trim_matches('\'').ends_with("cfork"))
+                .map(|c| c.trim_matches('\'').to_string())
+        })
+    };
+    match command(".claude/settings.local.json", " hook") {
         Some(c) => line(Path::new(&c).is_file(), format!("Claude Code's hooks call {c}")),
         None => line(false, "no hooks in .claude/settings.local.json; run `cfork init`".into()),
+    }
+    // Whether the user has trusted them is Codex's secret.
+    match command(".codex/hooks.json", " hook codex") {
+        Some(c) => line(
+            Path::new(&c).is_file(),
+            format!("Codex's hooks call {c}, once you have trusted them (/hooks in Codex)"),
+        ),
+        None if init::codex_in_use(repo) => {
+            print("note  no hooks in .codex/hooks.json; for Codex, run `cfork init --codex`")
+        }
+        None => {}
     }
     let path = std::env::var_os("PATH").unwrap_or_default();
     let found = std::env::split_paths(&path).map(|d| d.join("cfork")).find(|p| p.is_file());
