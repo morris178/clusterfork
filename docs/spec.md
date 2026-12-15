@@ -195,6 +195,8 @@ So a branch in mid-change is held back alone, and the gate decides where a multi
 
 **A broken app [N].** `cfork dev` reads its server's output for errors with a place and for pages that answer with a server error, and after each publication asks for the pages in use. It keeps a list of what is broken now and sends that to the daemon whenever it changes. A list instead of events, so that a restart of either side loses nothing. The daemon looks for the cause in this order: the author of the line, if it was written since the page last worked; authors of other changes to that file since then; authors of anything since then; without such a position, the author of the line and whoever published right before the error. Changes that have landed are nobody's. Each cause is told once (`Core::raise`) and taken back when the page works again. Errors that only a browser shows are known if the framework prints them; they are over when a later publication does not bring them back. Hydration warnings are ignored. An error on a server with `--own` goes to its owner, and to the author only if no shared server runs that would show it.
 
+**Programs that are built [N].** Without hot reload a change needs a build and a start. `cfork dev` recognises the usual commands (`cargo run`, `go run`, a path below a build directory) or takes `--build`. It builds in the served directory and publishes nothing meanwhile, so a build sees one moment. The running program is replaced only after a build that worked, and only if the result is another one by content. Errors of the compiler and crashes are entries in the list of what is broken, with the last position that could be built, or whose program worked, in place of the page that last worked.
+
 **A server outlives the daemon [N].** It reconnects and gets the whole view again, or for `last-good` the log, of which it replays what is new. If the program has been replaced, the process executes the new one and hands over the child's process id, the pipes and the lock. Only the program in the place it was started from counts as new.
 
 **Limits.** Keeping app state across a reload is the framework's job. Ports are per served directory, and so are ignored files. Many agents on merged can cause reload storms: batches arriving within a minimum interval (default 250 ms, **[O]**) are combined, and config or lockfile changes that force a full restart are flagged to their author. An install runs beside the publications and holds back only what needs it **[N]**.
@@ -243,7 +245,7 @@ Notes arrive with the agent's next tool call **[P]**. A file system cannot deliv
 | `cfork hide <branch\|edit>` / `unhide` | Shows what else goes with it first |
 | `cfork yield <clash>` | Withdraw the losing edit **[N]** |
 | `cfork try --hidden` | Start a private attempt **[N]** |
-| `cfork dev <view> [--own <path>] -- <cmd>` | Dev server on a served directory, with data of its own **[N]** |
+| `cfork dev <view> [--own <path>] [--build <cmd>] -- <cmd>` | Dev server on a served directory, or a program that is built there, with data of its own **[N]** |
 | `cfork snapshot` | Snapshot now |
 | `cfork land <branch>` | To Git. `--dry-run` only lists, `--after <agent>` waits for another landing. Stops if unattributed edits would be left out: `--with <file>` takes them along, `--leave` does not. Names files of the person that it leaves out. `--all` takes everybody's work and refuses while others are in the middle of a turn, unless `--unfinished` |
 

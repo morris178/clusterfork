@@ -70,7 +70,7 @@ Whole-folder Git commands by agents (`git stash`, `git reset --hard`, `git check
 | `cfork yield <e12>` | Settle a clash by keeping what is in the file |
 | `cfork try --hidden <name>` | Start a private attempt that others don't see |
 | `cfork check [merged\|mine\|<branch>] -- <command>` | Run a command on an exact copy of the folder, which is merged and the default, or of one branch with what it builds on. Also `--without <name>`. Without a command it runs `git config cfork.test`. Two checks of the same view take turns, and the second says whom it waits for. What a compiler leaves there is [used again](#kept-builds) by the next check, also of another view. |
-| `cfork dev <view> [--own <path>] [--fresh] -- <command>`, `cfork dev --list` | Run a dev server on a view, if you like with data of its own, or list this project's servers |
+| `cfork dev <view> [--own <path>] [--fresh] [--build '<command>'] -- <command>`, `cfork dev --list` | Run a dev server on a view, or [a program that is built](#programs-that-are-built), if you like with data of its own, or list what runs in this project |
 | `cfork land <branch> -m "…" [--test "…"]` | Commit a branch together with what it builds on. Your index and everybody else's work stay as they are. The test command runs on exactly the tree to be committed, with its own copy of `node_modules`; `git config cfork.test "pnpm build"` sets a default. |
 | `cfork land --dry-run` | Only say what the commit would contain: files, lines of others that come along and what of yours builds on them, what is left out, what stands in the way |
 | `cfork land --after <agent>` | Land by itself once that agent has landed, with the test if there is one. The asker gets a message with the result and may end its turn meanwhile. `--cancel` calls it off. |
@@ -125,6 +125,41 @@ An error on a server that an agent started with `--own` concerns that agent and 
 To find that out, `cfork dev` reads the server's output and after a change asks for `/`, for up to three pages that somebody opened in the last ten minutes, and for those that failed. From Vite it asks for the changed modules. It never asks for `/api` paths, for addresses with a query or for a logout page. The cause is the author of the line if it is new since the page last worked, otherwise whoever changed something since then. An error in a page that nobody has opened and no such request reaches stays unnoticed. Checked with Next.js 16.5 and Vite 8.3.
 
 A server goes on while the daemon is restarted and catches up afterwards. When `cfork` is updated, the running `cfork dev` continues as the new version, with the same server, port and directory. As a server needs the daemon, it starts again a second after `cfork stop`.
+
+### Programs that are built
+
+A game, a desktop app, a service in Go or a command line tool has no hot reload. For those `cfork dev` builds, starts, and does both again after a change:
+
+```sh
+cfork dev merged -- cargo run
+cfork dev merged -- go run ./cmd/api serve
+cfork dev merged -- ./build/app                      # built with CMake
+cfork dev merged --build 'make app' -- ./app --level 2
+git config cfork.build 'make app'
+```
+
+It builds by itself before:
+
+- `cargo run`, `go run`, `swift run` and `zig build run`, with their options, also behind `mise exec --` or `env A=b`
+- a program in the project that is not part of the view, if the root has a `Cargo.toml` (for programs in `target/`), `Package.swift` (`.build/`), `build.zig` (`zig-out/`), `CMakeLists.txt` (the first directory of the path is the build directory), a makefile or a `go.mod`
+- `make run` and the like in a project with C or C++ files and without a `package.json`. What `make` alone does is the build.
+
+For everything else there is `--build`, which goes through `sh -c` in the served directory. It takes precedence over the Git setting, and `--build ''` turns building off.
+
+What happens then:
+
+- **The old program runs until there is a new one.** Only after a build that worked it gets SIGTERM, with everything it has started, and SIGKILL if it is still there three seconds later. A build that fails changes nothing for whoever is using the program.
+- **The same program is not started again.** After a change to a README it goes on running. It also does if only a file changed that it reads while it runs; it finds the new one in its directory. If a command such as `node server.js` is run after `--build`, every change but to `.md` files starts it again.
+- **One build at a time.** Changes during a build wait for its end and then get one build together, so each build sees the files of one moment.
+- **A program that ends is left alone** until the next build makes another one. After a crash every change starts it again. There is no loop.
+- **Compile errors** go to whoever broke the build, with the line and what the compiler says to it: the author of the line if it is new since the last build that worked, otherwise whoever changed something since then. Warnings don't count. Known are the messages of rustc, Cargo, GCC, Clang, Go, Swift, Zig, CMake, make and the linker, and for others the first line with "error" and a place. If many files fail at once, the first five count.
+- **Crashes** are told in the same way, with the place if the program names one: a panic in Rust or Go, a failed assertion, AddressSanitizer. So is an exit code other than 0. Closing the window is no crash.
+
+`PORT` is set for a program, too, and stays the same when it starts again. If something answers there, it is asked for its pages like any server. The build directory is [kept](#kept-builds) for the next run. Files of the view can be written to there, as many builds copy them again and again, but a changed one is put back, except for lockfiles.
+
+The program's output goes through a pipe and it has no terminal. A program that draws in the terminal or reads keys there doesn't work this way. A window closes and opens again with each new version; what was in it is gone unless the program keeps it.
+
+Tried with Cargo, GCC, make, CMake with a Qt window, and Go, on Linux. Swift, Zig and macOS have not been tried.
 
 ### Choosing the gate
 

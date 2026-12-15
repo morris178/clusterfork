@@ -92,9 +92,10 @@ pub struct Issue {
 impl Issue {
     /// For somebody who hears of it now, perhaps long after a server saw it.
     pub fn told(&self) -> String {
-        match self.text.strip_suffix(')') {
+        let (first, rest) = self.text.split_at(self.text.find('\n').unwrap_or(self.text.len()));
+        match first.strip_suffix(')') {
             Some(text) if text.contains("seen on ") => {
-                format!("{text}, {})", util::ago(self.since))
+                format!("{text}, {}){rest}", util::ago(self.since))
             }
             _ => self.text.clone(),
         }

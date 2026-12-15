@@ -3,6 +3,7 @@
 
 use crate::agents::{Issue, Item};
 use crate::core::{Core, UNATTRIBUTED};
+use crate::program::Fault;
 use crate::util::{self, ago};
 use cfork_core::{At, Engine, Event, Id};
 use serde::{Deserialize, Serialize};
@@ -24,9 +25,27 @@ const QUIET: i64 = 10_000;
 
 type Names = BTreeSet<String>;
 
+/// What somebody has to repair.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Broken {
+    /// What a server prints or answers.
+    #[default]
+    Server,
+    /// The program cannot be built. Over with the next build that works.
+    Build,
+    /// It ended by itself, and not well. Over when it runs again.
+    Crash,
+}
+
 /// One thing that is broken, as a server sees it.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Trouble {
+    #[serde(default)]
+    kind: Broken,
+    /// Lines of code below the message.
+    #[serde(default)]
+    more: Vec<String>,
     /// The file with the error, or the page that fails.
     pub what: String,
     /// 0 for a page.
@@ -64,6 +83,9 @@ pub struct Server {
     pub id: String,
     pub view: String,
     pub port: u16,
+    /// Something to build and start, which need not listen on that port.
+    #[serde(default)]
+    pub program: bool,
     /// Whose branch runs it, if it has data of its own. Then it is nobody else's app.
     pub owner: Option<String>,
 }
@@ -104,8 +126,8 @@ impl Health {
         answer: impl Fn(String, Option<u16>) + Send + 'static,
     ) -> Health {
         let (ask, jobs) = channel();
-        let port = from.port;
-        std::thread::spawn(move || requests(port, &jobs, &answer));
+        let (port, restarts) = (from.port, from.program);
+        std::thread::spawn(move || requests(port, restarts, &jobs, &answer));
         Health {
             troubles: BTreeMap::new(),
             from,
@@ -141,11 +163,7 @@ impl Health {
             }
             self.wanted.extend(t.pages.iter().filter(|p| may_ask(p)).cloned());
         }
-        self.wanted.insert("/".into());
-        let mut recent: Vec<_> =
-            self.pages.iter().filter(|(p, s)| now - s.seen < RECENT && may_ask(p)).collect();
-        recent.sort_by_key(|(_, s)| -s.seen);
-        self.wanted.extend(recent.iter().take(3).map(|(p, _)| p.to_string()));
+        self.want_pages(now);
         if self.vite {
             // It looks at a module only when asked for it.
             let modules = paths.iter().filter(|p| is_module(p)).take(8);
@@ -153,6 +171,92 @@ impl Health {
             self.wanted.extend(modules);
         }
         self.due = now + 200;
+    }
+
+    /// What a build found, or that it went well. `good` is the last position that could be built.
+    pub fn built(
+        &mut self,
+        faults: Vec<Fault>,
+        at: At,
+        good: Option<Id>,
+        projection: Option<&Engine>,
+    ) {
+        self.now(Broken::Build, faults, at, good, projection);
+    }
+
+    /// What a program died of, or that it runs.
+    pub fn crashed(
+        &mut self,
+        fault: Option<Fault>,
+        at: At,
+        good: Option<Id>,
+        projection: Option<&Engine>,
+    ) {
+        self.now(Broken::Crash, fault.into_iter().collect(), at, good, projection);
+    }
+
+    /// These and no others of their kind. One that was there before keeps its age.
+    fn now(
+        &mut self,
+        kind: Broken,
+        faults: Vec<Fault>,
+        at: At,
+        good: Option<Id>,
+        projection: Option<&Engine>,
+    ) {
+        let time = util::now_ms();
+        let key = |f: &Fault| match (&f.path[..], kind) {
+            ("", Broken::Build) => "the build".to_string(),
+            ("", _) => "the program".to_string(),
+            (path, _) => path.to_string(),
+        };
+        let keys: Names = faults.iter().map(key).collect();
+        self.troubles.retain(|what, t| t.kind != kind || keys.contains(what));
+        for fault in faults {
+            let what = key(&fault);
+            let by = projection.filter(|_| fault.line > 0);
+            let by = by.map(|e| authors_in(e, &what, fault.line));
+            let t = self.troubles.entry(what.clone()).or_insert(Trouble {
+                kind,
+                more: vec![],
+                what,
+                line: fault.line,
+                text: String::new(),
+                pages: Names::new(),
+                at: at.clone(),
+                good,
+                by,
+                before: Names::new(),
+                since: time,
+                last: time,
+                repeats: true,
+                touched: None,
+                known: BTreeSet::new(),
+            });
+            (t.kind, t.last, t.repeats) = (kind, time, true);
+            if t.known.insert(alike(&fault.text)) {
+                (t.line, t.text, t.more) = (fault.line, fault.text, fault.more);
+                t.at = at.clone();
+            }
+        }
+    }
+
+    /// A program started anew, with what there was when its build began. It may be a server.
+    pub fn restarted(&mut self, at: At) {
+        let now = util::now_ms();
+        self.at = at;
+        let failing = self.troubles.values().flat_map(|t| &t.pages);
+        self.wanted.extend(failing.filter(|p| may_ask(p)).cloned());
+        self.want_pages(now);
+        self.due = now + 200;
+    }
+
+    fn want_pages(&mut self, now: i64) {
+        self.wanted.insert("/".into());
+        let mut recent: Vec<_> =
+            self.pages.iter().filter(|(p, s)| now - s.seen < RECENT && may_ask(p)).collect();
+        recent.sort_by_key(|(_, s)| -s.seen);
+        self.wanted.extend(recent.iter().take(3).map(|(p, _)| p.to_string()));
     }
 
     /// What was shown since this position lacked something that comes only now.
@@ -249,12 +353,7 @@ impl Health {
         time: i64,
         projection: Option<&Engine>,
     ) {
-        let by = projection.map(|e| {
-            let lines = e.blame(&At::merged(e.head()), &path).unwrap_or_default();
-            let why = lines.get(line - 1);
-            let edits = why.into_iter().flat_map(|w| w.also.iter().chain([&w.edit]));
-            edits.filter_map(|&id| Some(e.edit(id)?.by.author.clone())).collect()
-        });
+        let by = projection.map(|e| authors_in(e, &path, line));
         let page = self.failed.take().filter(|(_, t)| time - t < 1000).map(|f| f.0);
         let page = page.or_else(|| (self.vite && is_module(&path)).then(|| self.module(&path)));
         // Once. Our own request prints the same error, and then that would go on and on.
@@ -264,6 +363,8 @@ impl Health {
         let good = page.as_ref().and_then(|p| self.pages.get(p)?.good);
         let recent = time - self.published < 5000;
         let new = Trouble {
+            kind: Broken::Server,
+            more: vec![],
             what: path.clone(),
             line,
             text: String::new(),
@@ -355,6 +456,8 @@ impl Health {
                 let module = page.strip_prefix(&self.module(""));
                 let what = module.unwrap_or(&page).to_string();
                 self.troubles.entry(what.clone()).or_insert(Trouble {
+                    kind: Broken::Server,
+                    more: vec![],
                     what,
                     line: 0,
                     text,
@@ -406,7 +509,8 @@ impl Health {
         let due: Vec<Value> = (self.troubles.values())
             .filter(|t| t.since <= before || known(t))
             .map(|t| {
-                json!({ "what": t.what, "line": t.line, "text": t.text, "pages": t.pages,
+                json!({ "kind": t.kind, "more": t.more,
+                    "what": t.what, "line": t.line, "text": t.text, "pages": t.pages,
                     "at": t.at, "good": t.good, "by": t.by, "before": t.before })
             })
             .collect();
@@ -418,6 +522,14 @@ impl Health {
         self.reported = Some(new.clone());
         Some(new)
     }
+}
+
+/// Who wrote a line of a view that is no plain position in the log.
+fn authors_in(e: &Engine, path: &str, line: usize) -> Names {
+    let lines = e.blame(&At::merged(e.head()), path).unwrap_or_default();
+    let why = line.checked_sub(1).and_then(|l| lines.get(l));
+    let edits = why.into_iter().flat_map(|w| w.also.iter().chain([&w.edit]));
+    edits.filter_map(|&id| Some(e.edit(id)?.by.author.clone())).collect()
 }
 
 /// How React begins when the HTML of the server is not what the browser makes of the page. The
@@ -481,7 +593,7 @@ fn request(line: &str) -> Option<(bool, String, u16)> {
 }
 
 /// The first "path:line" of a file in the view, or Python's way to write it.
-fn location<'a>(line: &'a str, has: &dyn Fn(&str) -> bool) -> Option<(&'a str, usize)> {
+pub fn location<'a>(line: &'a str, has: &dyn Fn(&str) -> bool) -> Option<(&'a str, usize)> {
     if let Some((path, rest)) = line.split_once("File \"").and_then(|x| x.1.split_once('"'))
         && let Some(rest) = rest.strip_prefix(", line ")
     {
@@ -512,15 +624,27 @@ fn location<'a>(line: &'a str, has: &dyn Fn(&str) -> bool) -> Option<(&'a str, u
 
 // ---- asking for pages ----
 
-fn requests(port: u16, jobs: &Receiver<Vec<String>>, answer: &impl Fn(String, Option<u16>)) {
+fn requests(
+    port: u16,
+    restarts: bool,
+    jobs: &Receiver<Vec<String>>,
+    answer: &impl Fn(String, Option<u16>),
+) {
     // The server takes a moment to start, and some commands never listen.
     let until = Instant::now() + Duration::from_secs(60);
     while connect(port).is_none() && Instant::now() < until {
         std::thread::sleep(Duration::from_millis(250));
     }
+    let mut listened = false;
     for pages in jobs {
+        // A program that has just started again takes its moment, too.
+        let until = Instant::now() + Duration::from_secs(10);
+        while restarts && listened && connect(port).is_none() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(100));
+        }
         for page in pages {
             let status = ask(port, &page);
+            listened |= status.is_some();
             answer(page, status);
         }
     }
@@ -605,20 +729,37 @@ impl Core {
             let field = |name: &str| t[name].as_str().unwrap_or_default();
             let (what, line) = (field("what"), t["line"].as_u64().unwrap_or(0) as usize);
             let key = format!("{APP}:{scope}:{what}");
-            let mut text = match line {
-                0 => format!("{app} is broken: {} (", field("text")),
-                n => format!("{app} is broken at {what}:{n}: {} (", field("text")),
+            let kind = Broken::deserialize(&t["kind"]).unwrap_or_default();
+            let mut text = match (kind, line) {
+                (Broken::Server, 0) => format!("{app} is broken: "),
+                (Broken::Server, n) => format!("{app} is broken at {what}:{n}: "),
+                (Broken::Build, 0) => format!("{app} does not build: "),
+                (Broken::Build, n) => format!("{app} does not build: {what}:{n}: "),
+                (Broken::Crash, 0) => format!("{app} crashed: "),
+                (Broken::Crash, n) => format!("{app} crashed at {what}:{n}: "),
             };
+            text.push_str(&format!("{} (", field("text")));
             let pages = t["pages"].as_array().into_iter().flatten().filter_map(Value::as_str);
             let pages: Vec<&str> = pages.filter(|p| !p.starts_with("/@")).take(3).collect();
             if line > 0 && !pages.is_empty() {
                 text.push_str(&format!("{}: server error, ", pages.join(", ")));
             }
-            text.push_str(&format!("seen on {view}, http://localhost:{})", from.port));
+            match kind {
+                Broken::Server => {
+                    text.push_str(&format!("seen on {view}, http://localhost:{})", from.port));
+                }
+                _ => text.push_str(&format!("seen on {view})")),
+            }
             now.insert(key.clone());
             self.apps.orphans.remove(&key);
             // Which server and which pages it was first makes no difference.
-            let start = |text: &str| alike(text.rsplit_once(" (").map_or(text, |t| t.0));
+            let start = |text: &str| {
+                let text = text.lines().next().unwrap_or_default();
+                alike(text.rsplit_once(" (").map_or(text, |t| t.0))
+            };
+            for line in t["more"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                text.push_str(&format!("\n  {line}"));
+            }
             if self.issues.get(&key).is_some_and(|i| start(&i.text) == start(&text)) {
                 continue;
             }
@@ -809,7 +950,8 @@ mod tests {
     use super::*;
 
     fn health() -> Health {
-        let from = Server { id: "s".into(), view: "merged".into(), port: 1, owner: None };
+        let from =
+            Server { id: "s".into(), view: "merged".into(), port: 1, program: false, owner: None };
         Health::new(from, "/served/app".into(), At::merged(4), |_, _| {})
     }
 

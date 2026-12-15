@@ -44,7 +44,7 @@ It works best with Claude Code, because that has hooks. `cfork init --t3` is for
 | `cfork why bill.js:5` | Who wrote this line, for which task, and what was there before |
 | `cfork tell all "…"` | Like a standup, but somebody reads it |
 | `cfork hide checkout` | Take one agent's work out of the folder. `unhide` brings it back |
-| `cfork dev merged -- npm run dev` | Run the app with everybody's work in it |
+| `cfork dev merged -- npm run dev` | Run the app with everybody's work in it. `cargo run`, `go run .` and `./build/app` do as well |
 | `cfork land checkout -m "…"` | Commit one agent's work, with whatever it builds on |
 | `cfork eject` | Ask everybody to leave. All files stay as they are |
 
@@ -63,6 +63,10 @@ not in it.
 ```
 
 No file locks, no taking turns, no conflict markers.
+
+### Not only for websites
+
+`cfork dev merged -- cargo run` builds a program, starts it, and after a change builds it again. The old one keeps running until the new one is ready, so a window doesn't vanish because somebody forgot a semicolon. Whoever forgot it gets the compiler's message. It works for Rust, Go, C and C++. For the rest there is `--build`. [How it goes](crates/cfork/README.md#programs-that-are-built).
 
 ## The bill
 

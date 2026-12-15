@@ -27,6 +27,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
+mod native;
+use native::{Native, Place};
+
 #[derive(clap::Args)]
 pub struct Args {
     /// merged, last-good, a branch, or snap-eN (merged frozen at eN)
@@ -44,6 +47,10 @@ pub struct Args {
     /// Minimum milliseconds between publications
     #[arg(long, default_value_t = 250)]
     interval: u64,
+    /// Run this before the command and again after changes, then start the command anew. Not needed
+    /// for `cargo run` and the like. Default: `git config cfork.build`
+    #[arg(long, value_name = "COMMAND")]
+    build: Option<String>,
     /// Request a particular local port instead of allocating one
     #[arg(long)]
     port: Option<u16>,
@@ -371,8 +378,9 @@ impl Group {
 
     fn with_output(cmd: &mut Command) -> Result<(Self, [Option<OwnedFd>; 2])> {
         ensure!(!STOP.load(Ordering::Relaxed), "interrupted");
-        let mut child =
-            cmd.process_group(0).spawn().with_context(|| format!("starting {cmd:?}"))?;
+        let program = cmd.get_program().to_owned();
+        let start = || format!("starting {}", program.display());
+        let mut child = cmd.process_group(0).spawn().with_context(start)?;
         let output =
             [child.stdout.take().map(OwnedFd::from), child.stderr.take().map(OwnedFd::from)];
         Ok((Self::of(child.id() as i32)?, output))
@@ -1271,7 +1279,8 @@ fn metric(value: Value) {
 enum Message {
     Batch(Box<Frame>),
     Touched(PathBuf),
-    Output(String, i64),
+    /// A line, when it came, and whether it is from stderr.
+    Output(String, i64, bool),
     /// The answer to a request of our own: page and status.
     Answer(String, Option<u16>),
     /// Packages for a directory are there, or there is a reason why not.
@@ -1279,10 +1288,23 @@ enum Message {
     End(String),
 }
 
+fn forward_all(
+    out: &OwnedFd,
+    err: &OwnedFd,
+    tx: &mpsc::Sender<Message>,
+) -> Result<Vec<std::thread::JoinHandle<()>>> {
+    let pipe = |fd: &OwnedFd| fd.try_clone().map(fs::File::from);
+    Ok(vec![
+        forward(pipe(out)?, std::io::stdout(), tx.clone(), false),
+        forward(pipe(err)?, std::io::stderr(), tx.clone(), true),
+    ])
+}
+
 fn forward(
     mut r: impl Read + Send + 'static,
     mut w: impl Write + Send + 'static,
     tx: mpsc::Sender<Message>,
+    err: bool,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         let mut pending = Vec::new();
@@ -1305,7 +1327,7 @@ fn forward(
                         continue;
                     }
                     if !pending.is_empty() {
-                        let _ = tx.send(Message::Output(clean(&pending), util::now_ms()));
+                        let _ = tx.send(Message::Output(clean(&pending), util::now_ms(), err));
                         pending.clear();
                     }
                 } else if pending.len() < 8192 {
@@ -1314,18 +1336,19 @@ fn forward(
             }
         }
         if !pending.is_empty() {
-            let _ = tx.send(Message::Output(clean(&pending), util::now_ms()));
+            let _ = tx.send(Message::Output(clean(&pending), util::now_ms(), err));
         }
     })
 }
 
-fn server(
+/// Something to run in the served directory, with the data that belongs to it.
+fn command(
     repo: &Repo,
     args: &[String],
     root: &Path,
     own: &[String],
     port: u16,
-) -> Result<(Group, [Option<OwnedFd>; 2])> {
+) -> Result<Command> {
     let args: Vec<String> = args
         .iter()
         .map(|a| own::redirect(repo, root, own, a).unwrap_or_else(|| a.clone()))
@@ -1351,6 +1374,18 @@ fn server(
         )
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    Ok(cmd)
+}
+
+fn server(
+    repo: &Repo,
+    args: &[String],
+    root: &Path,
+    own: &[String],
+    port: u16,
+) -> Result<(Group, [Option<OwnedFd>; 2])> {
+    let mut cmd = command(repo, args, root, own, port)?;
+    let (program, argv) = args.split_first().context("missing command after --")?;
     // Vite ignores PORT. Pass it through the common package script forms.
     let tool = |s: &str| s.rsplit('/').next() == Some("vite");
     let script = argv.iter().find(|s| *s != "run" && *s != "run-script");
@@ -1411,6 +1446,10 @@ struct Live {
     newest: At,
     late: Option<Late>,
     view: String,
+    /// How often files were put in place. The program, if it is one, is behind by that.
+    shown: u64,
+    /// A program is built here and started again, so there is nobody to tell about single files.
+    native: bool,
 }
 
 fn update(files: &mut Files, changes: Vec<(String, Option<State>)>) {
@@ -1430,11 +1469,12 @@ impl Live {
         args: &Args,
         mut first: Frame,
         before: Option<&Handover>,
+        native: bool,
     ) -> Result<Self> {
         let app = root.path.join("app");
         let mut folder = match before {
             Some(h) => {
-                let mut folder = Folder::adopt(app, &h.paths, h.deps.clone(), false);
+                let mut folder = Folder::adopt(app, &h.paths, h.deps.clone(), native);
                 if h.keys != packages::KEYS && h.deps.is_some() {
                     // The same packages by another name. No reason to install them again.
                     folder.deps = Some(packages::key(&folder.files));
@@ -1442,7 +1482,7 @@ impl Live {
                 folder
             }
             None => {
-                let folder = Folder::new(repo, app, &root.own, false)?;
+                let folder = Folder::new(repo, app, &root.own, native)?;
                 own::give(repo, &folder.root, &root.own, args.fresh)?;
                 folder
             }
@@ -1464,12 +1504,35 @@ impl Live {
             ensure!(before.is_some(), e);
             eprintln!("cfork dev: {e:#}");
         }
-        folder.apply(files, &changed(&folder.files, files))?;
+        let paths = changed(&folder.files, files);
+        let shown = u64::from(!paths.is_empty());
+        folder.apply(files, &paths)?;
         let rebuilds = Rebuilds::default();
         let (log, at, view) = (first.log, first.at, first.view);
         let newest = at.clone();
         let (health, late) = (None, None);
-        Ok(Self { folder, strict, good, rebuilds, health, log, at, newest, late, view })
+        Ok(Self {
+            folder,
+            strict,
+            good,
+            rebuilds,
+            health,
+            log,
+            at,
+            newest,
+            late,
+            view,
+            shown,
+            native,
+        })
+    }
+
+    /// For people, that is too much beside what a compiler prints.
+    fn metric(&self, value: Value) {
+        use std::io::IsTerminal;
+        if !self.native || !std::io::stderr().is_terminal() {
+            metric(value);
+        }
     }
 
     /// From here on installs run beside everything else.
@@ -1607,7 +1670,7 @@ impl Live {
             if held.is_empty() {
                 self.at = at;
             }
-            metric(json!({"view":self.view,"batch":number,"combined":count,"files":0,
+            self.metric(json!({"view":self.view,"batch":number,"combined":count,"files":0,
                 "written_ms":null,"edit_time_ms":start,"held":held}));
             return Ok(false);
         }
@@ -1619,7 +1682,7 @@ impl Live {
                 || p.contains(".config.")
                 || p.ends_with("tsconfig.json")
         });
-        if let Some(p) = restart {
+        if let Some(p) = restart.filter(|_| !self.native) {
             let text =
                 format!("{} changed in {}. The dev server may need a restart.", p, self.view);
             eprintln!("cfork dev: {text}");
@@ -1644,9 +1707,10 @@ impl Live {
         let publishing = util::now_ms();
         self.folder.apply(next, &paths)?;
         let time = util::now_ms();
-        metric(json!({"view":self.view,"batch":number,"combined":count,"files":paths.len(),
+        self.shown += 1;
+        self.metric(json!({"view":self.view,"batch":number,"combined":count,"files":paths.len(),
             "written_ms":time-start,"edit_time_ms":start,"authors":authors}));
-        if let Some(h) = &mut self.health {
+        if let Some(h) = self.health.as_mut().filter(|_| !self.native) {
             h.published(&paths, self.at.clone(), authors);
         }
         // Keep a bounded window even for commands that never report rebuilds.
@@ -1810,6 +1874,9 @@ struct Handover {
     keys: u32,
     told: Names,
     troubles: Value,
+    /// A program to build and start again. Without a process it has ended.
+    #[serde(default)]
+    native: Option<native::State>,
 }
 
 impl Handover {
@@ -1824,23 +1891,26 @@ impl Handover {
 }
 
 struct Running {
-    child: Group,
+    /// `None` if a program has not been built yet, or has ended.
+    child: Option<Group>,
     port: u16,
-    out: OwnedFd,
-    err: OwnedFd,
+    out: Option<OwnedFd>,
+    err: Option<OwnedFd>,
     lock: fs::File,
+    /// Whose it is, for `--list`.
+    name: String,
 }
 
 impl Running {
     /// Goes on as the new program. Returns only if that fails.
-    fn hand_over(&self, live: &Live, root: &Root) -> Result<()> {
+    fn hand_over(&self, live: &Live, root: &Root, native: Option<&Native>) -> Result<()> {
         use rustix::io::{FdFlags, fcntl_setfd};
         let troubles = live.health.as_ref().map(|h| &h.troubles);
         let state = Handover {
-            pid: self.child.pid.as_raw_nonzero().get(),
+            pid: self.child.as_ref().map_or(0, |c| c.pid.as_raw_nonzero().get()),
             port: self.port,
-            out: self.out.as_raw_fd(),
-            err: self.err.as_raw_fd(),
+            out: self.out.as_ref().map_or(-1, AsRawFd::as_raw_fd),
+            err: self.err.as_ref().map_or(-1, AsRawFd::as_raw_fd),
             lock: self.lock.as_raw_fd(),
             own: root.own.clone(),
             paths: live.folder.files.keys().cloned().collect(),
@@ -1848,11 +1918,13 @@ impl Running {
             keys: packages::KEYS,
             told: live.good.iter().flat_map(|g| g.told.iter().cloned()).collect(),
             troubles: serde_json::to_value(troubles)?,
+            native: native.map(Native::state),
         };
         let file = root.path.join("handover");
         fs::write(&file, serde_json::to_vec(&state)?)?;
         let keep = |flags| {
-            for fd in [self.out.as_fd(), self.err.as_fd(), self.lock.as_fd()] {
+            let output = [&self.out, &self.err].into_iter().flatten().map(|fd| fd.as_fd());
+            for fd in output.chain([self.lock.as_fd()]) {
                 fcntl_setfd(fd, flags)?;
             }
             Ok::<_, anyhow::Error>(())
@@ -1889,13 +1961,15 @@ pub fn run(repo: &Repo, here: &Path, args: Args) -> Result<ExitCode> {
     let mut resumed = None;
     if let Some((path, h)) = Handover::take()? {
         // SAFETY: the program before us kept these open for us and nobody else has them.
-        let [out, err, lock] = [h.out, h.err, h.lock].map(|fd| unsafe { OwnedFd::from_raw_fd(fd) });
-        for fd in [&out, &err, &lock] {
+        let open = |fd| (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd) });
+        let [out, err, lock] = [h.out, h.err, h.lock].map(open);
+        for fd in [&out, &err, &lock].into_iter().flatten() {
             rustix::io::fcntl_setfd(fd, rustix::io::FdFlags::CLOEXEC)?;
         }
         let root = Root { repo: repo.clone(), path, own: h.own.clone() };
-        let child = Group::of(h.pid)?;
-        let running = Running { child, port: h.port, out, err, lock: lock.into() };
+        let child = (h.pid != 0).then(|| Group::of(h.pid)).transpose()?;
+        let lock = lock.context("no lock")?.into();
+        let running = Running { child, port: h.port, out, err, lock, name: String::new() };
         resumed = Some((root, running, h));
     }
     let own = own::paths(repo, here, &args.own)?;
@@ -1914,41 +1988,58 @@ pub fn run(repo: &Repo, here: &Path, args: Args) -> Result<ExitCode> {
     (ask["view"], ask["again"]) = (view.clone().into(), true.into());
     let owner = private.then(|| me.clone());
     let (tx, rx) = mpsc::channel();
-    let (root, mut running, mut live, troubles) = match resumed {
+    // A server from before `cfork` knew about programs stays what it was.
+    let program = match &resumed {
+        Some((.., h)) if h.native.is_none() => None,
+        _ => native::find(repo, &args, &first)?,
+    };
+    let builds = program.is_some();
+    let mut name = format!("by {me}");
+    let (root, mut running, mut live, troubles, state) = match resumed {
         Some((root, running, h)) => {
-            let live = Live::start(repo, &root, &args, first, Some(&h))?;
+            let live = Live::start(repo, &root, &args, first, Some(&h), builds)?;
             eprintln!("cfork dev: going on with the new cfork");
-            (root, running, live, h.troubles)
+            (root, running, live, h.troubles, h.native)
         }
         None => {
-            let (root, mut lock) = Root::new(repo, &home, &format!("{view}@{me}"), own, false)?;
-            let live = Live::start(repo, &root, &args, first, None)?;
+            let (root, mut lock) = Root::new(repo, &home, &format!("{view}@{me}"), own, builds)?;
+            let live = Live::start(repo, &root, &args, first, None, builds)?;
             let socket = TcpListener::bind(("127.0.0.1", args.port.unwrap_or(0)))?;
             let port = socket.local_addr()?.port();
             drop(socket);
-            let dir = &live.folder.root;
-            let (child, output) = server(repo, &args.command, dir, &root.own, port)?;
-            let mut name = format!(
-                "{view}  http://localhost:{port}  pid={}  {}  by {me}",
-                child.pid.as_raw_nonzero(),
-                dir.display()
-            );
             if !root.own.is_empty() {
                 name.push_str(&format!(", own {}", root.own.join(", ")));
             }
-            writeln!(lock, "{name}")?;
-            eprintln!("cfork dev: {name}");
-            let [Some(out), Some(err)] = output else { bail!("no output to read") };
-            (root, Running { child, port, out, err, lock }, live, Value::Null)
+            let dir = &live.folder.root;
+            let mut output = [None, None];
+            let mut child = None;
+            if builds {
+                eprintln!("cfork dev: {view}  PORT={port}  {}  {name}", dir.display());
+            } else {
+                let (group, pipes) = server(repo, &args.command, dir, &root.own, port)?;
+                let line = format!(
+                    "{view}  http://localhost:{port}  pid={}  {}  {name}",
+                    group.pid.as_raw_nonzero(),
+                    dir.display()
+                );
+                writeln!(lock, "{line}")?;
+                eprintln!("cfork dev: {line}");
+                (child, output) = (Some(group), pipes);
+            }
+            let [out, err] = output;
+            let running = Running { child, port, out, err, lock, name: String::new() };
+            (root, running, live, Value::Null, None)
         }
     };
+    running.name = name;
     if !frozen {
         {
             let (repo, tx) = (repo.clone(), tx.clone());
             std::thread::spawn(move || follow(&repo, &ask, reader, &tx));
         }
         let answers = tx.clone();
-        let from = Server { id, view: view.clone(), port: running.port, owner };
+        let port = running.port;
+        let from = Server { id, view: view.clone(), port, program: builds, owner };
         let root = live.folder.root.clone();
         let mut health = Health::new(from, root, live.at.clone(), move |page, status| {
             let _ = answers.send(Message::Answer(page, status));
@@ -1960,10 +2051,17 @@ pub fn run(repo: &Repo, here: &Path, args: Args) -> Result<ExitCode> {
     }
     live.folder.protect(tx.clone())?;
     live.install_aside(&tx);
-    let pipe = |fd: &OwnedFd| fd.try_clone().map(fs::File::from);
-    let out = forward(pipe(&running.out)?, std::io::stdout(), tx.clone());
-    let err = forward(pipe(&running.err)?, std::io::stderr(), tx);
+    let mut native = program.map(|p| Native::new(p, &root, &live, state));
+    let mut readers = vec![];
+    if let (Some(out), Some(err)) = (&running.out, &running.err) {
+        match &mut native {
+            Some(native) => native.read(out, err, &tx)?,
+            None => readers = forward_all(out, err, &tx)?,
+        }
+    }
     let mut queue = vec![];
+    // Nothing is published while a program is being built, so that it is all from one moment.
+    let mut later = vec![];
     let mut due = Instant::now();
     let mut looked = Instant::now();
     let mut build = daemon::build();
@@ -1972,14 +2070,26 @@ pub fn run(repo: &Repo, here: &Path, args: Args) -> Result<ExitCode> {
         if STOP.load(Ordering::Relaxed) {
             let news = live.health.as_mut().and_then(|h| h.end(false));
             live.tell(repo, news);
+            if let Some(native) = &mut native {
+                native.stop(&mut running);
+            }
             return Ok(ExitCode::from(130));
         }
-        if let Some(status) = running.child.try_wait()? {
+        let status = running.child.as_mut().map(Group::try_wait).transpose()?.flatten();
+        if let Some(status) = status {
+            if let Some(native) = &mut native {
+                native.ended(&mut live, &mut running, status, &rx, &mut later)?;
+                if frozen {
+                    return Ok(crate::code(status));
+                }
+                continue;
+            }
             drop(running);
-            let _ = out.join();
-            let _ = err.join();
+            for reader in readers {
+                let _ = reader.join();
+            }
             for message in rx.try_iter() {
-                if let Message::Output(s, time) = message {
+                if let Message::Output(s, time, _) = message {
                     live.line(&s, time)
                 }
             }
@@ -1994,7 +2104,8 @@ pub fn run(repo: &Repo, here: &Path, args: Args) -> Result<ExitCode> {
             if now != daemon::build()
                 && std::mem::replace(&mut build, now.clone()) == now
                 && !live.installing()
-                && let Err(e) = running.hand_over(&live, &root)
+                && !native.as_ref().is_some_and(Native::is_building)
+                && let Err(e) = running.hand_over(&live, &root, native.as_ref())
                 && !std::mem::replace(&mut said, true)
             {
                 eprintln!("cfork dev: {e:#}; trying again");
@@ -2002,6 +2113,13 @@ pub fn run(repo: &Repo, here: &Path, args: Args) -> Result<ExitCode> {
         }
         let news = live.health.as_mut().and_then(|h| h.tick(util::now_ms()));
         live.tell(repo, news);
+        if let Some(native) = native.as_mut().filter(|_| queue.is_empty()) {
+            let here = Place { repo, root: &root, port: running.port };
+            if let Some(code) = native.tick(&here, &mut live, &mut running, &tx, frozen)? {
+                return Ok(code);
+            }
+        }
+        let building = native.as_ref().is_some_and(Native::is_building);
         if !queue.is_empty() && Instant::now() >= due {
             if live.publish(repo, std::mem::take(&mut queue))? {
                 due = Instant::now() + Duration::from_millis(args.interval);
@@ -2016,31 +2134,38 @@ pub fn run(repo: &Repo, here: &Path, args: Args) -> Result<ExitCode> {
         };
         // A slow gate can leave many batches already waiting. Drain a
         // bounded burst before the next publication, even when it is due.
-        match rx.recv_timeout(wait) {
-            Ok(first) => {
-                for msg in std::iter::once(first).chain(rx.try_iter().take(1024)) {
-                    match msg {
-                        Message::Batch(f) if f.number == 0 => {
-                            if !queue.is_empty() {
-                                live.publish(repo, std::mem::take(&mut queue))?;
-                            }
-                            live.catch_up(repo, *f)?;
-                        }
-                        Message::Batch(f) => queue.push(*f),
-                        Message::Touched(p) => live.folder.verify(&p)?,
-                        Message::Output(s, time) => live.line(&s, time),
-                        Message::Answer(page, status) => {
-                            if let Some(h) = &mut live.health {
-                                h.answer(&page, status);
-                            }
-                        }
-                        Message::Installed(root) => live.installed(repo, &root)?,
-                        Message::End(e) => bail!("{e}"),
+        let mut messages = if building { vec![] } else { std::mem::take(&mut later) };
+        if messages.is_empty() {
+            match rx.recv_timeout(wait) {
+                Ok(first) => messages.push(first),
+                Err(mpsc::RecvTimeoutError::Disconnected) => std::thread::sleep(wait),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+        }
+        messages.extend(rx.try_iter().take(1024));
+        for msg in messages {
+            match msg {
+                Message::Batch(_) | Message::Installed(_) if building => later.push(msg),
+                Message::Batch(f) if f.number == 0 => {
+                    if !queue.is_empty() {
+                        live.publish(repo, std::mem::take(&mut queue))?;
+                    }
+                    live.catch_up(repo, *f)?;
+                }
+                Message::Batch(f) => queue.push(*f),
+                Message::Touched(p) => live.folder.verify(&p)?,
+                Message::Output(s, time, err) => match &mut native {
+                    Some(native) => native.line(s, err),
+                    None => live.line(&s, time),
+                },
+                Message::Answer(page, status) => {
+                    if let Some(h) = &mut live.health {
+                        h.answer(&page, status);
                     }
                 }
+                Message::Installed(root) => live.installed(repo, &root)?,
+                Message::End(e) => bail!("{e}"),
             }
-            Err(mpsc::RecvTimeoutError::Disconnected) => std::thread::sleep(wait),
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
     }
 }

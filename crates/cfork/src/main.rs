@@ -24,6 +24,7 @@ mod notes;
 mod own;
 mod packages;
 mod patch;
+mod program;
 mod repo;
 mod shell;
 mod store;

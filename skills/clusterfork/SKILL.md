@@ -20,6 +20,7 @@ Notes starting with `[clusterfork]` tell you what others changed. Trust them and
 
 **Running the app**
 - `cfork dev --list` first: there may be a server already. Otherwise `cfork dev merged -- <command>`.
+- Programs that are compiled work the same: `cfork dev merged -- cargo run`, `-- go run .`, `-- ./build/app`, or `--build 'make app' -- ./app`. It builds and starts them again after each change, so don't do that by hand.
 - `cfork dev merged --own <database file> -- <command>` before you change or delete data. The log covers files, not databases.
 
 **Committing**
