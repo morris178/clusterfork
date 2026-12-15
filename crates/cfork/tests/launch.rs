@@ -316,7 +316,7 @@ fn a_codex_without_hooks_does_not_go_unnoticed() {
     let at = p.root.join("../home/elsewhere/codex");
     std::fs::create_dir_all(at.parent().unwrap()).unwrap();
     // Not `sleep`, which on some systems is one program with many others and goes by its name.
-    std::fs::copy("/bin/sh", &at).unwrap();
+    std::os::unix::fs::symlink("/bin/sh", &at).unwrap();
     let mut codex = p.command(at.to_str().unwrap());
     let mut codex = codex.args(["-c", "sleep 60; true"]).stdin(Stdio::null()).spawn().unwrap();
     p.cfork(&["status"]);

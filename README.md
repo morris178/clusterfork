@@ -19,22 +19,30 @@ In one folder they find out while they are still working. It is less quiet, but 
 
 ## Install it anyway
 
-```sh
-cargo install --git https://github.com/morris178/clusterfork cfork
-
-cd my-project    # a Git repository
-cfork init       # hooks for Claude Code and Codex, and a short note for agents
-claude           # or `cfork codex`, in as many terminals as you dare
-```
-
-No Rust at hand? **From the first release on** there will be ready-made programs for Linux on x86_64 and aarch64, which need nothing but Git:
+On Linux, x86_64 or aarch64, with Git and nothing else:
 
 ```sh
 curl -L https://github.com/morris178/clusterfork/releases/latest/download/cfork-linux-$(uname -m).tar.gz | tar xz
 install -D cfork-linux-*/cfork ~/.local/bin/cfork    # or wherever your PATH leads
 ```
 
-To build it, you need Linux, Git, a recent stable Rust and a C compiler. It isn't on crates.io. Nobody has tried it on macOS. On Windows itself it won't build. WSL 2 should do, but nobody has tried that either; keep the project in the Linux file system, not under `/mnt/c`.
+Or build it yourself, with a recent stable Rust and a C compiler:
+
+```sh
+cargo install --git https://github.com/morris178/clusterfork cfork
+```
+
+Then set the table:
+
+```sh
+cd my-project    # a Git repository
+cfork init       # hooks for Claude Code and Codex, and a short note for agents
+claude           # or `cfork codex`, in as many terminals as you dare
+```
+
+Your `CLAUDE.md` and `AGENTS.md` survive this. `cfork init` adds one marked block at the end and touches nothing else in them, hooks you already have stay, and `cfork eject` takes out exactly what was put in.
+
+On macOS it builds, but some of its tests still fail there, so there is no download. On Windows itself it won't build. WSL 2 should do, but nobody has tried that; keep the project in the Linux file system, not under `/mnt/c`.
 
 It works with Claude Code and Codex, also at the same table. Start Codex with `cfork codex`: it runs Clusterfork's hooks without asking you to review them, and nobody else's. For T3 Code and plain `codex`, run `cfork trust --folder` once, or its agents get no notes. [What else is different there](crates/cfork/README.md#codex). `cfork init --t3` is for T3 Code. `cfork init --mcp` offers tools for reading and editing to all other agents; they can also keep their own, but then Clusterfork only sees what ends up on disk. Sessions that were already running have to be restarted once.
 
@@ -45,7 +53,7 @@ It works with Claude Code and Codex, also at the same table. Start Codex with `c
 | `cfork tell all "…"` | Like a standup, but somebody reads it |
 | `cfork hide checkout` | Take one agent's work out of the folder. `unhide` brings it back |
 | `cfork dev merged -- npm run dev` | Run the app with everybody's work in it. `cargo run`, `go run .` and `./build/app` do as well |
-| `cfork land checkout -m "…"` | Commit one agent's work, with whatever it builds on |
+| `cfork land checkout -m "…"` | Commit one agent's work, with whatever it builds on. `checkout/helper-2` is one subagent's part of it |
 | `cfork eject` | Ask everybody to leave. All files stay as they are |
 
 Everything else is in the [manual](crates/cfork/README.md).
@@ -80,7 +88,7 @@ Three or four Claude Opus 5.5 agents in one folder, on one computer:
 
 Nobody did the same work in separate worktrees for comparison, so this doesn't say that it's faster. And some of it was sent back to the kitchen:
 
-- 34 of the first 603 edits were recorded under the wrong name, or nobody's.
+- 34 of the first 603 edits were recorded under the wrong name, or nobody's. Later one script put another 31 on the human's tab. That is fixed; the human had an alibi.
 - One agent deleted test users from the shared database and broke the app for everybody for two minutes.
 - Two agents wrote the same bug fix at the same time. One compared them and threw its own away, because the other's was better. We have no process for dealing with a colleague like that.
 

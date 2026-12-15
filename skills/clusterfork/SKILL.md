@@ -28,6 +28,7 @@ Notes starting with `[clusterfork]` tell you what others changed. Trust them and
 - `cfork land --dry-run`: what the commit would contain, whose lines come along, what is left out.
 - Builds on somebody's uncommitted lines? `cfork land --after <agent> -m "..."` lands by itself after theirs. You may end your turn; the result comes as a message.
 - `cfork land -m "..." --test "<command>"` tests exactly the files to be committed.
+- Subagents share a branch. `cfork land` run by one commits its own part only; `cfork land <agent>/helper-2` does that from outside.
 - A file of yours is listed as left out: add `--with <file>`. Only if it really is yours.
 - Land small pieces often. Others may be waiting for them.
 

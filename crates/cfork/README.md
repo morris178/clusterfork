@@ -309,7 +309,7 @@ With the hooks running, Codex agents get the same notes, branches and commands a
 | Notes during a turn | After each group of tool calls | After each shell command, patch or MCP call. A refused patch brings none; they come with the next call. |
 | An edit made from an old version | Merged after Claude Code has refused it | The patch is rewritten before it is applied. If you approve patches yourself, you see the rewritten one. One that fits no version the agent can have seen is refused by Codex as usual. |
 | What the agent has read | Known from its Read tool | Only guessed from what its shell commands printed. In doubt it counts as not read, so it may be told about a change it has seen, or asked to settle a clash that is none. |
-| Subagents | Have their own names | The same, but as Codex calls nearly all of them "default", they are listed as "helper" |
+| Subagents | Have their own names, on the branch of their main agent. `cfork land <agent>/helper-2` commits one's part only | The same, but as Codex calls nearly all of them "default", they are listed as "helper" |
 | `cfork` commands | `status`, `why`, `tell`, `log`, `diff` and `yield` run without asking | The same six, by a rule, outside the sandbox. Others, such as `land`, `check` and `dev`, can't reach Clusterfork from inside the sandbox, so Codex has to ask you, unless it runs with `--yolo`. Where nobody can be asked, as in `codex exec`, they fail and say why. |
 | An agent whose branch is hidden | Goes on in a private copy | The same, but the copy is outside of what the sandbox lets it write to, so Codex asks you |
 | Waking an idle agent in a terminal | Not possible; it reads the message with your next prompt | Yes, through `codex queue`, after about ten seconds, while the session is open |
@@ -331,7 +331,7 @@ Tried with codex-cli 0.177.4: `codex exec`, a terminal session, Claude Code and 
 - A move is recognised only if the content stayed the same.
 - Hiding an edit doesn't undo a changed executable bit.
 - A lockfile landed for one branch alone is put together line by line and may need a fresh install.
-- Built for Linux. Not tried on macOS. It doesn't build on Windows, as it needs Unix sockets and file permissions. WSL 2 should work but hasn't been tried. Keep the project in the Linux file system there: under `/mnt/c`, saves made by Windows programs aren't reported to the watcher.
+- Built for Linux. On macOS it builds, but some of its tests fail. It doesn't build on Windows, as it needs Unix sockets and file permissions. WSL 2 should work but hasn't been tried. Keep the project in the Linux file system there: under `/mnt/c`, saves made by Windows programs aren't reported to the watcher.
 
 ## What Claude Code tells its hooks
 
