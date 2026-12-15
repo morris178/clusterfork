@@ -16,6 +16,7 @@ mod init;
 mod json;
 mod kinds;
 mod landing;
+mod launch;
 mod mcp;
 mod measure;
 mod model;
@@ -73,6 +74,13 @@ enum Cmd {
         /// Remove hooks and instructions and stop the daemon; the log stays
         #[arg(long)]
         remove: bool,
+    },
+    /// Start Codex here so that it runs Clusterfork's hooks without asking you to review them
+    #[command(disable_help_flag = true)]
+    Codex {
+        /// Anything that `codex` takes
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, value_name = "ARGS")]
+        args: Vec<String>,
     },
     /// Who is working on what, and open clashes
     Status {
@@ -257,6 +265,15 @@ fn run(cli: Cli) -> Result<ExitCode> {
             }
         }
     };
+    if let Cmd::Codex { args } = &cli.command {
+        // Where the user is, also if Claude Code's project is another.
+        let dir = cli.dir.clone().map_or_else(std::env::current_dir, Ok)?;
+        let (mut codex, said) = launch::codex(&dir, args)?;
+        said.iter().for_each(|s| eprintln!("cfork: {s}"));
+        // From here on this is Codex: the terminal, signals and the exit code are its own.
+        let e = std::os::unix::process::CommandExt::exec(&mut codex);
+        return Err(e).context("cannot start codex");
+    }
     let repo = match Repo::find(&here) {
         Ok(repo) => repo,
         Err(e) => origin_of_view(&here).ok_or(e)?,
@@ -301,7 +318,19 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 "Start agents in this folder as usual. Sessions that are already running have to be restarted.",
             );
             if codex {
-                print(init::CODEX_TRUST);
+                print(init::CODEX_START);
+                if t3 {
+                    print(
+                        "T3 Code starts Codex itself. There, trust the hooks once with plain `codex`, \
+                         or add this to \"Launch arguments\" in T3 Code's settings for Codex. It can \
+                         have only one hooks.state, so put the entries of several projects into the \
+                         same braces:",
+                    );
+                    match launch::for_t3(&repo) {
+                        Ok(text) => print(&text),
+                        Err(e) => print(&format!("({e:#})")),
+                    }
+                }
             }
         }
         Cmd::Status { json } => {
@@ -467,7 +496,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             })?;
         }
         Cmd::Mcp => mcp::run(&repo)?,
-        Cmd::Hook { .. } | Cmd::Daemon { .. } => unreachable!("handled above"),
+        Cmd::Codex { .. } | Cmd::Hook { .. } | Cmd::Daemon { .. } => unreachable!("handled above"),
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -573,12 +602,17 @@ fn doctor(repo: &Repo) -> Result<ExitCode> {
         Some(c) => line(Path::new(&c).is_file(), format!("Claude Code's hooks call {c}")),
         None => line(false, "no hooks in .claude/settings.local.json; run `cfork init`".into()),
     }
-    // Whether the user has trusted them is Codex's secret.
     match command(".codex/hooks.json", " hook codex") {
-        Some(c) => line(
-            Path::new(&c).is_file(),
-            format!("Codex's hooks call {c}, once you have trusted them (/hooks in Codex)"),
-        ),
+        Some(c) => {
+            line(Path::new(&c).is_file(), format!("Codex's hooks call {c}"));
+            match launch::look(repo) {
+                Ok(said) if said.is_empty() => {
+                    line(true, "`cfork codex` runs them without a review".into())
+                }
+                Ok(said) => said.iter().for_each(|s| print(&format!("note  {s}"))),
+                Err(e) => print(&format!("note  {e:#}")),
+            }
+        }
         None if init::codex_in_use(repo) => {
             print("note  no hooks in .codex/hooks.json; for Codex, run `cfork init --codex`")
         }

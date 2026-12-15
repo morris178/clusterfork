@@ -189,7 +189,7 @@ impl Agent {
             self.name,
             match self.harness {
                 Harness::Claude => "Restart the agent in this project with cfork hooks enabled.",
-                Harness::Codex => "Codex runs hooks once the user has trusted them: /hooks in Codex.",
+                Harness::Codex => "Start Codex with `cfork codex`, or trust the hooks: /hooks in Codex.",
             }
         ))
     }

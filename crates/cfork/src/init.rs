@@ -65,12 +65,13 @@ pub struct Options {
     pub instructions: bool,
 }
 
-/// What only the person can do: Codex runs nothing from a project that they have not looked at.
-pub const CODEX_TRUST: &str = "\
-Codex runs a project's hooks only after you have allowed them. Once, in this folder: start `codex`, \
-trust the folder if it asks, and at \"Hooks need review\" look at the hooks that call cfork and \
-trust them. Later, /hooks shows the same list. Without that, Codex agents get no notes and their \
-edits count as yours.";
+/// Codex runs nothing from a project that nobody has looked at.
+pub const CODEX_START: &str = "\
+Start Codex with `cfork codex`, and everything behind that goes to Codex: `cfork codex exec \"…\"`, \
+`cfork codex resume --last`. Codex runs a project's hooks only after a review, and this answers it \
+for Clusterfork's own hooks, for that run. If you start plain `codex`, trust the hooks that call \
+cfork at \"Hooks need review\", once; /hooks shows the list later. Without either, Codex agents get \
+no notes and their edits count as yours.";
 
 /// Whether somebody here works with Codex.
 pub fn codex_in_use(repo: &Repo) -> bool {
@@ -104,6 +105,43 @@ fn add_hooks(all: &mut Value, hooks: &[(&str, Option<&str>)], handler: impl Fn(&
     }
 }
 
+/// Where this cfork is.
+fn this_cfork() -> Result<String> {
+    let me = std::env::current_exe()?;
+    Ok(me.to_str().context("the path of cfork is not UTF-8")?.into())
+}
+
+/// The same, as a hook calls it.
+fn quoted_path() -> Result<String> {
+    let me = this_cfork()?;
+    Ok(if me.contains([' ', '\'', '"', '$']) {
+        format!("'{}'", me.replace('\'', "'\\''"))
+    } else {
+        me
+    })
+}
+
+fn add_codex_hooks(all: &mut Value, quoted: &str) {
+    add_hooks(all, CODEX_HOOKS, |event| {
+        // Codex gives the end of a session no more than 3 seconds.
+        let time = if event == "SessionEnd" { 3 } else { 30 };
+        let command = format!("{quoted} hook codex");
+        let mut hook = json!({ "type": "command", "command": command, "timeout": time });
+        if matches!(event, "UserPromptSubmit" | "PostToolUse") {
+            // Longer notes than 2500 tokens would go to a file. Ours are cut already.
+            hook["additionalContextLimit"] = 8000.into();
+        }
+        hook
+    });
+}
+
+/// What `.codex/hooks.json` has from us and nobody else.
+pub fn codex_hooks() -> Result<Value> {
+    let mut all = json!({});
+    add_codex_hooks(&mut all, &quoted_path()?);
+    Ok(all)
+}
+
 fn record(repo: &Repo) -> PathBuf {
     repo.state().join("installed.json")
 }
@@ -115,13 +153,7 @@ pub fn install(repo: &Repo, options: &Options) -> Result<Vec<String>> {
         uninstall(repo)?;
     }
     let root = &repo.root;
-    let me = std::env::current_exe()?;
-    let me = me.to_str().context("the path of cfork is not UTF-8")?;
-    let quoted = if me.contains([' ', '\'', '"', '$']) {
-        format!("'{}'", me.replace('\'', "'\\''"))
-    } else {
-        me.into()
-    };
+    let quoted = quoted_path()?;
 
     // First, so that nobody takes these files for somebody's work.
     let ours = OWN.iter().filter(|f| options.codex || !f.starts_with(".codex"));
@@ -173,17 +205,7 @@ pub fn install(repo: &Repo, options: &Options) -> Result<Vec<String>> {
         let path = root.join(".codex/hooks.json");
         change(&mut touched, &path, |old| {
             let mut all = parse(old, &path)?;
-            add_hooks(&mut all, CODEX_HOOKS, |event| {
-                // Codex gives the end of a session no more than 3 seconds.
-                let time = if event == "SessionEnd" { 3 } else { 30 };
-                let command = format!("{quoted} hook codex");
-                let mut hook = json!({ "type": "command", "command": command, "timeout": time });
-                if matches!(event, "UserPromptSubmit" | "PostToolUse") {
-                    // Longer notes than 2500 tokens would go to a file. Ours are cut already.
-                    hook["additionalContextLimit"] = 8000.into();
-                }
-                hook
-            });
+            add_codex_hooks(&mut all, &quoted);
             Ok(pretty(&all))
         })?;
         change(&mut touched, &root.join(".codex/rules/clusterfork.rules"), |_| Ok(codex_rules()))?;
@@ -201,7 +223,7 @@ pub fn install(repo: &Repo, options: &Options) -> Result<Vec<String>> {
         let path = root.join(".mcp.json");
         change(&mut touched, &path, |old| {
             let mut all = parse(old, &path)?;
-            all["mcpServers"]["cfork"] = json!({ "command": me, "args": ["mcp"] });
+            all["mcpServers"]["cfork"] = json!({ "command": this_cfork()?, "args": ["mcp"] });
             Ok(pretty(&all))
         })?;
         said.push("MCP server in .mcp.json".into());

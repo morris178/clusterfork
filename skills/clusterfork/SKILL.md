@@ -10,6 +10,7 @@ Notes starting with `[clusterfork]` tell you what others changed. Trust them and
 **Before you start**
 - `cfork status`: who is here, on what, and what is broken.
 - `cfork tell all "..."`: what you are about to do, and which files or names. Do this before a rename or a change to something shared, not after.
+- To start a Codex here, use `cfork codex exec "..."`. Plain `codex exec` silently leaves out hooks that nobody has reviewed, and then it gets no notes.
 
 **While you work**
 - Something broke that you didn't touch: `cfork why <file>:<line>` first. Its author may be halfway through.
