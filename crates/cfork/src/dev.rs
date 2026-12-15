@@ -1019,6 +1019,30 @@ impl History {
     }
 }
 
+/// Work that was not let in, and who has been told.
+struct Held {
+    why: String,
+    text: String,
+    branch: String,
+    /// Who wrote what is wrong, if that can be told.
+    culprits: Names,
+    since: i64,
+    /// What is missing may be on its way: files are written one after the other.
+    early: bool,
+    /// Those who wrote it know, and then whoever leads them.
+    told: u8,
+}
+
+/// How long something may be missing before its author hears of it, and then the main agent.
+const ON_ITS_WAY: i64 = 20_000;
+const STILL_MISSING: i64 = 180_000;
+
+/// For tests, which cannot wait for minutes.
+fn patience(of: i64) -> i64 {
+    let factor = std::env::var("CFORK_PATIENCE").ok().and_then(|v| v.parse::<f64>().ok());
+    (of as f64 * factor.unwrap_or(1.0)) as i64
+}
+
 struct LastGood {
     history: History,
     // These have not failed their gate. A held dependency made them
@@ -1028,8 +1052,8 @@ struct LastGood {
     installing: Names,
     /// Branches whose agents were told that their work is held.
     told: Names,
-    /// Why a branch is held, as it was printed. It is tried again with every change of others.
-    said: BTreeMap<String, String>,
+    /// What is held and why. It is tried again with every change of others.
+    said: BTreeMap<String, Held>,
     gate: Gate,
     // Used for blame when the accepted set is different from merged.
     projected: Option<Engine>,
@@ -1146,26 +1170,55 @@ impl LastGood {
                     w.trim_start_matches(|c: char| c.is_ascii_digit()).trim()
                 });
                 let why = if why.is_empty() { "the check fails" } else { why };
-                if self.said.insert(b.clone(), why.into()).is_none_or(|said| said != why) {
+                let known = self.said.get(&b).filter(|h| h.why == why);
+                if known.is_none() {
                     eprintln!("cfork dev: last-good held {b}: {why}");
                 }
                 if fine {
                     self.withdraw(repo, &b, &format!("last-good holds {b} only for {others} now"));
+                    let held = Held {
+                        why: why.into(),
+                        text: String::new(),
+                        branch: b.clone(),
+                        culprits: Names::new(),
+                        since: util::now_ms(),
+                        early: false,
+                        told: 2,
+                    };
+                    self.said.insert(b.clone(), held);
                 } else {
                     let also = if alone {
                         String::new()
                     } else {
                         format!(" (without the work of {others}, which is held too)")
                     };
-                    let text = format!(
-                        "last-good held {b}: {why}{also}. Fix it and your work goes in by itself."
-                    );
-                    authors.insert(b.clone());
-                    self.told.insert(b.clone());
-                    let key = format!("last-good {b}");
-                    let pid = std::process::id();
-                    let args = json!({"raise":key,"authors":authors,"text":text,"pid":pid});
-                    report(repo, args);
+                    let early = why.contains(MISSING);
+                    let then = if early {
+                        "Once that is there, the work goes in by itself."
+                    } else {
+                        "Fix it and your work goes in by itself."
+                    };
+                    let engine = match engine {
+                        Some(e) => e,
+                        None => history.project()?.1,
+                    };
+                    let mut culprits = culprits(&engine, &candidate, &edits, why);
+                    if culprits.is_empty() {
+                        culprits = std::mem::take(&mut authors);
+                        culprits.insert(b.clone());
+                    }
+                    let held = Held {
+                        why: why.into(),
+                        text: format!("last-good held {b}: {why}{also}. {then}"),
+                        branch: b.clone(),
+                        since: known.map_or_else(util::now_ms, |h| h.since),
+                        // What others change may make it somebody else's, or nobody's alone.
+                        told: known.filter(|h| h.culprits == culprits).map_or(0, |h| h.told),
+                        early,
+                        culprits,
+                    };
+                    self.said.insert(b.clone(), held);
+                    self.remind(repo);
                 }
                 tried_all |= alone;
                 self.history.held.insert(b, edits);
@@ -1236,11 +1289,62 @@ impl LastGood {
         Ok(passed)
     }
 
+    /// Tells those whose turn it is to hear of what is held.
+    fn remind(&mut self, repo: &Repo) {
+        let now = util::now_ms();
+        for (b, held) in &mut self.said {
+            let for_long = now - held.since >= patience(STILL_MISSING);
+            let mut to = held.culprits.clone();
+            match held.told {
+                0 if !held.early || now - held.since >= patience(ON_ITS_WAY) => held.told = 1,
+                1 if for_long => {
+                    held.told = 2;
+                    to.insert(held.branch.clone());
+                }
+                _ => continue,
+            }
+            self.told.insert(b.clone());
+            let (key, pid) = (format!("last-good {b}"), std::process::id());
+            report(repo, json!({"raise": key, "authors": to, "text": held.text, "pid": pid}));
+        }
+    }
+
     fn withdraw(&mut self, repo: &Repo, branch: &str, why: &str) {
         if self.told.remove(branch) {
             report(repo, json!({"settle": format!("last-good {branch}"), "text": why}));
         }
     }
+}
+
+const MISSING: &str = ": missing import ";
+
+/// Who wrote what a check complains of: the line it names, or the last change of that file. Only
+/// the authors of these edits count. Nobody if it names no file.
+fn culprits(engine: &Engine, files: &Files, edits: &BTreeSet<Id>, why: &str) -> Names {
+    let first = why.lines().next().unwrap_or_default();
+    let has = |p: &str| files.contains_key(p);
+    let (path, line) = if let Some((path, what)) = first.split_once(MISSING) {
+        let what = what.split_whitespace().next().unwrap_or_default();
+        let text = files.get(path).map(|f| String::from_utf8_lossy(&f.0).into_owned());
+        let line = text.and_then(|t| t.lines().position(|l| l.contains(what)));
+        (path, line.map(|l| l + 1))
+    } else if let Some((path, line)) = why.lines().find_map(|l| crate::health::location(l, &has)) {
+        (path, Some(line))
+    } else {
+        (first.split(": ").next().unwrap_or_default(), None)
+    };
+    let at = At::merged(engine.head());
+    let by = |id: &Id| Some(engine.edit(*id)?.by.author.clone());
+    let blame = engine.blame(&at, path).unwrap_or_default();
+    let why = line.and_then(|l| blame.get(l.checked_sub(1)?));
+    let wrote = why.into_iter().flat_map(|w| w.also.iter().chain([&w.edit]));
+    let found: Names = wrote.filter(|id| edits.contains(id)).filter_map(by).collect();
+    if !found.is_empty() {
+        return found;
+    }
+    let file = engine.files(&at).get(path).copied();
+    let here = |id: &&Id| file.is_some() && engine.edit(**id).map(|e| e.file) == file;
+    edits.iter().rev().find(here).and_then(by).into_iter().collect()
 }
 
 // ---- dev server output ----
@@ -2131,6 +2235,9 @@ pub fn run(repo: &Repo, here: &Path, args: Args) -> Result<ExitCode> {
             {
                 eprintln!("cfork dev: {e:#}; trying again");
             }
+        }
+        if let Some(good) = live.good.as_mut() {
+            good.remind(repo);
         }
         let news = live.health.as_mut().and_then(|h| h.tick(util::now_ms()));
         live.tell(repo, news);

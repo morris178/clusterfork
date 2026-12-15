@@ -547,3 +547,38 @@ fn what_is_fixed_before_anybody_read_it_is_never_told() {
     drop(s);
     wait_for(|| !broken(), LONG);
 }
+
+/// Six subagents were told "fix it" about a file that one of them was just about to write.
+#[test]
+fn what_is_missing_is_for_whoever_imports_it() {
+    let p = Project::new(&[("src/a.ts", "export const a = 1;\n")]);
+    let mut main = p.agent("First");
+    let (mut one, mut two) = (main.subagent("Worker"), main.subagent("Worker"));
+    let start = |patience: &str| {
+        let mut cfork = p.command("cfork");
+        cfork.env("CFORK_PATIENCE", patience);
+        Server::start(cfork, &["last-good"], WAIT)
+    };
+    let s = start("0.1"); // 2 s, and 18 s
+    two.write("src/two.ts", "export const two = 2;\n");
+    s.expect("src/two.ts", "export const two = 2;\n");
+    // In time nobody hears a word.
+    one.write("src/page.ts", "import { b } from './b';\nexport const p = b;\n");
+    wait_for(|| s.err.lock().unwrap().contains("missing import ./b"), LONG);
+    one.write("src/b.ts", "export const b = 1;\n");
+    s.expect("src/b.ts", "export const b = 1;\n");
+    for agent in [&mut main, &mut one, &mut two] {
+        assert!(!agent.read("src/a.ts").contains("last-good"));
+    }
+    // Then its author does, and nobody else.
+    one.write("src/more.ts", "import { c } from './c';\nexport const m = c;\n");
+    two.write("src/three.ts", "export const three = 3;\n");
+    wait_for(|| p.cfork(&["status"]).contains("missing import ./c"), LONG);
+    let said = one.read("src/a.ts");
+    assert!(said.contains("Once that is there, the work goes in by itself"), "{said}");
+    assert!(!two.read("src/a.ts").contains("last-good"));
+    assert!(!main.read("src/a.ts").contains("last-good"));
+    // Whoever leads them, if it stays like that.
+    wait_for(|| main.read("src/a.ts").contains("missing import ./c"), LONG);
+    assert!(!two.read("src/a.ts").contains("last-good"));
+}

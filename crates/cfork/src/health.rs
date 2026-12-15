@@ -22,6 +22,8 @@ const RECENT: i64 = 10 * 60 * 1000;
 /// An error that only a browser shows counts as gone if it doesn't come back this long after its
 /// file changed.
 const QUIET: i64 = 10_000;
+/// After so long an error that no page can show again is forgotten.
+const FADES: i64 = 300_000;
 
 type Names = BTreeSet<String>;
 
@@ -114,6 +116,8 @@ pub struct Health {
     due: i64,
     asking: bool,
     ask: Sender<Vec<String>>,
+    /// Troubles that were let go without anything having shown that they are over.
+    faded: Names,
     reported: Option<Value>,
 }
 
@@ -147,6 +151,7 @@ impl Health {
             due: 0,
             asking: false,
             ask,
+            faded: Names::new(),
             reported: None,
         }
     }
@@ -419,9 +424,11 @@ impl Health {
         if !ours || status < 300 {
             entry.good = Some(self.at.pos);
         }
+        let asked = may_ask(page);
         self.troubles.retain(|_, t| {
             let old = ours && !t.repeats || time <= t.last;
-            old || !t.pages.remove(page) || !t.pages.is_empty()
+            // Nobody may ever ask again for `/stream?window=1`. It does if the page works.
+            old || !t.pages.remove(page) || t.pages.iter().any(|p| !asked || may_ask(p))
         });
         if self.failed.as_ref().is_some_and(|f| f.0 == page) {
             self.failed = None;
@@ -475,8 +482,14 @@ impl Health {
                 self.wanted.extend(Some(page).filter(|p| may_ask(p)));
             }
         }
-        self.troubles.retain(|_, t| {
-            t.repeats || t.touched.is_none_or(|touched| now - touched.max(t.last) < QUIET)
+        self.troubles.retain(|what, t| {
+            // Seen once, and not on a page that could be asked for again.
+            let faded = !t.repeats && !t.pages.iter().any(|p| may_ask(p)) && now - t.last > FADES;
+            if faded {
+                self.faded.insert(what.clone());
+            }
+            let quiet = t.touched.is_some_and(|touched| now - touched.max(t.last) >= QUIET);
+            !faded && (t.repeats || !quiet)
         });
         if !self.asking && now >= self.due && !self.wanted.is_empty() {
             let pages: Vec<String> = std::mem::take(&mut self.wanted).into_iter().collect();
@@ -516,10 +529,13 @@ impl Health {
             .collect();
         let mut new = json!(self.from);
         new["troubles"] = due.clone().into();
+        // Not part of what makes a report new.
+        let faded = std::mem::take(&mut self.faded);
         if self.reported.is_none() && due.is_empty() || self.reported.as_ref() == Some(&new) {
             return None;
         }
         self.reported = Some(new.clone());
+        new["faded"] = json!(faded);
         Some(new)
     }
 }
@@ -796,8 +812,11 @@ impl Core {
         let gone: Vec<String> = before.into_iter().filter(|k| !self.apps.lists(k)).collect();
         for key in gone {
             let what = key.splitn(3, ':').nth(2).unwrap_or_default();
+            let faded = args["faded"].as_array().is_some_and(|f| f.iter().any(|w| w == what));
             let why = if args["end"] == true {
                 String::new()
+            } else if faded {
+                format!("{app}: the error in {what} has not been seen again.")
             } else {
                 format!("{app} works again ({what}).")
             };
@@ -989,9 +1008,32 @@ mod tests {
         h.line(" GET /users 200 in 12ms", 2000, &|_| false, None);
         assert!(h.troubles.is_empty());
 
+        // Nobody will ever ask for that window again.
+        feed(
+            &mut h,
+            " ⨯ Error: no such user\n    at load (lib/db.ts:7:9)\n GET /users 500 in 43ms\n\
+             \x20GET /api/stream?window=1&after=3 500 in 4ms",
+        );
+        assert_eq!(h.troubles["lib/db.ts"].pages.len(), 2);
+        h.line(" GET /users 200 in 12ms", 2100, &|_| false, None);
+        assert!(h.troubles.is_empty(), "{:?}", h.troubles);
+
         feed(&mut h, "⨯ ./app/page.tsx:5:1\nParsing ecmascript source code failed\n  4 | x");
         let text = "Parsing ecmascript source code failed";
         assert_eq!(only(&h), ("app/page.tsx".into(), 5, text.into()));
+    }
+
+    #[test]
+    fn an_error_that_no_page_can_show_again_fades() {
+        let mut h = health();
+        feed(&mut h, "[browser] TypeError: no role (lib/db.ts:7:9)");
+        assert_eq!(only(&h).0, "lib/db.ts");
+        assert!(h.tick(1000 + GRACE).unwrap()["faded"].as_array().unwrap().is_empty());
+        h.tick(1000 + FADES);
+        only(&h);
+        let last = h.tick(1001 + FADES).unwrap();
+        assert!(h.troubles.is_empty());
+        assert_eq!(last["faded"][0], "lib/db.ts");
     }
 
     #[test]
