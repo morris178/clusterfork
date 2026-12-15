@@ -483,8 +483,10 @@ impl Health {
             }
         }
         self.troubles.retain(|what, t| {
-            // Seen once, and not on a page that could be asked for again.
-            let faded = !t.repeats && !t.pages.iter().any(|p| may_ask(p)) && now - t.last > FADES;
+            // Not on a page that could be asked for again. What builds and crashes is tried anew.
+            let faded = t.kind == Broken::Server
+                && !t.pages.iter().any(|p| may_ask(p))
+                && now - t.last > FADES;
             if faded {
                 self.faded.insert(what.clone());
             }

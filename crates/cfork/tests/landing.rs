@@ -176,7 +176,7 @@ fn landing_after_somebody_else() {
         said.contains("first has landed, and then yours by itself. Landed second as")
     };
     wait_for(&mut told, LONG);
-    assert!(said.contains("not in it:\n  src/more.py (e"), "{said}");
+    assert!(said.contains("made it after you asked:\n  src/more.py (e"), "{said}");
     assert!(!p.cfork(&["status"]).contains("lands after"));
     // Nothing to wait for: at once.
     let said = p.cfork(&["land", "second", "--after", "first", "-m", "More"]);
@@ -443,5 +443,35 @@ fn a_landing_after_a_subagent() {
     one.bash_as_agent(&["land", "-m", "One"]);
     wait_for(|| head(&p) == "Two", LONG);
     assert_eq!(p.git(&["log", "-3", "--format=%s"]), "Two\nOne\nbase\n");
+    p.sound();
+}
+
+/// Two lines in a README stood beside somebody else's, and 22 finished files waited for it.
+#[test]
+fn a_file_can_be_left_out() {
+    let p = shop();
+    let (mut a, mut b) = (p.agent("First"), p.agent("Second"));
+    a.write("README.md", "one\n");
+    b.read("README.md");
+    b.edit("README.md", "one\n", "one\ntwo\n");
+    b.write("src/b.py", "b = 1\n");
+    b.write("docs/b/c.md", "c\n");
+    let said = b.bash_as_agent(&["land", "--dry-run"]);
+    assert!(said.contains("To commit the rest now: `--without README.md`"), "{said}");
+    assert!(p.fails(&["land", "second", "--without", "other"]).contains("nothing of other"));
+    let said = b.bash_as_agent(&["land", "-m", "B", "--without", "README.md", "--without", "docs"]);
+    assert!(said.contains("1 file") && !said.contains("by first"), "{said}");
+    assert!(said.contains("Left out as asked") && said.contains("docs/b/c.md"), "{said}");
+    assert_eq!(p.git(&["show", "--format=", "--name-only", "HEAD"]).trim(), "src/b.py");
+    assert_eq!(p.file("README.md"), "one\ntwo\n");
+    let said = p.fails(&["land", "first", "--without", "README.md"]);
+    assert!(said.contains("nothing but what you left out"), "{said}");
+    assert!(
+        p.cfork(&["land", "second", "--after", "first", "--without", "docs"]).contains("1 file")
+    );
+    p.cfork(&["land", "first", "-m", "A"]);
+    wait_for(|| head(&p) != "A" && head(&p) != "B", LONG);
+    assert_eq!(p.git(&["show", "HEAD:README.md"]), "one\ntwo\n");
+    assert!(p.git(&["status", "--short"]).contains("docs/"));
     p.sound();
 }

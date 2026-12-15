@@ -185,6 +185,9 @@ enum Cmd {
         /// although it is yours
         #[arg(long, value_name = "FILE|EDIT", conflicts_with = "all")]
         with: Vec<String>,
+        /// Leave this file, folder or edit (e12) out, and what builds on it. It stays uncommitted
+        #[arg(long, value_name = "FILE|EDIT")]
+        without: Vec<String>,
         /// Commit without the unattributed edits: they are not yours
         #[arg(long)]
         leave: bool,
@@ -491,6 +494,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             test,
             no_test,
             with,
+            without,
             leave,
             dry_run: dry,
             after,
@@ -498,7 +502,9 @@ fn run(cli: Cli) -> Result<ExitCode> {
         } => {
             let untested = test.is_none() && !no_test && test_command(&repo).is_none();
             let test = if no_test { None } else { test.or_else(|| test_command(&repo)) };
+            let without: Vec<String> = without.iter().map(|w| from_here(&repo, &here, w)).collect();
             let args = json!({
+                "without": without,
                 "branch": branch, "all": all, "unfinished": unfinished, "message": message, "with": with, "leave": leave,
                 "dry": dry, "untested": untested,
             });

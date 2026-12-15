@@ -809,6 +809,30 @@ impl Core {
                 return by_shell(only, true).unwrap_or_else(human);
             }
         }
+        // One that has written the file already is more likely busy with what comes after that.
+        let wrote = |s: &&&Shell| {
+            let file = self.model.files(&self.model.merged()).get(path).copied();
+            let here = |id: Id| {
+                let edit = self.model.edit(id);
+                edit.is_some_and(|(e, meta)| {
+                    Some(e.file) == file && meta.call.as_deref() == Some(&s.call)
+                })
+            };
+            file.is_some()
+                && (1..=self.model.pos())
+                    .rev()
+                    .take_while(|p| self.model.event(*p).is_some_and(|(_, m)| m.time >= s.since))
+                    .any(here)
+        };
+        if best >= Evidence::Reach {
+            let mut left = may.iter().filter(|s| !wrote(s));
+            if let Some(first) = left.next()
+                && sure(first)
+                && left.all(|s| s.agent == first.agent)
+            {
+                return by_shell(first, true).unwrap_or_else(human);
+            }
+        }
         let commands: Vec<String> = may.iter().map(|s| s.detail()).collect();
         let agents: Vec<_> = may.iter().filter_map(|s| self.agents.get(&s.agent)).collect();
         let names = agents.iter().map(|a| a.name.clone());

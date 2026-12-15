@@ -11,7 +11,7 @@ categories = ["command-line-utilities", "development-tools"]
 [dependencies]
 anyhow = "1"
 blake3 = { version = "1", default-features = false, features = ["std"] }
-cfork-core = { path = "../cfork-core", version = "=0.1.1" }
+cfork-core = { path = "../cfork-core", version = "=0.1.2" }
 clap = { version = "4", features = ["derive"] }
 globset = "0.4"
 ignore = "0.4"

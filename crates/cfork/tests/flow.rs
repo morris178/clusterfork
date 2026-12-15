@@ -1339,3 +1339,24 @@ fn what_one_of_two_subagents_made() {
     assert!(said.contains("1 file"), "{said}");
     p.sound();
 }
+
+/// It had written the README at its start and was still busy with other things.
+#[test]
+fn a_command_that_is_done_with_a_file_is_not_its_author_again() {
+    let p = Project::new(&[("README.md", "a\nb\nc\n")]);
+    let (a, b) = (p.agent("First"), p.agent("Second"));
+    let long = a.start("python3 -c \"open('README.md','a').write('first\\n')\"; sleep 3; true");
+    harness::wait_for(
+        || p.cfork(&["log", "README.md"]).contains("first  README.md +1"),
+        Duration::from_secs(2),
+    );
+    // Lines that only change their places tell nothing.
+    b.bash(
+        "python3 - <<'E'\np='README.md'; L=open(p).read().split('\\n')\nL[0],L[1]=L[1],L[0]\n\
+         open(p,'w').write('\\n'.join(L))\nE",
+    );
+    a.finish(long);
+    let log = p.cfork(&["log", "README.md"]);
+    assert!(log.lines().next().unwrap().contains("second  README.md"), "{log}");
+    p.sound();
+}

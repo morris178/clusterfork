@@ -70,6 +70,8 @@ struct Plan {
     left: Vec<String>,
     /// Edits of its own that are hidden.
     hidden: Vec<String>,
+    /// Left out with `--without`.
+    asked: Vec<String>,
     /// Why it cannot land as it is.
     stops: Vec<String>,
 }
@@ -190,9 +192,18 @@ impl Core {
         let gone = self.hidden_edits();
         let hidden = self.files_of(own.intersection(&gone), None);
         let own: BTreeSet<Id> = own.difference(&gone).copied().collect();
+        let out: Vec<&str> =
+            args["without"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        let unwanted = self.unwanted(&own, &out)?;
+        let asked = self.files_of(unwanted.iter(), None);
+        let own: BTreeSet<Id> = own.difference(&unwanted).copied().collect();
         let set = self.model.land_set_of(own.clone());
         if set.is_empty() {
-            let but = if hidden.is_empty() { "" } else { " but hidden edits" };
+            let but = match (hidden.is_empty(), asked.is_empty()) {
+                (_, false) => " but what you left out",
+                (false, _) => " but hidden edits",
+                _ => "",
+            };
             bail!("{branch} has nothing{but} that is not committed yet");
         }
         // A commit that silently lacks some of the agent's files looks finished and is not.
@@ -213,6 +224,11 @@ impl Core {
                 let near = self.unclear_near(&branch);
                 unclear.extend(self.files_of(near.difference(&set), Some(UNATTRIBUTED)));
             }
+            // Nobody has to say whose it is if it is not to be in there anyway.
+            unclear.retain(|line| {
+                let path = line.rsplit_once(" (").map_or(&line[..], |l| l.0);
+                !out.iter().any(|w| is_in(path, w))
+            });
             // What turned up while a landing waited is named in its result.
             if !unclear.is_empty() && args["leave"] != true && waited.is_none() {
                 stops.push(format!(
@@ -238,7 +254,7 @@ impl Core {
         }
         let files = land_files(&self.model, &self.repo, &self.model.landed_at(), &at)?;
         let along = if all { vec![] } else { self.along(&branch, &own, &set, &at) };
-        Ok(Plan { branch, all, own, set, files, along, left, hidden, stops })
+        Ok(Plan { branch, all, own, set, files, along, left, hidden, asked, stops })
     }
 
     /// Others who have not finished their turn, with their files in a landing.
@@ -383,8 +399,9 @@ impl Core {
             }
             let first = &plan.along[0].branch;
             out.push_str(&format!(
-                "\nTo let them commit those first: `cfork land {} --after {first}`",
-                plan.branch
+                "\nTo let them commit those first: `cfork land {} --after {first}`. To commit the \
+                 rest now: `--without {}`",
+                plan.branch, plan.along[0].path
             ));
         }
         if plan.all {
@@ -405,6 +422,9 @@ impl Core {
                 some_lines(&plan.left)
             ));
         }
+        if !plan.asked.is_empty() {
+            out.push_str(&format!("\nLeft out, as asked:\n  {}", some_lines(&plan.asked)));
+        }
         if !plan.hidden.is_empty() {
             out.push_str(&format!("\nLeft out, as hidden:\n  {}", some_lines(&plan.hidden)));
         }
@@ -412,6 +432,26 @@ impl Core {
             out.push_str(&format!("\nAs it is, it would not land. {stop}"));
         }
         out
+    }
+
+    /// Those of the edits that `--without` names, and what builds on them.
+    fn unwanted(&self, own: &BTreeSet<Id>, names: &[&str]) -> Result<BTreeSet<Id>> {
+        let mut out = BTreeSet::new();
+        for what in names {
+            let label = self.model.parse_label(what).filter(|_| !what.contains(['.', '/']));
+            let named: Vec<Id> = match label {
+                Some(e) => own.iter().copied().filter(|o| *o == e).collect(),
+                None => {
+                    let here = |e: &Id| is_in(&self.model.path_of_edit(*e), what);
+                    own.iter().copied().filter(here).collect()
+                }
+            };
+            ensure!(!named.is_empty(), "there is nothing of {what} in this landing to leave out");
+            out.extend(named);
+        }
+        let on: Vec<Id> = out.iter().flat_map(|&e| self.model.built_on(e)).collect();
+        out.extend(on.into_iter().filter(|e| own.contains(e)));
+        Ok(out)
     }
 
     /// Edits without a known author, or recorded as the person's, that an agent says are its own.
@@ -494,7 +534,7 @@ impl Core {
             text: String::new(),
             data: json!({
                 "branch": branch, "commit": commit, "parent": self.model.head, "edits": set,
-                "files": paths, "with": with, "along": plan.along, "left": plan.left, "hidden": plan.hidden,
+                "files": paths, "with": with, "along": plan.along, "left": plan.left, "hidden": plan.hidden, "asked": plan.asked,
                 "waited": args["waited"], "untested": args["untested"],
             }),
         })
@@ -567,6 +607,13 @@ impl Core {
                 some_lines(&left)
             ));
         }
+        let asked: Vec<String> = serde_json::from_value(args["asked"].clone()).unwrap_or_default();
+        if !asked.is_empty() {
+            out.push_str(&format!(
+                "\nLeft out as asked, and still uncommitted:\n  {}",
+                some_lines(&asked)
+            ));
+        }
         let hidden: Vec<String> =
             serde_json::from_value(args["hidden"].clone()).unwrap_or_default();
         if !hidden.is_empty() {
@@ -584,7 +631,7 @@ impl Core {
             let mut text = format!("{} has landed, and then yours by itself. {out}", w.after);
             if !later.is_empty() {
                 text.push_str(&format!(
-                    "\nMade after you asked for it, so not in it:\n  {}\n`cfork land {}` commits \
+                    "\nNot in it, as you left it out or made it after you asked:\n  {}\n`cfork land {}` commits \
                      that too.",
                     some_lines(&self.files_of(later.iter(), None)),
                     w.branch
@@ -917,6 +964,12 @@ impl Core {
         export(&self.repo, &tree, &self.copy_given(args)?)?;
         Ok(Reply { text: String::new(), data: json!({ "view": name }) })
     }
+}
+
+/// Whether a path is this file or in this folder.
+fn is_in(path: &str, what: &str) -> bool {
+    let what = what.strip_prefix("./").unwrap_or(what).trim_end_matches('/');
+    path.strip_prefix(what).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
 /// Whether this is who commits a branch, or the subagent of that name.
