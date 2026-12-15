@@ -1,0 +1,199 @@
+//! Who is working: sessions of a harness, their branches, and what each has in front of it.
+
+use crate::util;
+use cfork_core::{At, Id};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// A version of a file that an agent has read or written.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Copy {
+    pub at: At,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Know {
+    /// What the agent believes the file is: the last version it read or was told of, with its
+    /// own edits since.
+    pub mind: Copy,
+    /// Versions before that. A model sometimes works from these.
+    pub older: Vec<Copy>,
+    /// Which other branches it was told are in this file, and when.
+    #[serde(default)]
+    pub told: BTreeMap<String, i64>,
+    /// Definitions it was told are not what it read any more.
+    #[serde(default)]
+    pub outdated: BTreeSet<String>,
+    /// It has not read the file. Something it uses changed there, and it is about to hear of it.
+    #[serde(default)]
+    pub unread: bool,
+}
+
+impl Know {
+    pub fn new(mind: Copy) -> Know {
+        let (told, outdated) = (BTreeMap::new(), BTreeSet::new());
+        Know { mind, older: vec![], told, outdated, unread: false }
+    }
+
+    pub fn update(&mut self, mind: Copy) {
+        let old = std::mem::replace(&mut self.mind, mind);
+        self.outdated.clear();
+        self.older.retain(|c| c.text != old.text);
+        if old.text != self.mind.text {
+            self.older.insert(0, old);
+            self.older.truncate(3);
+        }
+    }
+
+    pub fn copies(&self) -> impl Iterator<Item = &Copy> {
+        std::iter::once(&self.mind).chain(&self.older)
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub enum Item {
+    /// A clash in which this agent's branch is a side. Skipped if settled before delivery.
+    Clash {
+        loser: Id,
+        lost: bool,
+    },
+    Tell {
+        from: String,
+        text: String,
+    },
+    /// Somebody else is at work in a file it has opened.
+    Presence {
+        branch: String,
+        path: String,
+    },
+    /// Something that happened to the agent's branch. Nothing to do about it.
+    News(String),
+    /// The same, but the agent has to act on it.
+    Todo(String),
+    /// A problem in `Core::issues`. Skipped if it is over before delivery.
+    Issue(String),
+}
+
+/// Something broken that lasts until somebody fixes it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Issue {
+    pub text: String,
+    /// Names of those who can fix it.
+    pub to: BTreeSet<String>,
+    /// Keys of the agents who have read it.
+    pub read: BTreeSet<String>,
+    pub since: i64,
+    /// The process that found it and will say when it is over.
+    #[serde(default)]
+    pub server: Option<i32>,
+}
+
+impl Issue {
+    /// For somebody who hears of it now, perhaps long after a server saw it.
+    pub fn told(&self) -> String {
+        match self.text.strip_suffix(')') {
+            Some(text) if text.contains("seen on ") => {
+                format!("{text}, {})", util::ago(self.since))
+            }
+            _ => self.text.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+pub enum Hooks {
+    #[default]
+    Unknown,
+    FirstCommand(u32),
+    Missing,
+    Seen,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Agent {
+    pub key: String,
+    pub session: String,
+    /// The harness's id of a subagent.
+    pub sub: Option<String>,
+    /// The author name on edits; the branch for a main agent.
+    pub name: String,
+    pub branch: String,
+    /// True once the name says something.
+    pub named: bool,
+    /// The name is the person's, or comes from the thread's title.
+    #[serde(default)]
+    pub titled: bool,
+    /// Names the branch had before, which others may have been told.
+    #[serde(default)]
+    pub was: BTreeSet<String>,
+    pub doing: String,
+    /// Names for the sentences of its first prompt.
+    #[serde(default)]
+    pub said: BTreeSet<String>,
+    /// T3 Code's thread and its command line tool.
+    pub thread: Option<String>,
+    pub t3: Option<String>,
+    pub last: i64,
+    /// Finished its turn and waits for a prompt.
+    pub idle: bool,
+    pub ended: bool,
+    pub inbox: Vec<Item>,
+    /// Files with changes it should hear about.
+    pub watch: BTreeSet<String>,
+    /// Clashes it was told about, by losing edit. It may settle those even if it is on neither
+    /// side.
+    #[serde(default)]
+    pub shown: BTreeSet<Id>,
+    /// Branches and files it was told its own edits build on.
+    #[serde(default)]
+    pub leans: BTreeSet<(String, String)>,
+    #[serde(default)]
+    pub hooks: Hooks,
+    pub introduced: bool,
+    /// Repeating the same request after a crash still needs its introduction.
+    #[serde(default)]
+    pub first_prompt: Option<String>,
+    /// Calls since the last batch event; more than one means this harness has no such event.
+    #[serde(default)]
+    pub unbatched: u32,
+    #[serde(skip)]
+    pub knows: BTreeMap<String, Know>,
+}
+
+impl Agent {
+    pub fn hook_warning(&self) -> Option<String> {
+        (self.live() && self.sub.is_none() && matches!(self.hooks, Hooks::Missing)).then(|| format!(
+            "Warning for {}: no hook events from this session. Shell edits may be credited to the person. Restart the agent in this project with cfork hooks enabled.",
+            self.name
+        ))
+    }
+
+    pub fn live(&self) -> bool {
+        !self.ended && util::now_ms() - self.last < 6 * 3600 * 1000
+    }
+
+    /// Recent enough that its edits are probably unfinished.
+    pub fn busy(&self) -> bool {
+        !self.ended && !self.idle && util::now_ms() - self.last < 15 * 60 * 1000
+    }
+
+    pub fn push(&mut self, item: Item) {
+        if !self.inbox.contains(&item) {
+            self.inbox.push(item);
+        }
+    }
+}
+
+/// An edit a harness tool is about to make, so that the file watcher does not take it for
+/// somebody else's.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Pending {
+    pub agent: String,
+    pub call: String,
+    pub tool: String,
+    pub input: serde_json::Value,
+    pub since: i64,
+    /// Log position when the tool started.
+    pub pos: Id,
+}

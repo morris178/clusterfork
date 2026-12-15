@@ -1,0 +1,886 @@
+//! The daemon's side of Claude Code's hooks.
+//!
+//! What was found out by trying (Claude Code 2.1.347), and what follows from it:
+//! - Edit works on a file that changed since it was read if `old_string` still matches, and then
+//!   tells the model to read the file again. The hook can take that advice back, by returning the
+//!   same output with `staleRecovered` off, and gives the changed lines instead.
+//! - If `old_string` no longer matches, or for Write on any changed file, the tool refuses before
+//!   PreToolUse runs and no PostToolUse or PostToolUseFailure follows. Only PostToolBatch reports
+//!   it, with the full input. There the edit is applied to the copy the model had read.
+
+use crate::agents::{Agent, Copy, Hooks, Item, Pending};
+use crate::core::{Core, apply_tool, same_text};
+use crate::kinds;
+use crate::measure::Measure;
+use crate::model::{self, Change};
+use crate::shell::{self, Shell};
+use crate::store::Meta;
+use crate::util;
+use cfork_core::{At, Clash, Id};
+use serde_json::{Value, json};
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+const EDITS: &[&str] = &["Edit", "Write", "MultiEdit", "NotebookEdit"];
+
+impl Core {
+    /// Returns what the hook should print, or null.
+    pub fn hook(&mut self, input: &Value, env: &Value) -> Value {
+        let event = input["hook_event_name"].as_str().unwrap_or_default().to_string();
+        let Some(key) = self.identify(input, env, &event) else { return Value::Null };
+        let tool = input["tool_name"].as_str().unwrap_or_default();
+        let output = match event.as_str() {
+            "SessionStart" => {
+                // After a compaction the model no longer has the files it read in front of it.
+                if matches!(input["source"].as_str(), Some("compact" | "clear")) {
+                    let agent = self.agents.get_mut(&key).expect("identified");
+                    let paths: Vec<String> = std::mem::take(&mut agent.knows).into_keys().collect();
+                    agent.watch.clear();
+                    paths.iter().for_each(|p| self.mark_known(&key, p));
+                }
+                Value::Null
+            }
+            "UserPromptSubmit" => {
+                self.all_done(&key);
+                let agent = self.agents.get_mut(&key).expect("identified");
+                agent.idle = false;
+                let first = !std::mem::replace(&mut agent.introduced, true);
+                let id = env["CFORK_PROMPT_ID"].as_str();
+                if first {
+                    agent.first_prompt = id.map(String::from);
+                }
+                let retry = id.is_some() && agent.first_prompt.as_deref() == id;
+                if first {
+                    self.want_title(&key, input["prompt"].as_str().unwrap_or_default());
+                }
+                let hello = if first || retry { self.introduction(&key) } else { None };
+                let news = self.deliver(&key);
+                context(&event, [hello, news].into_iter().flatten().collect::<Vec<_>>())
+            }
+            "PreToolUse" => self.before_tool(&key, tool, input),
+            "PostToolUse" | "PostToolUseFailure" => {
+                let mut out = self.after_tool(&key, tool, input, event == "PostToolUseFailure");
+                let agent = self.agents.get_mut(&key).expect("identified");
+                agent.unbatched += 1;
+                if agent.unbatched > 20 {
+                    // No batch events here, so this is the place for notes.
+                    if let Some(news) = self.deliver(&key) {
+                        out["additionalContext"] = news.into();
+                    }
+                }
+                if out.is_null() {
+                    Value::Null
+                } else {
+                    out["hookEventName"] = event.clone().into();
+                    json!({ "hookSpecificOutput": out })
+                }
+            }
+            "PostToolBatch" => {
+                self.agents.get_mut(&key).expect("identified").unbatched = 0;
+                let (first, whole) = self.recover_refused(&key, &input["tool_calls"]);
+                let news = self.deliver_after(&key, first, &whole);
+                context(&event, news.into_iter().collect())
+            }
+            "Stop" => self.before_stop(&key, input),
+            "SubagentStop" => {
+                self.agents.get_mut(&key).expect("identified").idle = true;
+                Value::Null
+            }
+            "SessionEnd" => {
+                self.sync();
+                let session = input["session_id"].as_str().unwrap_or_default();
+                for a in self.agents.values_mut().filter(|a| a.session == session) {
+                    (a.ended, a.idle) = (true, true);
+                }
+                let gone: Vec<String> =
+                    self.agents.values().filter(|a| a.ended).map(|a| a.key.clone()).collect();
+                gone.iter().for_each(|k| self.touch(k));
+                self.shells.retain(|s| !gone.contains(&s.agent));
+                Value::Null
+            }
+            _ => Value::Null,
+        };
+        self.touch(&key);
+        let said = &output["hookSpecificOutput"];
+        let said = said["additionalContext"].as_str().or(said["permissionDecisionReason"].as_str());
+        if let Some(said) = said.or(output["reason"].as_str()) {
+            // The harness does not show these to anybody but the agent.
+            eprintln!("to {} on {event}: {said}", self.agents[&key].name);
+        }
+        output
+    }
+
+    /// A hook call that came while no daemon was there. Nobody waits for an answer any more, so
+    /// notes stay where they are.
+    pub fn missed(&mut self, input: &Value, env: &Value) {
+        let event = input["hook_event_name"].as_str().unwrap_or_default();
+        if event.starts_with("PostToolUse") || event == "SessionEnd" {
+            self.hook(input, env);
+            return;
+        }
+        let Some(key) = self.identify(input, env, event) else { return };
+        if event == "PostToolBatch" {
+            let (first, _) = self.recover_refused(&key, &input["tool_calls"]);
+            if let Some(first) = first {
+                self.agents.get_mut(&key).expect("identified").push(Item::News(first));
+            }
+        } else if matches!(event, "Stop" | "SubagentStop") {
+            self.agents.get_mut(&key).expect("identified").idle = true;
+        }
+        self.touch(&key);
+    }
+
+    // ---- who ----
+
+    /// The name of the agent a hook call came from.
+    pub fn name_of(&self, input: &Value) -> String {
+        let session = input["session_id"].as_str().unwrap_or_default();
+        let sub = input["agent_id"].as_str().map(|s| format!("{session}/{s}"));
+        let agent = sub.and_then(|s| self.agents.get(&s)).or_else(|| self.agents.get(session));
+        agent.map_or_else(String::new, |a| a.name.clone())
+    }
+
+    /// The agent behind a hook or command, registered if new.
+    fn identify(&mut self, input: &Value, env: &Value, event: &str) -> Option<String> {
+        let session = input["session_id"].as_str()?;
+        let sub = input["agent_id"].as_str();
+        let now = util::now_ms();
+        if event == "UserPromptSubmit"
+            || event == "SessionStart"
+            || !self.agents.contains_key(session)
+        {
+            let prompt = input["prompt"].as_str();
+            self.meet(session, env, prompt);
+        }
+        // Even a subagent hook proves that the session has hooks here.
+        self.agents.get_mut(session)?.hooks = Hooks::Seen;
+        self.touch(session);
+        let key = match sub {
+            None => session.to_string(),
+            Some(sub) => {
+                let key = format!("{session}/{sub}");
+                if !self.agents.contains_key(&key) {
+                    let parent = self.agents.get(session)?.clone();
+                    let kind = input["agent_type"].as_str().unwrap_or("helper");
+                    let kind = if kind == "general-purpose" { "helper" } else { kind };
+                    let kind = util::slug(kind).unwrap_or_else(|| "helper".into());
+                    let taken = self.agents.values().map(|a| a.name.clone()).collect();
+                    let name = util::unique(&format!("{}/{kind}", parent.branch), &taken);
+                    let agent = Agent {
+                        key: key.clone(),
+                        sub: Some(sub.into()),
+                        name,
+                        introduced: true,
+                        inbox: vec![],
+                        watch: BTreeSet::new(),
+                        knows: Default::default(),
+                        ..parent
+                    };
+                    self.agents.insert(key.clone(), agent);
+                }
+                key
+            }
+        };
+        let agent = self.agents.get_mut(&key)?;
+        agent.last = now;
+        if event != "SessionEnd" {
+            agent.ended = false;
+        }
+        if !matches!(event, "Stop" | "SessionStart" | "SubagentStop" | "SessionEnd") {
+            agent.idle = false;
+        }
+        Some(key)
+    }
+
+    /// Registers a session, or learns its name from its first prompt.
+    pub fn meet(&mut self, session: &str, env: &Value, prompt: Option<&str>) {
+        let text = |name: &str| env[name].as_str().filter(|v| !v.is_empty()).map(String::from);
+        let taken = self.taken();
+        let wanted = text("CFORK_BRANCH").and_then(|b| util::slug(&b));
+        let others = self.agents.values().filter(|a| a.key != session && a.live());
+        let others = others.flat_map(|a| a.said.iter().cloned()).collect();
+        let task = prompt.and_then(|p| util::task(p, &others, &taken));
+        let said = || prompt.map(util::tasks).into_iter().flatten().map(|t| t.0).collect();
+        let doing = task.as_ref().map(|(_, sentence)| util::short(sentence));
+        let thread = text("T3CODE_THREAD_ID");
+        if !self.agents.contains_key(session) {
+            // A thread that got a new session goes on with its branch, unless the other session
+            // is still at it: then this one was started by it.
+            let before = thread.as_ref().and_then(|t| {
+                let same = self
+                    .agents
+                    .values()
+                    .filter(|a| a.sub.is_none() && a.thread.as_ref() == Some(t));
+                same.max_by_key(|a| a.last).filter(|a| a.ended)
+            });
+            let was = before.map(|a| a.was.clone()).unwrap_or_default();
+            let (branch, named, titled) = match (&wanted, before) {
+                (Some(b), _) => (b.clone(), true, true),
+                (None, Some(a)) => (a.branch.clone(), a.named, a.titled),
+                (None, None) => match task {
+                    Some((name, _)) => (name, true, false),
+                    None => {
+                        let short = session.chars().take(4).collect::<String>();
+                        (util::unique(&format!("agent-{short}"), &taken), false, false)
+                    }
+                },
+            };
+            let names = self.agents.values().filter(|a| !a.ended).map(|a| a.name.clone()).collect();
+            let agent = Agent {
+                key: session.into(),
+                session: session.into(),
+                sub: None,
+                name: util::unique(&branch, &names),
+                branch,
+                named,
+                titled,
+                was,
+                doing: doing.unwrap_or_default(),
+                said: said(),
+                thread,
+                t3: text("T3CODE_CLI_PATH"),
+                last: util::now_ms(),
+                idle: false,
+                ended: false,
+                inbox: vec![],
+                watch: BTreeSet::new(),
+                shown: BTreeSet::new(),
+                leans: BTreeSet::new(),
+                hooks: Hooks::Unknown,
+                introduced: false,
+                first_prompt: None,
+                unbatched: 0,
+                knows: Default::default(),
+            };
+            self.agents.insert(session.into(), agent);
+        } else if prompt.is_some() {
+            let agent = self.agents.get_mut(session).expect("checked");
+            if let Some(doing) = doing {
+                agent.doing = doing;
+            }
+            if agent.said.is_empty() {
+                agent.said = said();
+            }
+            if !agent.named
+                && self.model.edits_of(&agent.branch).next().is_none()
+                && let Some((name, _)) = task
+            {
+                agent.branch = name;
+                agent.name = agent.branch.clone();
+                agent.named = true;
+            }
+        }
+        self.touch(session);
+    }
+
+    // ---- before ----
+
+    fn before_tool(&mut self, key: &str, tool: &str, input: &Value) -> Value {
+        let args = &input["tool_input"];
+        let call = input["tool_use_id"].as_str().unwrap_or_default().to_string();
+        let branch = self.agents[key].branch.clone();
+        // A crash after saving a PreToolUse but before answering causes
+        // the client to retry. One post must retire the entire call.
+        if !call.is_empty()
+            && (self.pending.values().flatten().any(|p| p.agent == key && p.call == call)
+                || self.shells.iter().any(|s| s.agent == key && s.call == call))
+        {
+            return Value::Null;
+        }
+        if tool.starts_with("mcp__cfork__") {
+            // The request may arrive at a new daemon. Keep recent
+            // identities in arrival order, independent of how IDs sort.
+            if !call.is_empty() {
+                self.calls.retain(|(id, _)| id != &call);
+                self.calls.push_back((call, key.into()));
+                if self.calls.len() > 64 {
+                    self.calls.pop_front();
+                }
+            }
+            return Value::Null;
+        }
+        if tool == "Bash"
+            && let Some(command) = args["command"].as_str()
+            && let Some(reason) = git_guard(command, &self.dir_of(input), &self.repo.root, &branch)
+        {
+            return json!({ "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "deny",
+                "permissionDecisionReason": reason,
+            }});
+        }
+        if self.private.contains_key(&branch) {
+            return match self.redirect(&branch, tool, input) {
+                Some(args) => json!({ "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "updatedInput": args,
+                }}),
+                None => Value::Null,
+            };
+        }
+        if EDITS.contains(&tool) {
+            let Some(path) = self.path_in(args, input) else { return Value::Null };
+            if self.tree.ignored(&path) {
+                return Value::Null;
+            }
+            self.sync_paths(&BTreeSet::from([path.clone()]));
+            let pending = Pending {
+                agent: key.into(),
+                call,
+                tool: tool.into(),
+                input: args.clone(),
+                since: util::now_ms(),
+                pos: self.model.pos(),
+            };
+            self.pending.entry(path).or_default().push(pending);
+        } else if tool == "Bash" || tool.starts_with("mcp__") {
+            self.sync();
+            self.start_shell(key, args, input, util::now_ms());
+        }
+        Value::Null
+    }
+
+    fn start_shell(&mut self, key: &str, args: &Value, input: &Value, since: i64) {
+        let call = input["tool_use_id"].as_str().unwrap_or_default();
+        let command = args["command"].as_str().map_or_else(|| args.to_string(), String::from);
+        let dir = self.dir_of(input);
+        self.shells.push(Shell::new(key, call, &command, &dir, since));
+    }
+
+    fn dir_of(&self, input: &Value) -> PathBuf {
+        input["cwd"].as_str().map_or(self.repo.root.clone(), PathBuf::from)
+    }
+
+    fn path_in(&self, args: &Value, input: &Value) -> Option<String> {
+        let path = args["file_path"].as_str().or_else(|| args["notebook_path"].as_str())?;
+        let cwd = input["cwd"].as_str().map_or(self.repo.root.clone(), Into::into);
+        self.tree.relative(&cwd.join(path))
+    }
+
+    /// The same tool call, in the private directory of a hidden branch.
+    fn redirect(&self, branch: &str, tool: &str, input: &Value) -> Option<Value> {
+        let dir = &self.private.get(branch)?.root;
+        let mut args = input["tool_input"].clone();
+        let cwd = input["cwd"].as_str().and_then(|c| self.tree.relative(Path::new(c)));
+        let cwd = dir.join(cwd.unwrap_or_default());
+        let root = self.repo.root.to_str()?;
+        if tool == "Bash" {
+            let command = args["command"].as_str()?;
+            // A path inside the project that is followed by something else is another path.
+            let moved = command.replace(&format!("{root}/"), &format!("{}/", dir.display()));
+            let cwd = cwd.display().to_string().replace('\'', "'\\''");
+            args["command"] = format!("cd '{cwd}' || exit 1\n{moved}").into();
+            return Some(args);
+        }
+        let name = match tool {
+            "Grep" | "Glob" => "path",
+            "NotebookEdit" => "notebook_path",
+            "Read" | "Edit" | "Write" | "MultiEdit" => "file_path",
+            _ => return None,
+        };
+        let path = match args[name].as_str() {
+            Some(path) => {
+                let inside = self.tree.relative(Path::new(path));
+                let inside = inside.or_else(|| (path == root).then(String::new));
+                if Path::new(path).is_relative() { cwd.join(path) } else { dir.join(inside?) }
+            }
+            None => cwd,
+        };
+        args[name] = path.display().to_string().into();
+        Some(args)
+    }
+
+    // ---- after ----
+
+    /// Returns hook-specific output, or null.
+    fn after_tool(&mut self, key: &str, tool: &str, input: &Value, failed: bool) -> Value {
+        let (args, response) = (&input["tool_input"], &input["tool_response"]);
+        let call = input["tool_use_id"].as_str().unwrap_or_default();
+        if tool.starts_with("mcp__cfork__") {
+            self.calls.retain(|(id, _)| id != call);
+            return Value::Null;
+        }
+        let branch = self.agents[key].branch.clone();
+        if self.private.contains_key(&branch) {
+            if tool != "Read" {
+                self.sync_private(&branch, Some(key));
+            }
+            return Value::Null;
+        }
+        if tool == "Read" && !failed {
+            if let Some(path) = self.path_in(args, input) {
+                self.read_by_tool(key, &path, &response["file"]);
+            }
+        } else if EDITS.contains(&tool) {
+            let Some(path) = self.path_in(args, input) else { return Value::Null };
+            let pending = self.take_pending(call);
+            if failed {
+                self.sync_paths(&BTreeSet::from([path]));
+                return Value::Null;
+            }
+            if self.tree.ignored(&path) {
+                return Value::Null;
+            }
+            let at = self.repo.root.join(&path);
+            let before = response["originalFile"].as_str().map(str::as_bytes);
+            let wrote = match tool {
+                "Write" => args["content"].as_str().map(|c| c.as_bytes().to_vec()),
+                _ => before.and_then(|b| apply_tool(tool, args, b)),
+            };
+            // Only use the live file as the tool result when it agrees, or
+            // when the response gives no way to reconstruct what was saved.
+            // Another writer may already have truncated or removed it.
+            let disk = crate::tree::settled_read(&at);
+            let present = disk.as_ref().ok().and_then(|b| b.as_deref());
+            // Validation succeeded, but the tool read again between an
+            // editor's truncate and write. An unchanged empty replacement
+            // cannot be the result of the requested nonempty substitution.
+            // Treat it like a refused edit, not a human deletion.
+            if tool == "Edit"
+                && before == Some(&[])
+                && args["old_string"].as_str().is_some_and(|s| !s.is_empty())
+                && !self.model.has_call(call)
+            {
+                let known = self.tree.known(&path).map(|(h, e)| (h.to_string(), e));
+                // Another hook may already have published over the empty
+                // copy. Account for just one copy per confirmed Edit.
+                let waiting = &mut self.tree.pending_empty;
+                let displaced = pending.as_ref().and_then(|p| {
+                    waiting.iter().rposition(|r| r.found.path == path && r.through >= p.pos)
+                });
+                let live = displaced.is_none() && present == before;
+                if let Some(i) = displaced {
+                    waiting.swap_remove(i).recorded();
+                } else if live {
+                    self.tree
+                        .adopt(&path, Some((util::hash(&[]), known.as_ref().is_some_and(|k| k.1))));
+                    // A crash after logging the recovered Edit but before
+                    // publishing it leaves this copy in the folder. The
+                    // call is then complete and cannot explain it again.
+                    self.save_disk();
+                    self.later.remove(&path);
+                }
+                if self.apply_to_copy(key, &path, tool, args, call, "recovered").is_none() && live {
+                    self.tree.adopt(&path, known);
+                    self.save_disk();
+                }
+                return Value::Null;
+            }
+            let actual = present.filter(|b| wrote.as_ref().is_none_or(|w| same_text(w, b)));
+            if let Some(bytes) = actual.or(wrote.as_deref()) {
+                use std::os::unix::fs::PermissionsExt;
+                let from = self.model.pos();
+                let known = self.tree.known(&path).map(|(h, e)| (h.to_string(), e));
+                let exec = std::fs::metadata(&at)
+                    .map(|m| m.permissions().mode() & 0o100 != 0)
+                    .unwrap_or_else(|_| known.as_ref().is_some_and(|k| k.1));
+                let pending = pending.unwrap_or_else(|| Pending {
+                    agent: key.into(),
+                    call: call.into(),
+                    tool: tool.into(),
+                    input: args.clone(),
+                    since: util::now_ms(),
+                    pos: self.model.pos(),
+                });
+                if let Some(input) = before {
+                    self.model.observe_input(&path, input, pending.pos);
+                }
+                self.record_tool(&pending, &path, before, bytes, exec, None);
+                let paths = BTreeSet::from([path.clone()]);
+                if disk.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+                    // Record the subsequent disappearance too. Do not
+                    // resurrect the file solely because its hook was late.
+                    self.sync_paths(&paths);
+                } else if actual.is_none() {
+                    self.tree.adopt(&path, known);
+                }
+                self.settle(from, paths, "");
+            }
+            self.presence(key, &path);
+            if response["staleRecovered"] == true {
+                // "Read it before edits that depend on surrounding content." The next note has
+                // what changed, so that is not needed.
+                let mut response = response.clone();
+                response["staleRecovered"] = false.into();
+                response["contentNotInModelContext"] = false.into();
+                return json!({ "updatedToolOutput": response });
+            }
+        } else if tool == "Bash" || tool.starts_with("mcp__") {
+            let from = self.model.pos();
+            if !self.shells.iter().any(|s| s.call == call) {
+                // The daemon was not there when it started.
+                let time = input["duration_ms"].as_i64().unwrap_or(60_000);
+                self.start_shell(key, args, input, util::now_ms() - time - 1000);
+            }
+            let background = response["backgroundTaskId"].is_string();
+            for s in self.shells.iter_mut().filter(|s| s.call == call) {
+                s.done = !background;
+            }
+            self.sync();
+            let Some(i) = self.shells.iter().position(|s| s.call == call) else {
+                return Value::Null;
+            };
+            if background {
+                self.shells[i].background = true;
+                return Value::Null;
+            }
+            let shell = self.shells.remove(i);
+            self.read_by_shell(key, &shell, from);
+            // `pnpm dev &` goes on, and writes files now and then.
+            if let Some(left) = shell.detached() {
+                self.shells.retain(|s| s.agent != key || s.command != left.command);
+                self.shells.push(left);
+            }
+        }
+        Value::Null
+    }
+
+    fn read_by_tool(&mut self, key: &str, path: &str, file: &Value) {
+        let Some(content) = file["content"].as_str() else { return };
+        let number = |name: &str| file[name].as_u64().unwrap_or(0) as usize;
+        let (start, count, total) = (number("startLine"), number("numLines"), number("totalLines"));
+        let whole = start <= 1 && count >= total;
+        let fits = |text: &[u8]| {
+            if whole {
+                return same_text(text, content.as_bytes());
+            }
+            let text = String::from_utf8_lossy(text);
+            let part: Vec<&str> =
+                text.split('\n').skip(start.saturating_sub(1)).take(count).collect();
+            same_text(part.join("\n").as_bytes(), content.as_bytes())
+        };
+        let find =
+            |core: &Core| core.model.versions(path, 8).into_iter().find(|(_, text)| fits(text));
+        let mut found = find(self);
+        if found.is_none() {
+            // Saved by somebody just before, and not noticed yet.
+            self.sync_paths(&BTreeSet::from([path.to_string()]));
+            found = find(self).or_else(|| {
+                let at = self.model.merged();
+                Some((at.clone(), self.model.content(&at, path)?))
+            });
+        }
+        let Some((at, text)) = found else { return };
+        if let Ok(text) = String::from_utf8(text)
+            && text.len() <= 1 << 20
+        {
+            let before = self.agents.get(key).and_then(|a| a.knows.get(path));
+            let what = match before {
+                None => "first",
+                Some(k) if k.mind.text == text => "same",
+                Some(_) => "changed",
+            };
+            let name = self.agents.get(key).map_or(String::new(), |a| a.name.clone());
+            self.measure(Measure::new("read", &name).tool(what).path(path));
+            self.after_read(key, path, Copy { at, text }, whole);
+            // The file may have moved on while the hook was on its way.
+            if let Some(agent) = self.agents.get_mut(key) {
+                agent.watch.insert(path.into());
+            }
+            self.presence(key, path);
+        }
+    }
+
+    /// A command that names a file has probably shown it, as with `cat` and `sed -n`.
+    fn read_by_shell(&mut self, key: &str, shell: &Shell, from: u64) {
+        let merged = self.model.merged();
+        let files = self.model.files(&merged);
+        let named = shell.shows(&self.repo.root);
+        let named = named.into_iter().filter(|p| files.contains_key(p)).take(20);
+        let named: Vec<String> = named.collect();
+        for path in named {
+            let Some(text) =
+                self.model.content(&merged, &path).and_then(|t| String::from_utf8(t).ok())
+            else {
+                continue;
+            };
+            if text.len() > 1 << 20 {
+                continue;
+            }
+            // What its own command wrote is no news to it.
+            let file = files.get(&path).copied();
+            let name = self.agents[key].name.clone();
+            let own = (from + 1..=merged.pos).any(|p| {
+                self.model.edit(p).is_some_and(|(e, _)| Some(e.file) == file && e.by.author == name)
+            });
+            self.after_read(key, &path, Copy { at: merged.clone(), text }, own);
+            self.presence(key, &path);
+        }
+    }
+
+    pub fn take_pending(&mut self, call: &str) -> Option<Pending> {
+        let mut taken = None;
+        self.pending.retain(|_, calls| {
+            if let Some(i) = calls.iter().position(|p| p.call == call) {
+                taken = Some(calls.remove(i));
+            }
+            !calls.is_empty()
+        });
+        taken
+    }
+
+    /// Applies edits the harness refused because the file had changed in the meantime.
+    fn recover_refused(&mut self, key: &str, calls: &Value) -> (Option<String>, BTreeSet<String>) {
+        let mut paths = BTreeSet::new();
+        for call in calls.as_array().into_iter().flatten() {
+            let id = call["tool_use_id"].as_str().unwrap_or_default();
+            let tool = call["tool_name"].as_str().unwrap_or_default();
+            let (args, response) = (&call["tool_input"], &call["tool_response"]);
+            self.take_pending(id);
+            self.shells.retain(|s| s.call != id || s.background);
+            let text = response.as_str().unwrap_or_default();
+            let refused = text.starts_with("<tool_use_error>")
+                && ["modified since read", "String to replace not found", "content has changed"]
+                    .iter()
+                    .any(|m| text.contains(m));
+            if !refused || !matches!(tool, "Edit" | "Write" | "MultiEdit") {
+                continue;
+            }
+            let path = args["file_path"].as_str().map(Path::new);
+            let path = path.and_then(|p| self.tree.relative(&self.repo.root.join(p)));
+            if let Some(path) = path {
+                let done = self.apply_to_copy(key, &path, tool, args, id, "recovered");
+                let what = match done {
+                    Some(false) => "applied",
+                    Some(true) => "clash",
+                    None => "no copy fits",
+                };
+                let name = self.agents[key].name.clone();
+                self.measure(Measure::new("refused", &name).tool(tool).path(&path).detail(what));
+                if done.is_some() {
+                    paths.insert(path);
+                }
+            }
+        }
+        let first = (!paths.is_empty()).then(|| {
+            let names: Vec<&str> = paths.iter().map(|p: &String| &p[..]).collect();
+            format!(
+                "Ignore the tool's error: what you changed in {} went through. Clusterfork applied \
+                 it and merged it with what others had changed meanwhile. Don't repeat it. There is \
+                 no need to read the file again before the next edit: whatever is in it that you \
+                 haven't seen is shown here.",
+                names.join(", "),
+            )
+        });
+        (first, paths)
+    }
+
+    /// Makes an edit on the copy its author had read and merges the result. `None` if the edit
+    /// fits none of the author's copies, otherwise whether it lost a clash.
+    pub fn apply_to_copy(
+        &mut self,
+        key: &str,
+        path: &str,
+        tool: &str,
+        args: &Value,
+        call: &str,
+        how: &str,
+    ) -> Option<bool> {
+        if self.model.has_call(call) {
+            return Some(false);
+        }
+        self.sync_paths(&BTreeSet::from([path.to_string()]));
+        let agent = self.agents.get(key)?;
+        let by = model::agent(&agent.name, &agent.branch);
+        let home = self.model.home(&agent.branch);
+        let mut copies: Vec<(At, Vec<u8>)> = Vec::new();
+        let know = agent.knows.get(path);
+        for c in know.iter().flat_map(|k| k.copies()) {
+            copies.push((c.at.clone(), c.text.clone().into_bytes()));
+        }
+        if let Some(text) = self.model.content(&home, path) {
+            copies.push((home.clone(), text));
+        }
+        let (seen, before, new) = if tool == "Write" {
+            let new = args["content"].as_str()?.as_bytes().to_vec();
+            let before = copies.first().map(|c| c.1.clone()).unwrap_or_default();
+            let seen = if self.settles(key, path) {
+                Some(home.clone())
+            } else if copies.len() == 1
+                && let Some(then) = self.before_creation(path, &by.branch)
+            {
+                Some(then)
+            } else {
+                self.closest(copies, path, &new)
+            };
+            (seen, before, new)
+        } else {
+            let fits = copies.into_iter().find_map(|(at, text)| {
+                let new = apply_tool(tool, args, &text)?;
+                Some((at, text, new))
+            });
+            let (at, text, new) = fits?;
+            (Some(at), text, new)
+        };
+        // If all that happened to the file since is a formatter, every line of it has changed.
+        // Make the edit to what the formatter left rather than clash with it.
+        let text = |b: &[u8]| String::from_utf8(b.to_vec()).ok();
+        let latest = self.model.content(&home, path).map(|t| (home.clone(), t));
+        let mind = self.agents[key].knows.get(path).map(|k| &k.mind);
+        let mind = mind.map(|c| (c.at.clone(), c.text.clone().into_bytes()));
+        let carried = latest.into_iter().chain(mind).find_map(|(at, now)| {
+            let new = kinds::carry_over(&text(&before)?, &text(&new)?, &text(&now)?)?;
+            Some((Some(at), now, new.into_bytes()))
+        });
+        let (seen, before, new) = carried.unwrap_or((seen, before, new));
+        // The engine compares with its own idea of the copy. If that differs from what the model
+        // had, use the changes alone.
+        let (seen, new) = match seen {
+            Some(at)
+                if tool == "Write" || self.model.content(&at, path).as_ref() == Some(&before) =>
+            {
+                (Some(at), new)
+            }
+            _ => {
+                let current = self.model.content(&home, path).unwrap_or_default();
+                (Some(home.clone()), util::merge3(&before, &current, &new)?)
+            }
+        };
+        let from = self.model.pos();
+        let meta = Meta { how: how.into(), call: Some(call.into()), ..Meta::default() };
+        let change = Change::Write { path, bytes: &new, exec: None };
+        let done = match self.apply(Some(key), &by, change, seen.as_ref(), meta) {
+            Ok(done) => done,
+            Err(e) => {
+                eprintln!("{path}: {e:#}");
+                return None;
+            }
+        };
+        self.after_write(Some(key), path, &done, Some((tool, args)));
+        self.settle(from, BTreeSet::from([path.to_string()]), "");
+        let mine =
+            |c: &Clash| c.dependents.iter().chain([&c.loser]).any(|e| done.edits.contains(e));
+        let lost: Vec<Id> = done.clashes.iter().filter(|c| mine(c)).map(|c| c.loser).collect();
+        for &loser in &lost {
+            // Also if it has been told before: this edit is left out as well.
+            if let Some(agent) = self.agents.get_mut(key) {
+                agent.push(Item::Clash { loser, lost: true });
+            }
+        }
+        Some(!lost.is_empty())
+    }
+
+    /// Keeps an agent from finishing with a clash or a message it has not seen. Once.
+    /// Between two turns none of its tools run, even if the end of one was never reported.
+    fn all_done(&mut self, key: &str) {
+        let mine = |s: &Shell| s.agent == key && !s.background;
+        if self.shells.iter().any(mine) {
+            self.shells.iter_mut().filter(|s| mine(s)).for_each(|s| s.done = true);
+            self.sync();
+            self.shells.retain(|s| !mine(s));
+        }
+        self.pending.retain(|_, calls| {
+            calls.retain(|p| p.agent != key);
+            !calls.is_empty()
+        });
+    }
+
+    fn before_stop(&mut self, key: &str, input: &Value) -> Value {
+        self.all_done(key);
+        let agent = self.agents.get_mut(key).expect("identified");
+        let open: BTreeSet<u64> = self.model.clashes().iter().map(|c| c.loser).collect();
+        let urgent = agent.inbox.iter().any(|i| match i {
+            Item::Clash { loser, lost } => *lost && open.contains(loser),
+            Item::Tell { .. } | Item::Todo(_) => true,
+            Item::Issue(key) => self.issues.contains_key(key),
+            Item::News(_) | Item::Presence { .. } => false,
+        });
+        if urgent
+            && input["stop_hook_active"] != true
+            && let Some(news) = self.deliver(key)
+        {
+            return json!({ "decision": "block", "reason": news });
+        }
+        self.agents.get_mut(key).expect("identified").idle = true;
+        Value::Null
+    }
+}
+
+fn context(event: &str, parts: Vec<String>) -> Value {
+    if parts.is_empty() {
+        return Value::Null;
+    }
+    json!({ "hookSpecificOutput": {
+        "hookEventName": event,
+        "additionalContext": parts.join("\n"),
+    }})
+}
+
+/// Git commands that act on the whole folder would take everybody's work along. People run them
+/// themselves; an agent is told what to do instead.
+fn git_guard(command: &str, dir: &Path, root: &Path, branch: &str) -> Option<String> {
+    if command.contains("CFORK_ALLOW_GIT=1") {
+        return None;
+    }
+    for step in shell::parse(command, dir) {
+        let (program, args) = step.program();
+        let mut words: Vec<&str> = args.iter().map(String::as_str).collect();
+        let mut dir = step.dir.clone();
+        if let Some("-C") = words.first().copied() {
+            dir = shell::clean(&dir.join(words.get(1).unwrap_or(&".")));
+            words = words.split_off(words.len().min(2));
+        }
+        // Elsewhere it may be another repository.
+        if program != "git" || !dir.starts_with(root) {
+            continue;
+        }
+        let has = |w: &str| words.contains(&w);
+        let instead = match words.first().copied() {
+            Some("commit") => format!(
+                "git commit would commit every agent's work. Commit yours with: \
+                 cfork land {branch} -m \"message\""
+            ),
+            Some("stash") if !has("list") && !has("show") => format!(
+                "git stash would take away every agent's work. To test without yours, run the \
+                 command on a copy: cfork check --without {branch} -- <command>"
+            ),
+            Some("reset") if has("--hard") || has("--merge") || has("--keep") => format!(
+                "git reset --hard would discard every agent's work. To withdraw yours: \
+                 cfork hide {branch}"
+            ),
+            Some("clean") if words.iter().any(|w| w.starts_with('-') && w.contains('f')) => {
+                "git clean would delete other agents' new files. Delete your own with rm.".into()
+            }
+            Some("checkout" | "restore") if has(".") || has("*") || has(":/") => format!(
+                "That would revert every agent's work. To withdraw yours: cfork hide {branch}"
+            ),
+            Some("checkout" | "switch") if !has("--") && words.len() > 1 && !words[1].contains(['/', '.']) => {
+                "Switching branches would change the folder for every agent. Clusterfork keeps your \
+                 work on a branch of its own already."
+                    .into()
+            }
+            Some("rebase" | "merge" | "pull" | "cherry-pick" | "revert" | "am") if !has("--abort") => {
+                "That would change the folder for every agent. Ask the user to do it.".into()
+            }
+            _ => continue,
+        };
+        return Some(format!("You share this folder with other agents. {instead}"));
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::git_guard;
+    use std::path::Path;
+
+    #[test]
+    fn guarded_git() {
+        let root = Path::new("/work/shop");
+        let hit = |c: &str| git_guard(c, root, root, "mine").is_some();
+        assert!(hit("git add -A && git commit -m x"));
+        assert!(hit("cd src; git stash; npm test; git stash pop"));
+        assert!(hit("git reset --hard HEAD~1"));
+        assert!(hit("git checkout -b new-thing"));
+        assert!(hit("git checkout -- ."));
+        assert!(!hit("git status && git diff"));
+        assert!(!hit("git log --oneline"));
+        assert!(!hit("git checkout -- src/a.py"));
+        assert!(!hit("git -C ../other commit -m x"));
+        assert!(!hit("CFORK_ALLOW_GIT=1 git commit -m x"));
+        assert!(!hit("echo 'use git commit'"));
+        assert!(!hit("cat > README.md <<E\ngit commit -m x\nE"));
+        assert!(!hit("cd ../other && git commit -m x"));
+        assert!(hit("git -C . commit -m x"));
+    }
+}

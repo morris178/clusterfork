@@ -1,0 +1,1786 @@
+//! Live directories. The daemon supplies immutable batches and takes notes.
+//! Everything slow (installs, gates, retries and child I/O) runs in the CLI.
+use crate::agents::Item;
+use crate::core::{Core, UNATTRIBUTED, ViewName};
+use crate::health::{Health, Server, Trouble};
+use crate::packages::{self, Install, manifest};
+use crate::repo::Repo;
+use crate::tree::State;
+use crate::{client, daemon, kinds, model, own, util};
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use cfork_core::{At, Engine, Event, Id, Status, Target};
+use notify::{EventKind, RecursiveMode, Watcher};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fs;
+use std::io::{BufReader, BufWriter, Read, Write};
+use std::net::TcpListener;
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
+
+#[derive(clap::Args)]
+pub struct Args {
+    /// merged, last-good, a branch, or snap-eN (merged frozen at eN)
+    #[arg(required_unless_present = "list")]
+    view: Option<String>,
+    /// Show active servers in this project
+    #[arg(long, conflicts_with_all = ["view", "command"])]
+    list: bool,
+    /// Shell command for last-good. Defaults to cfork.gate or a project parser
+    #[arg(long)]
+    gate: Option<String>,
+    /// Maximum seconds per gate
+    #[arg(long, default_value_t = 5)]
+    timeout: u64,
+    /// Minimum milliseconds between publications
+    #[arg(long, default_value_t = 250)]
+    interval: u64,
+    /// Request a particular local port instead of allocating one
+    #[arg(long)]
+    port: Option<u16>,
+    /// Keep this ignored file or directory, such as a database, as your own copy between runs
+    #[arg(long, value_name = "PATH")]
+    own: Vec<PathBuf>,
+    /// Copy the --own paths from the project again
+    #[arg(long, requires = "own")]
+    fresh: bool,
+    #[arg(last = true, required_unless_present = "list")]
+    command: Vec<String>,
+}
+
+type Names = BTreeSet<String>;
+pub type Files = BTreeMap<String, Arc<State>>;
+
+#[derive(Serialize, Deserialize)]
+struct Frame {
+    number: u64,
+    /// Positions count only within one log.
+    log: i64,
+    /// The view by its full name, and who asked for it.
+    view: String,
+    me: String,
+    frozen: bool,
+    at: At,
+    time: i64,
+    authors: Names,
+    files: Vec<(String, Option<State>)>,
+    // Only last-good needs the log. The first frame holds its base.
+    events: Vec<Event>,
+    blobs: BTreeMap<String, Vec<u8>>,
+    exec: BTreeSet<u32>,
+}
+
+fn frame(core: &Core, number: u64, at: At, from: Id, by: &str, replay: bool) -> Result<Frame> {
+    let model = &core.model;
+    let mut f = Frame {
+        number,
+        log: model.store.number(),
+        view: String::new(),
+        me: String::new(),
+        frozen: false,
+        at,
+        authors: Names::new(),
+        time: util::now_ms(),
+        files: Vec::new(),
+        events: Vec::new(),
+        blobs: BTreeMap::new(),
+        exec: BTreeSet::new(),
+    };
+    if number == 0 && !replay {
+        return Ok(f);
+    }
+    for pos in from + 1..=f.at.pos {
+        let (event, meta) = model.event(pos).context("missing event")?;
+        if number != 0 {
+            f.time = f.time.min(meta.time);
+            if let Event::Edit(e) = event {
+                f.authors.insert(e.by.author.clone());
+            }
+        }
+        if replay {
+            f.events.push(event.clone());
+            if let Event::Edit(e) = event {
+                if model.exec(e.file) {
+                    f.exec.insert(e.file.0);
+                }
+                for l in e.ops.iter().flat_map(|op| &op.insert) {
+                    if let Some(hash) = l.strip_prefix(model::STAND_IN) {
+                        let hash = std::str::from_utf8(hash)?;
+                        f.blobs.insert(hash.into(), model.store.blob(hash)?);
+                    }
+                }
+            }
+        }
+    }
+    if !by.is_empty() {
+        f.authors.insert(by.into());
+    }
+    Ok(f)
+}
+
+// Private subscription. Unlike "watch", this includes bytes, even when the
+// next batch has already changed the file again. No socket I/O under the lock.
+pub fn serve(
+    shared: &Arc<Mutex<Core>>,
+    args: &Value,
+    env: &Value,
+    stream: UnixStream,
+) -> Result<()> {
+    let server = args["server"].as_str().unwrap_or_default();
+    let for_all = matches!(args["view"].as_str(), Some("merged" | "last-good"));
+    let for_all = for_all && args["own"] != true;
+    let connection = daemon::lock(shared).apps.connect(server, for_all);
+    let done = stream_view(shared, args, env, stream);
+    daemon::lock(shared).apps.disconnect(server, connection);
+    done
+}
+
+fn stream_view(
+    shared: &Arc<Mutex<Core>>,
+    args: &Value,
+    env: &Value,
+    stream: UnixStream,
+) -> Result<()> {
+    let name = args["view"].as_str().context("missing view")?;
+    let replay = name == "last-good";
+    let start = || -> Result<_> {
+        let mut core = daemon::lock(shared);
+        let me = match core.caller(args, env) {
+            Some(key) => core.agents[&key].branch.clone(),
+            None => core.human.clone(),
+        };
+        let frozen = name.strip_prefix("snap-").and_then(|n| core.model.parse_label(n));
+        let view = match name {
+            "merged" => ViewName::Merged,
+            "last-good" => ViewName::LastGood,
+            _ if frozen.is_some() => ViewName::Merged,
+            // In a log that started meanwhile it may have no edits, so that it is what has landed.
+            b if args["again"] == true => ViewName::Branch(b.into()),
+            b => ViewName::Branch(core.branch_named(b, &me)?),
+        };
+        let at = frozen.map(At::merged).unwrap_or_else(|| core.at(&view));
+        let mut first = frame(&core, 0, at, 0, "", replay)?;
+        first.frozen = frozen.is_some();
+        first.me = me;
+        first.view = match &view {
+            ViewName::Branch(b) => b.clone(),
+            _ => name.into(),
+        };
+        if replay || frozen.is_some() {
+            let at = if replay { &At::merged(0) } else { &first.at };
+            for (p, file, bytes) in core.model.contents(&core.repo, at)? {
+                first.files.push((p, Some((bytes, core.model.exec(file)))));
+            }
+        } else {
+            first.files = core.snapshot(&view)?.into_iter().map(|f| (f.path, f.now)).collect();
+        }
+        Ok((first, frozen.is_none().then(|| core.subscribe(view))))
+    };
+    let mut writer = BufWriter::new(&stream);
+    let mut send = |value: Result<Frame, String>| -> Result<()> {
+        value.serialize(
+            &mut rmp_serde::Serializer::new(&mut writer)
+                .with_struct_map()
+                .with_bytes(rmp_serde::config::BytesMode::ForceAll),
+        )?;
+        writer.flush()?;
+        Ok(())
+    };
+    let (first, rx) = match start() {
+        Ok(pair) => pair,
+        Err(e) => return send(Err(format!("{e:#}"))),
+    };
+    let mut from = first.at.pos;
+    send(Ok(first))?;
+    let Some(rx) = rx else { return Ok(()) };
+    stream.set_read_timeout(Some(Duration::from_millis(1)))?;
+    loop {
+        match rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(b) => {
+                let begin = if replay { from } else { b.from };
+                let mut f = frame(&daemon::lock(shared), b.number, b.at, begin, &b.by, replay)?;
+                from = f.at.pos;
+                f.files = b.files.into_iter().map(|f| (f.path, f.now)).collect();
+                send(Ok(f))?;
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                match (&stream).read(&mut [0]) {
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) => {}
+                    _ => return Ok(()),
+                }
+                daemon::lock(shared).last_request = util::now_ms();
+            }
+        }
+    }
+}
+
+fn receive(reader: &mut BufReader<UnixStream>) -> Result<Frame> {
+    let f: Result<Frame, String> = rmp_serde::from_read(reader).context("dev stream ended")?;
+    f.map_err(|e| anyhow!(e))
+}
+
+fn subscribe(repo: &Repo, args: &Value) -> Result<(Frame, BufReader<UnixStream>)> {
+    client::ask(repo, "ping", json!({}))?;
+    let mut stream = client::connect(repo, Instant::now() + Duration::from_secs(30))?;
+    let request = daemon::Request {
+        build: daemon::build(),
+        name: "dev".into(),
+        args: args.clone(),
+        env: client::environment(),
+    };
+    writeln!(stream, "{}", serde_json::to_string(&request)?)?;
+    let mut reader = BufReader::new(stream);
+    Ok((receive(&mut reader)?, reader))
+}
+
+/// Passes batches on. When the daemon goes away, waits for the next one and starts with
+/// everything there is by then.
+fn follow(
+    repo: &Repo,
+    args: &Value,
+    mut reader: BufReader<UnixStream>,
+    tx: &mpsc::Sender<Message>,
+) {
+    loop {
+        while let Ok(f) = receive(&mut reader) {
+            if tx.send(Message::Batch(Box::new(f))).is_err() {
+                return;
+            }
+        }
+        let lost = Instant::now();
+        let mut said = false;
+        reader = loop {
+            std::thread::sleep(Duration::from_millis(if said { 1000 } else { 50 }));
+            if !repo.initialised() {
+                let _ = tx.send(Message::End("Clusterfork was removed from this project".into()));
+                return;
+            }
+            // Another build has to continue with another daemon; `run` sees to that. And
+            // whoever stopped this one may need a moment without any.
+            if daemon::replaced()
+                || !client::running(repo) && lost.elapsed() < Duration::from_secs(1)
+            {
+                continue;
+            }
+            match subscribe(repo, args) {
+                Ok((first, reader)) => {
+                    if tx.send(Message::Batch(Box::new(first))).is_err() {
+                        return;
+                    }
+                    break reader;
+                }
+                Err(e) if !said => {
+                    said = true;
+                    eprintln!("cfork dev: no updates until the daemon is back: {e:#}");
+                }
+                Err(_) => {}
+            }
+        };
+    }
+}
+
+/// Queue what a server found. Never wake an idle T3 thread for a reload. With `raise` it is a
+/// problem that stays until the same key comes with `settle`, or the server is gone.
+pub fn note(core: &mut Core, args: &Value) -> Result<()> {
+    if let Some(key) = args["settle"].as_str() {
+        core.settle_issue(key, args["text"].as_str().context("missing note")?);
+        return Ok(());
+    }
+    let mut authors: Names = serde_json::from_value(args["authors"].clone())?;
+    if let Some(path) = args["path"].as_str() {
+        let at: At = serde_json::from_value(args["at"].clone())?;
+        let n = args["line"].as_u64().unwrap_or_default();
+        if let Some(why) = core.model.blame(&at, path).get((n as usize).wrapping_sub(1)) {
+            for id in why.also.iter().chain([&why.edit]) {
+                if let Some((e, _)) = core.model.edit(*id) {
+                    authors.insert(e.by.author.clone());
+                }
+            }
+        }
+    }
+    let text = args["text"].as_str().context("missing note")?;
+    if let Some(key) = args["raise"].as_str() {
+        if authors.remove(UNATTRIBUTED) {
+            // Nobody by that name can fix anything. Those whose commands it may have been can.
+            let edits = core.model.unlanded(UNATTRIBUTED);
+            let metas = edits.iter().filter_map(|&e| core.model.edit(e));
+            authors.extend(metas.flat_map(|(_, meta)| meta.may.iter().cloned()));
+        }
+        core.raise(key, &authors, text);
+        if let Some(issue) = core.issues.get_mut(key) {
+            issue.server = args["pid"].as_u64().map(|p| p as i32);
+        }
+        return Ok(());
+    }
+    if let Some(key) = args["issue"].as_str() {
+        let now = util::now_ms();
+        core.dev_notes.retain(|_, when| now - *when < 5000);
+        authors.retain(|a| core.dev_notes.insert((a.clone(), key.into()), now).is_none());
+    }
+    let mut touched = Vec::new();
+    for agent in core.agents.values_mut() {
+        if authors.contains(&agent.name) && !agent.ended {
+            agent.push(Item::Todo(text.into()));
+            touched.push(agent.key.clone());
+        }
+    }
+    for key in touched {
+        core.touch(&key);
+    }
+    if authors.contains(&core.human) {
+        core.model.store.note(
+            core.model.pos(),
+            &crate::store::Entry::Tell {
+                from: "cfork dev".into(),
+                to: core.human.clone(),
+                text: text.into(),
+            },
+        )?;
+    }
+    Ok(())
+}
+
+// ---- directories and child lifetimes ----
+
+static STOP: AtomicBool = AtomicBool::new(false);
+
+/// A command and what it started. Known by number only, as it can come from an earlier program.
+struct Group {
+    pid: rustix::process::Pid,
+    status: Option<ExitStatus>,
+}
+
+impl Group {
+    fn start(cmd: &mut Command) -> Result<Self> {
+        Ok(Self::with_output(cmd)?.0)
+    }
+
+    fn with_output(cmd: &mut Command) -> Result<(Self, [Option<OwnedFd>; 2])> {
+        ensure!(!STOP.load(Ordering::Relaxed), "interrupted");
+        let mut child =
+            cmd.process_group(0).spawn().with_context(|| format!("starting {cmd:?}"))?;
+        let output =
+            [child.stdout.take().map(OwnedFd::from), child.stderr.take().map(OwnedFd::from)];
+        Ok((Self::of(child.id() as i32)?, output))
+    }
+
+    fn of(pid: i32) -> Result<Self> {
+        let pid = rustix::process::Pid::from_raw(pid).context("no process")?;
+        Ok(Self { pid, status: None })
+    }
+
+    fn try_wait(&mut self) -> Result<Option<ExitStatus>> {
+        use rustix::process::{WaitOptions, waitpid};
+        if self.status.is_none()
+            && let Some((_, status)) = waitpid(Some(self.pid), WaitOptions::NOHANG)?
+        {
+            self.status = Some(ExitStatus::from_raw(status.as_raw()));
+        }
+        Ok(self.status)
+    }
+}
+
+impl Drop for Group {
+    fn drop(&mut self) {
+        use rustix::process::{Signal, WaitOptions, kill_process_group, waitpid};
+        let _ = kill_process_group(self.pid, Signal::TERM);
+        for _ in 0..20 {
+            let _ = self.try_wait();
+            if kill_process_group(self.pid, Signal::TERM).is_err() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        let _ = kill_process_group(self.pid, Signal::KILL);
+        if self.status.is_none() {
+            let _ = waitpid(Some(self.pid), WaitOptions::empty());
+        }
+    }
+}
+
+fn check(cmd: &mut Command, limit: Duration) -> Result<()> {
+    check_unless(cmd, limit, &STOP)
+}
+
+/// Ends the command early if it is not wanted any more.
+pub fn check_unless(cmd: &mut Command, limit: Duration, off: &AtomicBool) -> Result<()> {
+    let output = tempfile::tempfile()?;
+    cmd.stdin(Stdio::null()).stdout(output.try_clone()?).stderr(output.try_clone()?);
+    let mut group = Group::start(cmd)?;
+    let start = Instant::now();
+    loop {
+        if let Some(status) = group.try_wait()? {
+            if status.success() {
+                return Ok(());
+            }
+            use std::os::unix::fs::FileExt;
+            let mut buf = [0; 1024];
+            let n = output.read_at(&mut buf, 0)?;
+            bail!("{status} {}", String::from_utf8_lossy(&buf[..n]).trim());
+        }
+        ensure!(start.elapsed() < limit, "timed out after {}s", limit.as_secs());
+        ensure!(!STOP.load(Ordering::Relaxed) && !off.load(Ordering::Relaxed), "interrupted");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+pub fn changed(before: &Files, after: &Files) -> Names {
+    before
+        .keys()
+        .chain(after.keys())
+        .filter(|p| match (before.get(*p), after.get(*p)) {
+            (Some(a), Some(b)) => !Arc::ptr_eq(a, b) && a != b,
+            _ => true,
+        })
+        .cloned()
+        .collect()
+}
+
+// Don't follow symlinks a build tool has left in a served directory.
+pub fn destination(root: &Path, path: &str) -> Result<PathBuf> {
+    ensure!(cfork_core::valid_path(path), "invalid path {path}");
+    let mut dir = root.to_path_buf();
+    for component in Path::new(path).parent().context("missing parent")? {
+        dir.push(component);
+        if let Ok(meta) = dir.symlink_metadata() {
+            ensure!(meta.is_dir(), "{} is not a directory", dir.display());
+        }
+    }
+    Ok(root.join(path))
+}
+
+struct Folder {
+    root: PathBuf,
+    files: Files,
+    /// The dependencies its `node_modules` has, by `packages::key`.
+    deps: Option<String>,
+    install: Install,
+    guard: Option<(notify::RecommendedWatcher, BTreeSet<PathBuf>)>,
+}
+
+impl Folder {
+    fn new(repo: &Repo, root: PathBuf, own: &[String]) -> Result<Self> {
+        fs::create_dir_all(&root)?;
+        let settings = own::ignored(repo, &root, own)?;
+        if root.ends_with("app") {
+            own::settings(repo, &root, own, &settings)?;
+        }
+        Ok(Self { root, files: Files::new(), deps: None, install: Install::default(), guard: None })
+    }
+
+    /// One that an earlier program has filled. Files of the view are read-only there.
+    fn adopt(root: PathBuf, paths: &Names, deps: Option<String>) -> Self {
+        let mut files = Files::new();
+        for p in paths {
+            let at = root.join(p);
+            if let (Ok(bytes), Ok(m)) = (fs::read(&at), at.symlink_metadata()) {
+                files.insert(p.clone(), Arc::new((bytes, m.permissions().mode() & 0o111 != 0)));
+            }
+        }
+        Self { root, files, deps, install: Install::default(), guard: None }
+    }
+
+    /// Gives it the packages these files ask for. `false` if they are still being installed, which
+    /// is said with `Message::Installed`. At the start, with nobody to wait, it takes its time.
+    fn packages(&mut self, repo: &Repo, files: &Files) -> Result<bool> {
+        let key = packages::key(files);
+        if self.deps.as_ref() == Some(&key) {
+            self.install.cancel();
+            return Ok(true);
+        }
+        let Some(new) = self.install.get(repo, &self.root, files, &key)? else { return Ok(false) };
+        let dest = self.root.join("node_modules");
+        if dest.symlink_metadata().is_ok() {
+            fs::rename(&dest, new.path().join("old"))?;
+        }
+        let modules = new.path().join("node_modules");
+        if modules.is_dir() {
+            fs::rename(modules, dest)?;
+        }
+        self.deps = Some(key);
+        Ok(true)
+    }
+
+    // Read-only mode stops direct writes. Also catch generators that
+    // replace a tracked file by rename, which bypasses those permissions.
+    // Watch only source directories, never a build cache or node_modules.
+    fn protect(&mut self, tx: mpsc::Sender<Message>) -> Result<()> {
+        let w = notify::recommended_watcher(move |ev: notify::Result<notify::Event>| {
+            if let Ok(ev) = ev
+                && !matches!(ev.kind, EventKind::Access(_))
+            {
+                for p in ev.paths {
+                    let _ = tx.send(Message::Touched(p));
+                }
+            }
+        })?;
+        self.guard = Some((w, BTreeSet::new()));
+        self.watch(&self.files.keys().cloned().collect())
+    }
+
+    fn watch(&mut self, paths: &Names) -> Result<()> {
+        let Some((w, watched)) = &mut self.guard else { return Ok(()) };
+        let dirs: BTreeSet<_> =
+            paths.iter().map(|p| self.root.join(p).parent().unwrap().to_owned()).collect();
+        for dir in dirs {
+            if !dir.is_dir() {
+                watched.remove(&dir);
+            } else if watched.insert(dir.clone()) {
+                w.watch(&dir, RecursiveMode::NonRecursive)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn verify(&mut self, path: &Path) -> Result<()> {
+        let Some(p) = path.strip_prefix(&self.root).ok().and_then(Path::to_str) else {
+            return Ok(());
+        };
+        let Some(state) = self.files.get(p) else { return Ok(()) };
+        destination(&self.root, p)?;
+        let mode = if state.1 { 0o555 } else { 0o444 };
+        if path
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o777 == mode)
+            && fs::read(path).is_ok_and(|b| b == state.0)
+        {
+            return Ok(());
+        }
+        eprintln!("cfork dev: restoring {p}. Configure the server to generate files elsewhere.");
+        self.apply(&BTreeMap::from([(p.into(), state.clone())]), &Names::from([p.into()]))
+    }
+
+    fn apply(&mut self, next: &Files, paths: &Names) -> Result<()> {
+        for path in paths.iter().filter(|p| !next.contains_key(*p)) {
+            let dest = destination(&self.root, path)?;
+            match fs::remove_file(&dest) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+            for d in dest.ancestors().skip(1) {
+                if d == self.root || fs::remove_dir(d).is_err() {
+                    break;
+                }
+            }
+            self.files.remove(path);
+        }
+        for path in paths {
+            let Some(file) = next.get(path) else { continue };
+            let dest = destination(&self.root, path)?;
+            fs::create_dir_all(dest.parent().unwrap())?;
+            if dest.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+                fs::remove_dir(&dest)?;
+            }
+            // Stage outside the watched tree, on the same filesystem.
+            let mut tmp = tempfile::NamedTempFile::new_in(self.root.parent().unwrap())?;
+            tmp.write_all(&file.0)?;
+            tmp.as_file().set_permissions(fs::Permissions::from_mode(if file.1 {
+                0o555
+            } else {
+                0o444
+            }))?;
+            tmp.persist(&dest).with_context(|| format!("publishing {path}"))?;
+            self.files.insert(path.clone(), file.clone());
+        }
+        self.watch(paths)
+    }
+}
+
+// ---- last-good ----
+
+const PARSE: &str = include_str!("gate.cjs");
+
+fn javascript(p: &str) -> bool {
+    matches!(
+        p.rsplit('.').next(),
+        Some("js" | "cjs" | "mjs" | "jsx" | "ts" | "tsx" | "mts" | "cts")
+    )
+}
+
+fn js_config(p: &str) -> bool {
+    matches!(p.rsplit('/').next(), Some("tsconfig.json" | "jsconfig.json"))
+}
+
+struct Gate {
+    dir: Folder,
+    command: Option<String>,
+    timeout: Duration,
+}
+
+impl Gate {
+    /// Whether it can test these files now. If not, it sees to that.
+    fn ready(&mut self, repo: &Repo, files: &Files) -> bool {
+        // What went wrong comes out in the test.
+        !matches!(self.dir.packages(repo, files), Ok(false))
+    }
+
+    fn test(&mut self, repo: &Repo, next: &Files, paths: &Names) -> Result<()> {
+        ensure!(self.dir.packages(repo, next)?, "its packages are still being installed");
+        self.dir.apply(next, &changed(&self.dir.files, next))?;
+        let root = &self.dir.root;
+        if let Some(script) = &self.command {
+            return check(Command::new("sh").args(["-c", script]).current_dir(root), self.timeout);
+        }
+        // Removing a target (including an imported asset) or changing
+        // aliases can break imports in otherwise unchanged modules.
+        let scan_all = paths.iter().any(|p| !next.contains_key(p) || js_config(p));
+        let js: Vec<_> =
+            next.keys().filter(|p| (scan_all || paths.contains(*p)) && javascript(p)).collect();
+        let mut py = vec![];
+        for p in paths.iter().filter(|p| next.contains_key(*p)) {
+            match p.rsplit('.').next().unwrap() {
+                "json" if !js_config(p) => {
+                    serde_json::from_slice::<Value>(&next[p].0).with_context(|| p.clone())?;
+                }
+                "py" => py.push(p),
+                _ => {}
+            }
+        }
+        let start = Instant::now();
+        if !js.is_empty() {
+            let mut list = tempfile::NamedTempFile::new()?;
+            serde_json::to_writer(&mut list, &js)?;
+            check(
+                Command::new("node")
+                    .args(["--no-warnings", "--experimental-vm-modules", "-e", PARSE])
+                    .arg(list.path())
+                    .current_dir(root),
+                self.timeout,
+            )?;
+        }
+        if !py.is_empty() {
+            let ast = "import ast,sys; [ast.parse(open(p,'rb').read(),p) for p in sys.argv[1:]]";
+            check(
+                Command::new("python3").args(["-c", ast]).args(py).current_dir(root),
+                self.timeout.saturating_sub(start.elapsed()),
+            )?;
+        }
+        if next.contains_key("Cargo.toml")
+            && paths.iter().any(|p| p.ends_with(".rs") || p.ends_with("Cargo.toml"))
+        {
+            check(
+                Command::new("cargo").args(["check", "--offline", "--quiet"]).current_dir(root),
+                self.timeout.saturating_sub(start.elapsed()),
+            )?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct History {
+    base: Vec<(String, Vec<u8>)>,
+    edited: BTreeSet<u32>,
+    log: Vec<Event>,
+    exec: BTreeSet<u32>,
+    blobs: BTreeMap<String, Vec<u8>>,
+    held: BTreeMap<String, BTreeSet<Id>>,
+}
+
+impl History {
+    fn add(&mut self, f: &mut Frame) -> Result<()> {
+        if f.number == 0 {
+            for (p, state) in f.files.drain(..) {
+                let (bytes, exec) = state.context("missing base")?;
+                if exec {
+                    self.exec.insert(self.base.len() as u32);
+                }
+                let (encoded, hash) = model::encode(&bytes);
+                if let Some(hash) = hash {
+                    self.blobs.insert(hash, bytes);
+                }
+                self.base.push((p, encoded));
+            }
+        }
+        for event in &f.events {
+            if let Event::Edit(e) = event {
+                self.edited.insert(e.file.0);
+                // Each frame lists the edited files still executable.
+                // A new save may have cleared an earlier executable bit.
+                self.exec.remove(&e.file.0);
+            }
+        }
+        self.exec.append(&mut f.exec);
+        self.log.append(&mut f.events);
+        self.blobs.append(&mut f.blobs);
+        ensure!(self.log.len() as u64 == f.at.pos, "gap in dev stream");
+        Ok(())
+    }
+
+    fn actor(&self, id: Id) -> (&str, &str) {
+        let branch = |id: Id| match &self.log[id as usize - 1] {
+            Event::Edit(e) => Some(e.by.branch.as_str()),
+            _ => None,
+        };
+        match &self.log[id as usize - 1] {
+            Event::Edit(e) => (&e.by.branch, &e.by.author),
+            Event::Hide { by, target } | Event::Unhide { by, target } => {
+                let b = match target {
+                    Target::Branch(b) => b,
+                    Target::Edit(id) => branch(*id).unwrap_or(by),
+                };
+                (b, by)
+            }
+            Event::Yield { by, loser, .. } => (branch(*loser).unwrap_or(by), by),
+        }
+    }
+
+    // Preserve ids, the writer's read evidence and the engine's dependency
+    // closure. Holding a control event must also hold its effect, without
+    // shifting the positions used in later events.
+    fn project(&self) -> Result<(Files, Engine)> {
+        let mut log = self.log.clone();
+        let mut hide = vec![];
+        for &id in self.held.values().flatten() {
+            let ev = &mut log[id as usize - 1];
+            if matches!(ev, Event::Edit(_)) {
+                hide.push(id);
+            } else {
+                *ev = Event::Unhide { by: String::new(), target: Target::Branch(String::new()) };
+            }
+        }
+        let mut engine = Engine::replay(self.base.clone(), log)?;
+        for id in hide {
+            engine.hide("last-good", Target::Edit(id))?;
+        }
+        let at = At::merged(engine.head());
+        let mut files = Files::new();
+        for (p, f) in engine.files(&at) {
+            // The base and the engine number files in path order. Avoid
+            // resolving every clash again for every untouched file.
+            let mut bytes = if self.edited.contains(&f.0) {
+                engine.render(&at, &p).context("missing file in candidate")?
+            } else {
+                self.base.get(f.0 as usize).context("missing base file")?.1.clone()
+            };
+            if let Some(hash) = bytes.strip_prefix(model::STAND_IN) {
+                bytes = self.blobs.get(std::str::from_utf8(hash)?).context("missing blob")?.clone();
+            }
+            files.insert(p, Arc::new((bytes, self.exec.contains(&f.0))));
+        }
+        Ok((files, engine))
+    }
+}
+
+struct LastGood {
+    history: History,
+    // These have not failed their gate. A held dependency made them
+    // invisible, so try them separately as soon as the dependency passes.
+    waiting: Names,
+    /// Branches that need packages which are being installed.
+    installing: Names,
+    /// Branches whose agents were told that their work is held.
+    told: Names,
+    gate: Gate,
+    // Used for blame when the accepted set is different from merged.
+    projected: Option<Engine>,
+    accepted: Files,
+}
+
+impl LastGood {
+    /// Usually one test suffices. If we joined during a broken change, find a passing prefix,
+    /// then try the rest per branch. Limit the time spent looking back before falling back to
+    /// base. A server that runs already takes the base as it is rather than end.
+    fn start(
+        repo: &Repo,
+        mut gate: Gate,
+        first: &mut Frame,
+        running: bool,
+    ) -> Result<(Self, Files)> {
+        let mut history = History::default();
+        history.add(first)?;
+        let strict = history.project()?.0;
+        let mut accepted = strict.clone();
+        let mut projected = None;
+        let start = Instant::now();
+        let mut tail = vec![];
+        while let Err(e) = gate.test(repo, &accepted, &accepted.keys().cloned().collect()) {
+            ensure!(!STOP.load(Ordering::Relaxed), "interrupted");
+            if history.log.is_empty() {
+                ensure!(running, "base failed last-good: {e:#}");
+                break;
+            }
+            let keep = if start.elapsed() >= gate.timeout { 0 } else { history.log.len() - 1 };
+            tail.extend(history.log.drain(keep..).rev());
+            let (files, engine) = history.project()?;
+            accepted = files;
+            projected = Some(engine);
+        }
+        let pos = history.log.len() as Id;
+        history.log.extend(tail.into_iter().rev());
+        let (waiting, installing, told) = (Names::new(), Names::new(), Names::new());
+        let mut good = Self { gate, history, accepted, projected, waiting, installing, told };
+        good.advance(repo, &strict, pos)?;
+        Ok((good, strict))
+    }
+
+    fn advance(&mut self, repo: &Repo, strict: &Files, from: Id) -> Result<Names> {
+        let mut branches = VecDeque::new();
+        let mut tried_all = false;
+        for id in from + 1..=self.history.log.len() as Id {
+            let b = self.history.actor(id).0.to_owned();
+            if !branches.contains(&b) {
+                branches.push_back(b.clone());
+            }
+            self.history.held.entry(b).or_default().insert(id);
+        }
+        if !self.gate.dir.install.running() {
+            let done = std::mem::take(&mut self.installing);
+            branches.extend(done.into_iter().filter(|b| !branches.contains(b)).collect::<Vec<_>>());
+        }
+        let mut passed = Names::new();
+        while let Some(b) = branches.pop_front() {
+            self.waiting.remove(&b);
+            self.installing.remove(&b);
+            let history = &mut self.history;
+            let Some(edits) = history.held.remove(&b) else { continue };
+            let mut authors: Names =
+                edits.iter().map(|&id| history.actor(id).1.to_owned()).collect();
+            let (candidate, engine) = if history.held.is_empty() {
+                (strict.clone(), None)
+            } else {
+                let (files, engine) = history.project()?;
+                (files, Some(engine))
+            };
+            let paths = changed(&self.accepted, &candidate);
+            // Others go on meanwhile. One install at a time, or two branches with new packages
+            // would keep calling off each other's.
+            let has = self.gate.dir.deps.as_ref() == Some(&packages::key(&candidate));
+            if !paths.is_empty()
+                && !has
+                && (!self.installing.is_empty() || !self.gate.ready(repo, &candidate))
+            {
+                self.history.held.insert(b.clone(), edits);
+                self.installing.insert(b);
+                continue;
+            }
+            if !paths.is_empty()
+                && let Err(e) = self.gate.test(repo, &candidate, &paths)
+            {
+                ensure!(!STOP.load(Ordering::Relaxed), "interrupted");
+                if !self.installing.is_empty() {
+                    // It may lack just what is being installed. Nobody can tell before that is in.
+                    self.history.held.insert(b.clone(), edits);
+                    self.installing.insert(b);
+                    continue;
+                }
+                let alone = history.held.is_empty();
+                // What it lacks may be in somebody else's held work. Then its author has nothing
+                // to fix. A command says only that something is wrong, not whose it is.
+                let fine = !alone
+                    && self.gate.command.is_none()
+                    && self.gate.test(repo, strict, &paths).is_ok();
+                let others: Vec<&str> = history.held.keys().map(String::as_str).collect();
+                let others = others.join(", ");
+                let why = e.to_string();
+                let why = why.trim_start_matches("exit status: 1").trim();
+                let why = if why.is_empty() { "the check fails" } else { why };
+                eprintln!("cfork dev: last-good held {b}: {why}");
+                if fine {
+                    self.withdraw(repo, &b, &format!("last-good holds {b} only for {others} now"));
+                } else {
+                    let also = if alone {
+                        String::new()
+                    } else {
+                        format!(" (without the work of {others}, which is held too)")
+                    };
+                    let text = format!(
+                        "last-good held {b}: {why}{also}. Fix it and your work goes in by itself."
+                    );
+                    authors.insert(b.clone());
+                    self.told.insert(b.clone());
+                    let key = format!("last-good {b}");
+                    let pid = std::process::id();
+                    let args = json!({"raise":key,"authors":authors,"text":text,"pid":pid});
+                    report(repo, args);
+                }
+                tried_all |= alone;
+                self.history.held.insert(b, edits);
+                continue;
+            }
+            // The engine omits work built on hidden edits. Letting it
+            // reappear automatically would charge its errors to the branch
+            // that just fixed its own problem. Only a genuine hold blocks
+            // a chain, so a repair can itself build on a waiting edit.
+            let mut delayed = BTreeSet::new();
+            if let Some(e) = &engine {
+                let at = At::merged(e.head());
+                for &id in &edits {
+                    if e.edit(id).is_some()
+                        && e.status(&at, id)?.iter().all(|s| *s == Status::Absent)
+                        && e.dependencies(id)?.iter().any(|dep| {
+                            let owner = history.actor(*dep).0;
+                            !self.waiting.contains(owner)
+                                && history.held.get(owner).is_some_and(|ids| ids.contains(dep))
+                        })
+                    {
+                        delayed.insert(id);
+                    }
+                }
+            }
+            if delayed.len() < edits.len() {
+                // What passed may be what others were held for. A command can take long, so there
+                // the check of everything at the end has to do.
+                let retry = self.gate.command.is_none();
+                let held = history.held.keys().filter(|_| retry);
+                for branch in self.waiting.iter().chain(held) {
+                    if !branches.contains(branch) {
+                        branches.push_back(branch.clone());
+                    }
+                }
+            }
+            if !delayed.is_empty() {
+                self.waiting.insert(b.clone());
+                history.held.insert(b.clone(), delayed);
+            }
+            self.withdraw(repo, &b, "last-good has your work again");
+            if !paths.is_empty() {
+                passed.extend(authors);
+            }
+            self.accepted = candidate;
+            self.projected = engine;
+        }
+        // Branches that fail one by one can be fine together.
+        if !self.history.held.is_empty()
+            && !tried_all
+            && self.installing.is_empty()
+            && self.gate.ready(repo, strict)
+        {
+            let paths = changed(&self.accepted, strict);
+            if self.gate.test(repo, strict, &paths).is_ok() {
+                for (b, edits) in std::mem::take(&mut self.history.held) {
+                    passed.extend(edits.iter().map(|&id| self.history.actor(id).1.to_owned()));
+                    self.withdraw(repo, &b, "last-good has your work again");
+                }
+                self.waiting.clear();
+                self.accepted = strict.clone();
+                self.projected = None;
+            }
+            ensure!(!STOP.load(Ordering::Relaxed), "interrupted");
+        }
+        Ok(passed)
+    }
+
+    fn withdraw(&mut self, repo: &Repo, branch: &str, why: &str) {
+        if self.told.remove(branch) {
+            report(repo, json!({"settle": format!("last-good {branch}"), "text": why}));
+        }
+    }
+}
+
+// ---- dev server output ----
+
+fn report(repo: &Repo, args: Value) {
+    if let Err(e) = client::ask(repo, "dev-note", args) {
+        eprintln!("cfork dev: could not queue note: {e}");
+    }
+}
+
+fn clean(line: &[u8]) -> String {
+    let line = String::from_utf8_lossy(line);
+    let mut chars = line.chars().peekable();
+    let mut s = String::new();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' && chars.next_if_eq(&'[').is_some() {
+            for c in chars.by_ref() {
+                if ('@'..='~').contains(&c) {
+                    break;
+                }
+            }
+        } else if !c.is_control() {
+            s.push(c);
+        }
+    }
+    s
+}
+
+/// Rebuild times, from what the server prints.
+#[derive(Default)]
+struct Rebuilds(Vec<(u64, i64, i64)>);
+
+impl Rebuilds {
+    fn line(&mut self, line: &str, time: i64) {
+        let lower = line.to_lowercase();
+        let rebuilt =
+            ["compiled", "rebuilt", "hmr update", "page reload", "build complete", "hot updated"]
+                .iter()
+                .any(|marker| lower.contains(marker));
+        if rebuilt && !lower.contains("error") {
+            self.0.retain(|&(n, start, publishing)| {
+                if time < publishing {
+                    return true;
+                }
+                let reported: String = line.chars().take(180).collect();
+                metric(json!({"batch":n,"rebuild_ms":time-start,"reported":reported}));
+                false
+            });
+        }
+    }
+}
+
+fn metric(value: Value) {
+    let _ = writeln!(std::io::stderr(), "cfork dev {value}");
+}
+
+enum Message {
+    Batch(Box<Frame>),
+    Touched(PathBuf),
+    Output(String, i64),
+    /// The answer to a request of our own: page and status.
+    Answer(String, Option<u16>),
+    /// Packages for a directory are there, or there is a reason why not.
+    Installed(PathBuf),
+    End(String),
+}
+
+fn forward(
+    mut r: impl Read + Send + 'static,
+    mut w: impl Write + Send + 'static,
+    tx: mpsc::Sender<Message>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let mut pending = Vec::new();
+        let mut buf = [0; 8192];
+        while let Ok(n) = r.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            let _ = w.write_all(&buf[..n]).and_then(|_| w.flush());
+            for (i, &b) in buf[..n].iter().enumerate() {
+                if b == b'\n' || b == b'\r' {
+                    // Turbopack prints the location before its diagnostic.
+                    if b == b'\n'
+                        && i + 1 < n
+                        && pending.starts_with(b"[browser] ./")
+                        && pending.contains(&b':')
+                        && !pending.contains(&b'\n')
+                    {
+                        pending.extend_from_slice(b"\n ");
+                        continue;
+                    }
+                    if !pending.is_empty() {
+                        let _ = tx.send(Message::Output(clean(&pending), util::now_ms()));
+                        pending.clear();
+                    }
+                } else if pending.len() < 8192 {
+                    pending.push(b);
+                }
+            }
+        }
+        if !pending.is_empty() {
+            let _ = tx.send(Message::Output(clean(&pending), util::now_ms()));
+        }
+    })
+}
+
+fn server(
+    repo: &Repo,
+    args: &[String],
+    root: &Path,
+    own: &[String],
+    port: u16,
+) -> Result<(Group, [Option<OwnedFd>; 2])> {
+    let args: Vec<String> = args
+        .iter()
+        .map(|a| own::redirect(repo, root, own, a).unwrap_or_else(|| a.clone()))
+        .collect();
+    let (program, argv) = args.split_first().context("missing command after --")?;
+    let mut cmd = Command::new(program);
+    for (name, value) in std::env::vars_os() {
+        if let Some(new) = value.to_str().and_then(|v| own::redirect(repo, root, own, v)) {
+            cmd.env(name, new);
+        }
+    }
+    cmd.args(argv)
+        .env_remove(RESUME)
+        .current_dir(root)
+        .env("PORT", port.to_string())
+        .env("PWD", root)
+        .env(
+            "PATH",
+            std::env::join_paths(
+                std::iter::once(root.join("node_modules/.bin"))
+                    .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())),
+            )?,
+        )
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    // Vite ignores PORT. Pass it through the common package script forms.
+    let tool = |s: &str| s.rsplit('/').next() == Some("vite");
+    let script = argv.iter().find(|s| *s != "run" && *s != "run-script");
+    let package = fs::read(root.join("package.json"))
+        .ok()
+        .and_then(|s| serde_json::from_slice::<Value>(&s).ok());
+    let vite = matches!(program.as_str(), "npm" | "pnpm" | "yarn" | "bun")
+        && script
+            .and_then(|s| package.as_ref()?["scripts"][s].as_str())
+            .is_some_and(|s| s.split_whitespace().next().is_some_and(tool));
+    if (vite || tool(program) || program == "npx" && argv.first().is_some_and(|s| tool(s)))
+        && !argv.iter().any(|s| s.starts_with("--port"))
+    {
+        if program == "npm" && !argv.iter().any(|s| s == "--") {
+            cmd.arg("--");
+        }
+        cmd.args(["--port", &port.to_string(), "--strictPort"]);
+    }
+    Group::with_output(&mut cmd)
+}
+
+fn list(path: &Path) -> Result<()> {
+    use rustix::fs::{FlockOperation, flock};
+    if !path.is_dir() {
+        return Ok(());
+    }
+    for entry in fs::read_dir(path)? {
+        let dir = entry?.path();
+        let Ok(mut f) = fs::File::open(dir.join("server")) else { continue };
+        if flock(&f, FlockOperation::NonBlockingLockShared).is_ok() {
+            continue;
+        }
+        let mut name = String::new();
+        f.read_to_string(&mut name)?;
+        println!("{}", name.trim_end());
+    }
+    Ok(())
+}
+
+/// What is not shown yet because it needs packages that are being installed.
+struct Late {
+    authors: Names,
+    /// The last position at which everything was shown.
+    since: Id,
+    start: i64,
+}
+
+struct Live {
+    folder: Folder,
+    strict: Files,
+    good: Option<LastGood>,
+    rebuilds: Rebuilds,
+    health: Option<Health>,
+    log: i64,
+    at: At,
+    /// Where the view is, also if not all of it is shown.
+    newest: At,
+    late: Option<Late>,
+    view: String,
+}
+
+fn update(files: &mut Files, changes: Vec<(String, Option<State>)>) {
+    for (path, change) in changes {
+        if let Some(state) = change {
+            files.insert(path, Arc::new(state));
+        } else {
+            files.remove(&path);
+        }
+    }
+}
+
+impl Live {
+    fn start(
+        repo: &Repo,
+        root: &Root,
+        args: &Args,
+        mut first: Frame,
+        before: Option<&Handover>,
+    ) -> Result<Self> {
+        let app = root.path.join("app");
+        let mut folder = match before {
+            Some(h) => {
+                let mut folder = Folder::adopt(app, &h.paths, h.deps.clone());
+                if h.keys != packages::KEYS && h.deps.is_some() {
+                    // The same packages by another name. No reason to install them again.
+                    folder.deps = Some(packages::key(&folder.files));
+                }
+                folder
+            }
+            None => {
+                let folder = Folder::new(repo, app, &root.own)?;
+                own::give(repo, &folder.root, &root.own, args.fresh)?;
+                folder
+            }
+        };
+        let mut strict = Files::new();
+        let mut good = None;
+        if first.view == "last-good" {
+            let command = args
+                .gate
+                .clone()
+                .or_else(|| repo.text(&["config", "cfork.gate"]).ok())
+                .filter(|s| !s.is_empty());
+            let candidate = root.path.join("candidate");
+            let _ = fs::remove_dir_all(&candidate);
+            let gate = Gate {
+                dir: Folder::new(repo, candidate, &[])?,
+                command,
+                timeout: Duration::from_secs(args.timeout),
+            };
+            let (mut last, files) = LastGood::start(repo, gate, &mut first, before.is_some())?;
+            last.told.extend(before.iter().flat_map(|h| h.told.iter().cloned()));
+            (good, strict) = (Some(last), files);
+        } else {
+            update(&mut strict, first.files);
+        }
+        let files = good.as_ref().map_or(&strict, |g| &g.accepted);
+        if let Err(e) = folder.packages(repo, files) {
+            ensure!(before.is_some(), e);
+            eprintln!("cfork dev: {e:#}");
+        }
+        folder.apply(files, &changed(&folder.files, files))?;
+        let rebuilds = Rebuilds::default();
+        let (log, at, view) = (first.log, first.at, first.view);
+        let newest = at.clone();
+        let (health, late) = (None, None);
+        Ok(Self { folder, strict, good, rebuilds, health, log, at, newest, late, view })
+    }
+
+    /// From here on installs run beside everything else.
+    fn install_aside(&mut self, tx: &mpsc::Sender<Message>) {
+        let gate = self.good.as_mut().map(|g| &mut g.gate.dir);
+        for dir in std::iter::once(&mut self.folder).chain(gate) {
+            let (tx, root) = (tx.clone(), dir.root.clone());
+            dir.install.aside(move || {
+                let _ = tx.send(Message::Installed(root.clone()));
+            });
+        }
+    }
+
+    fn installing(&self) -> bool {
+        let gate = self.good.as_ref().is_some_and(|g| g.gate.dir.install.running());
+        gate || self.folder.install.running()
+    }
+
+    /// Shows what waited for packages.
+    fn installed(&mut self, repo: &Repo, root: &Path) -> Result<()> {
+        let mut authors = Names::new();
+        if let Some(g) = self.good.as_mut().filter(|g| g.gate.dir.root == root) {
+            g.gate.dir.install.finished();
+            authors = g.advance(repo, &self.strict, g.history.log.len() as Id)?;
+        } else {
+            self.folder.install.finished();
+        }
+        self.show(repo, authors, self.newest.clone(), 0, 0, util::now_ms()).map(|_| ())
+    }
+
+    fn publish(&mut self, repo: &Repo, mut frames: Vec<Frame>) -> Result<bool> {
+        let from = self.good.as_ref().map_or(0, |g| g.history.log.len() as Id);
+        let mut authors = Names::new();
+        let start = frames.iter().map(|f| f.time).min().unwrap();
+        let last = frames.last().unwrap();
+        let number = last.number;
+        let at = last.at.clone();
+        let count = frames.len();
+        for f in &mut frames {
+            if let Some(g) = &mut self.good {
+                g.history.add(f)?;
+            }
+            authors.append(&mut f.authors);
+            update(&mut self.strict, std::mem::take(&mut f.files));
+        }
+        if let Some(g) = &mut self.good {
+            authors = g.advance(repo, &self.strict, from)?;
+        }
+        self.show(repo, authors, at, number, count, start)
+    }
+
+    /// After a time without a daemon: everything there is now, in the same log or a new one.
+    fn catch_up(&mut self, repo: &Repo, mut f: Frame) -> Result<bool> {
+        let same = f.log == self.log;
+        self.log = f.log;
+        if let Some(h) = &mut self.health {
+            h.report_again();
+            if !same {
+                h.new_log();
+            }
+        }
+        let mut authors = Names::new();
+        if let Some(g) = &mut self.good {
+            let from = g.history.log.len();
+            if same && f.events.len() >= from {
+                f.events.drain(..from);
+                f.files.clear();
+                g.history.add(&mut f)?;
+                let held = std::mem::take(&mut g.history.held);
+                self.strict = g.history.project()?.0;
+                g.history.held = held;
+                authors = g.advance(repo, &self.strict, from as Id)?;
+            } else {
+                let mut old = self.good.take().context("no last-good")?;
+                let told = std::mem::take(&mut old.told);
+                let (mut new, strict) = LastGood::start(repo, old.gate, &mut f, true)?;
+                // Held for something that is not in this log.
+                for branch in told {
+                    new.told.insert(branch.clone());
+                    if !new.history.held.contains_key(&branch) {
+                        new.withdraw(repo, &branch, "last-good has caught up; nothing is held.");
+                    }
+                }
+                (self.good, self.strict) = (Some(new), strict);
+            }
+        } else {
+            self.strict.clear();
+            update(&mut self.strict, std::mem::take(&mut f.files));
+        }
+        eprintln!("cfork dev: the daemon is back");
+        self.show(repo, authors, f.at, 0, 1, f.time)
+    }
+
+    /// Puts what is accepted now into the served directory.
+    fn show(
+        &mut self,
+        repo: &Repo,
+        mut authors: Names,
+        at: At,
+        number: u64,
+        count: usize,
+        mut start: i64,
+    ) -> Result<bool> {
+        let next = self.good.as_ref().map_or(&self.strict, |g| &g.accepted);
+        self.newest = at.clone();
+        let mut paths = changed(&self.folder.files, next);
+        let mut failed = None;
+        if paths.iter().any(|p| manifest(p)) {
+            match self.folder.packages(repo, next) {
+                Ok(true) => {}
+                Ok(false) => {
+                    let late = packages::needing(&self.folder.files, next, &paths);
+                    paths.retain(|p| !late.contains(p));
+                    let since = self.at.pos;
+                    let new = || Late { authors: Names::new(), since, start };
+                    self.late.get_or_insert_with(new).authors.extend(authors.iter().cloned());
+                }
+                Err(e) => failed = Some(e),
+            }
+        } else {
+            // Taken back before it was in.
+            self.folder.install.cancel();
+        }
+        if !self.folder.install.running()
+            && let Some(late) = self.late.take()
+        {
+            authors.extend(late.authors);
+            start = start.min(late.start);
+            if let Some(h) = &mut self.health {
+                h.unsure_since(late.since);
+            }
+        }
+        if paths.is_empty() {
+            let held: Vec<_> = self.good.iter().flat_map(|g| g.history.held.keys()).collect();
+            if held.is_empty() {
+                self.at = at;
+            }
+            metric(json!({"view":self.view,"batch":number,"combined":count,"files":0,
+                "written_ms":null,"edit_time_ms":start,"held":held}));
+            return Ok(false);
+        }
+        self.at = at;
+        let same = |p: &str| packages::only_scripts(self.folder.files.get(p), next.get(p));
+        let restart = paths.iter().find(|p| {
+            manifest(p) && !same(p)
+                || kinds::is_lock(p)
+                || p.contains(".config.")
+                || p.ends_with("tsconfig.json")
+        });
+        if let Some(p) = restart {
+            let text =
+                format!("{} changed in {}. The dev server may need a restart.", p, self.view);
+            eprintln!("cfork dev: {text}");
+            report(repo, json!({"authors":authors,"text":text}));
+        }
+        if let Some(e) = failed {
+            // A manifest and its lockfile often arrive in separate writes.
+            // Keep serving strict bytes, and never pass stale modules off as
+            // belonging to the new lock. Retry on the next manifest change.
+            self.folder.deps = None;
+            let modules = self.folder.root.join("node_modules");
+            if modules.symlink_metadata().is_ok() {
+                fs::remove_dir_all(modules)?;
+            }
+            let text =
+                format!("{} has no node_modules until dependencies install: {e:#}", self.view);
+            eprintln!("cfork dev: {text}");
+            report(repo, json!({"authors":authors,"text":text}));
+        }
+        // A watcher can report the first rename before we finish the
+        // batch (or even before this thread runs again on a busy CPU).
+        let publishing = util::now_ms();
+        self.folder.apply(next, &paths)?;
+        let time = util::now_ms();
+        metric(json!({"view":self.view,"batch":number,"combined":count,"files":paths.len(),
+            "written_ms":time-start,"edit_time_ms":start,"authors":authors}));
+        if let Some(h) = &mut self.health {
+            h.published(&paths, self.at.clone(), authors);
+        }
+        // Keep a bounded window even for commands that never report rebuilds.
+        if self.rebuilds.0.len() == 128 {
+            self.rebuilds.0.remove(0);
+        }
+        self.rebuilds.0.push((number, start, publishing));
+        Ok(true)
+    }
+
+    fn line(&mut self, text: &str, time: i64) {
+        self.rebuilds.line(text, time);
+        let Some(health) = &mut self.health else { return };
+        let engine = self.good.as_ref().and_then(|g| g.projected.as_ref());
+        let line = text.replace(&format!("{}/", self.folder.root.display()), "");
+        health.line(&line, time, &|p| self.folder.files.contains_key(p), engine);
+    }
+
+    fn tell(&mut self, repo: &Repo, news: Option<Value>) {
+        if let Some(news) = news
+            && let Err(e) = client::ask(repo, "app-health", news)
+        {
+            eprintln!("cfork dev: could not report on the app: {e:#}");
+        }
+    }
+}
+
+// ---- the process ----
+
+/// The server's directory: temporary, or kept for the data of its own in it.
+struct Root {
+    repo: Repo,
+    path: PathBuf,
+    own: Vec<String>,
+}
+
+impl Root {
+    fn new(repo: &Repo, home: &Path, name: &str, own: Vec<String>) -> Result<(Self, fs::File)> {
+        use rustix::fs::{FlockOperation, flock};
+        let path = if own.is_empty() {
+            tempfile::tempdir_in(home)?.keep()
+        } else {
+            let plain = |c: char| if c.is_alphanumeric() || "-_.".contains(c) { c } else { '-' };
+            let path = home.join(name.chars().map(plain).collect::<String>());
+            fs::create_dir_all(path.join("app"))?;
+            path
+        };
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
+        let mut entry = fs::File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path.join("server"))?;
+        // `--list` holds it for a moment, too.
+        let until = Instant::now() + Duration::from_secs(1);
+        while flock(&entry, FlockOperation::NonBlockingLockExclusive).is_err() {
+            if Instant::now() > until {
+                let mut line = String::new();
+                entry.read_to_string(&mut line)?;
+                bail!(
+                    "you already have a server with this data; use that one or stop it:\n{}",
+                    line.trim_end()
+                );
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        entry.set_len(0)?;
+        let root = Self { repo: repo.clone(), path, own };
+        root.clear()?;
+        Ok((root, entry))
+    }
+
+    /// Takes away everything but the data. Also what was left after a crash.
+    fn clear(&self) -> Result<()> {
+        if self.own.is_empty() {
+            return Ok(());
+        }
+        own::clear(&self.repo, &self.path.join("app"), &self.own)?;
+        for entry in fs::read_dir(&self.path)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                if entry.file_name() != "app" {
+                    fs::remove_dir_all(entry.path())?;
+                }
+            } else if entry.file_name() != "server" {
+                fs::remove_file(entry.path())?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Root {
+    fn drop(&mut self) {
+        let done = if self.own.is_empty() {
+            fs::remove_dir_all(&self.path).map_err(Into::into)
+        } else {
+            self.clear()
+        };
+        if let Err(e) = done {
+            eprintln!("cfork dev: cleaning up {}: {e:#}", self.path.display());
+        }
+    }
+}
+
+/// Where a new program finds what the one before it was running.
+const RESUME: &str = "CFORK_DEV_RESUME";
+
+/// What a `cfork dev` leaves to the new program that takes its place. The process stays the same,
+/// so the server goes on as its child.
+#[derive(Serialize, Deserialize)]
+struct Handover {
+    pid: i32,
+    port: u16,
+    /// Open files: the server's output and the lock.
+    out: RawFd,
+    err: RawFd,
+    lock: RawFd,
+    own: Vec<String>,
+    paths: Names,
+    deps: Option<String>,
+    /// The version of `packages::key` this is from.
+    #[serde(default)]
+    keys: u32,
+    told: Names,
+    troubles: Value,
+}
+
+impl Handover {
+    fn take() -> Result<Option<(PathBuf, Self)>> {
+        let Some(path) = std::env::var_os(RESUME).map(PathBuf::from) else { return Ok(None) };
+        let file = path.join("handover");
+        // Only once. A server's own commands may have the variable, too.
+        let Ok(text) = fs::read(&file) else { return Ok(None) };
+        fs::remove_file(file)?;
+        Ok(Some((path, serde_json::from_slice(&text)?)))
+    }
+}
+
+struct Running {
+    child: Group,
+    port: u16,
+    out: OwnedFd,
+    err: OwnedFd,
+    lock: fs::File,
+}
+
+impl Running {
+    /// Goes on as the new program. Returns only if that fails.
+    fn hand_over(&self, live: &Live, root: &Root) -> Result<()> {
+        use rustix::io::{FdFlags, fcntl_setfd};
+        let troubles = live.health.as_ref().map(|h| &h.troubles);
+        let state = Handover {
+            pid: self.child.pid.as_raw_nonzero().get(),
+            port: self.port,
+            out: self.out.as_raw_fd(),
+            err: self.err.as_raw_fd(),
+            lock: self.lock.as_raw_fd(),
+            own: root.own.clone(),
+            paths: live.folder.files.keys().cloned().collect(),
+            deps: live.folder.deps.clone(),
+            keys: packages::KEYS,
+            told: live.good.iter().flat_map(|g| g.told.iter().cloned()).collect(),
+            troubles: serde_json::to_value(troubles)?,
+        };
+        let file = root.path.join("handover");
+        fs::write(&file, serde_json::to_vec(&state)?)?;
+        let keep = |flags| {
+            for fd in [self.out.as_fd(), self.err.as_fd(), self.lock.as_fd()] {
+                fcntl_setfd(fd, flags)?;
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        keep(FdFlags::empty())?;
+        let error = Command::new(&daemon::program().0)
+            .args(std::env::args_os().skip(1))
+            .env(RESUME, &root.path)
+            .exec();
+        keep(FdFlags::CLOEXEC)?;
+        let _ = fs::remove_file(file);
+        Err(error).context("going on as the new cfork")
+    }
+}
+
+pub fn run(repo: &Repo, here: &Path, args: Args) -> Result<ExitCode> {
+    let home = repo.views().join(".dev");
+    if args.list {
+        list(&home)?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    let view = args.view.as_deref().context("missing view")?;
+    ensure!(args.gate.is_none() || view == "last-good", "--gate requires last-good");
+    let mut signals = signal_hook::iterator::Signals::new([
+        signal_hook::consts::SIGTERM,
+        signal_hook::consts::SIGINT,
+        signal_hook::consts::SIGHUP,
+    ])?;
+    std::thread::spawn(move || {
+        signals.forever().next();
+        STOP.store(true, Ordering::Relaxed);
+    });
+    // From here on an error ends the server as well.
+    let mut resumed = None;
+    if let Some((path, h)) = Handover::take()? {
+        // SAFETY: the program before us kept these open for us and nobody else has them.
+        let [out, err, lock] = [h.out, h.err, h.lock].map(|fd| unsafe { OwnedFd::from_raw_fd(fd) });
+        for fd in [&out, &err, &lock] {
+            rustix::io::fcntl_setfd(fd, rustix::io::FdFlags::CLOEXEC)?;
+        }
+        let root = Root { repo: repo.clone(), path, own: h.own.clone() };
+        let child = Group::of(h.pid)?;
+        let running = Running { child, port: h.port, out, err, lock: lock.into() };
+        resumed = Some((root, running, h));
+    }
+    let own = own::paths(repo, here, &args.own)?;
+    fs::create_dir_all(&home)?;
+    ensure!(
+        !home.canonicalize()?.starts_with(&repo.root),
+        "set XDG_CACHE_HOME outside the repository"
+    );
+    // The same for the next program in this process, and for no other server.
+    let id = format!("{}-{}", std::process::id(), home.display());
+    let private = !args.own.is_empty();
+    let mut ask = json!({"view":view, "server":id, "own":private, "again":resumed.is_some()});
+    let (mut first, reader) = subscribe(repo, &ask)?;
+    let (frozen, me) = (first.frozen, std::mem::take(&mut first.me));
+    let view = first.view.clone();
+    (ask["view"], ask["again"]) = (view.clone().into(), true.into());
+    let owner = private.then(|| me.clone());
+    let (tx, rx) = mpsc::channel();
+    let (root, mut running, mut live, troubles) = match resumed {
+        Some((root, running, h)) => {
+            let live = Live::start(repo, &root, &args, first, Some(&h))?;
+            eprintln!("cfork dev: going on with the new cfork");
+            (root, running, live, h.troubles)
+        }
+        None => {
+            let (root, mut lock) = Root::new(repo, &home, &format!("{view}@{me}"), own)?;
+            let live = Live::start(repo, &root, &args, first, None)?;
+            let socket = TcpListener::bind(("127.0.0.1", args.port.unwrap_or(0)))?;
+            let port = socket.local_addr()?.port();
+            drop(socket);
+            let dir = &live.folder.root;
+            let (child, output) = server(repo, &args.command, dir, &root.own, port)?;
+            let mut name = format!(
+                "{view}  http://localhost:{port}  pid={}  {}  by {me}",
+                child.pid.as_raw_nonzero(),
+                dir.display()
+            );
+            if !root.own.is_empty() {
+                name.push_str(&format!(", own {}", root.own.join(", ")));
+            }
+            writeln!(lock, "{name}")?;
+            eprintln!("cfork dev: {name}");
+            let [Some(out), Some(err)] = output else { bail!("no output to read") };
+            (root, Running { child, port, out, err, lock }, live, Value::Null)
+        }
+    };
+    if !frozen {
+        {
+            let (repo, tx) = (repo.clone(), tx.clone());
+            std::thread::spawn(move || follow(&repo, &ask, reader, &tx));
+        }
+        let answers = tx.clone();
+        let from = Server { id, view: view.clone(), port: running.port, owner };
+        let root = live.folder.root.clone();
+        let mut health = Health::new(from, root, live.at.clone(), move |page, status| {
+            let _ = answers.send(Message::Answer(page, status));
+        });
+        // Those of another build may look different.
+        health.troubles =
+            serde_json::from_value::<BTreeMap<String, Trouble>>(troubles).unwrap_or_default();
+        live.health = Some(health);
+    }
+    live.folder.protect(tx.clone())?;
+    live.install_aside(&tx);
+    let pipe = |fd: &OwnedFd| fd.try_clone().map(fs::File::from);
+    let out = forward(pipe(&running.out)?, std::io::stdout(), tx.clone());
+    let err = forward(pipe(&running.err)?, std::io::stderr(), tx);
+    let mut queue = vec![];
+    let mut due = Instant::now();
+    let mut looked = Instant::now();
+    let mut build = daemon::build();
+    let mut said = false;
+    loop {
+        if STOP.load(Ordering::Relaxed) {
+            let news = live.health.as_mut().and_then(|h| h.end(false));
+            live.tell(repo, news);
+            return Ok(ExitCode::from(130));
+        }
+        if let Some(status) = running.child.try_wait()? {
+            drop(running);
+            let _ = out.join();
+            let _ = err.join();
+            for message in rx.try_iter() {
+                if let Message::Output(s, time) = message {
+                    live.line(&s, time)
+                }
+            }
+            let news = live.health.as_mut().and_then(|h| h.end(!status.success()));
+            live.tell(repo, news);
+            return Ok(crate::code(status));
+        }
+        if looked.elapsed() > Duration::from_millis(500) {
+            looked = Instant::now();
+            let now = daemon::current_build();
+            // Twice the same, so it is all there.
+            if now != daemon::build()
+                && std::mem::replace(&mut build, now.clone()) == now
+                && !live.installing()
+                && let Err(e) = running.hand_over(&live, &root)
+                && !std::mem::replace(&mut said, true)
+            {
+                eprintln!("cfork dev: {e:#}; trying again");
+            }
+        }
+        let news = live.health.as_mut().and_then(|h| h.tick(util::now_ms()));
+        live.tell(repo, news);
+        if !queue.is_empty() && Instant::now() >= due {
+            if live.publish(repo, std::mem::take(&mut queue))? {
+                due = Instant::now() + Duration::from_millis(args.interval);
+            }
+            continue;
+        }
+        let wait = Duration::from_millis(40);
+        let wait = if queue.is_empty() {
+            wait
+        } else {
+            wait.min(due.saturating_duration_since(Instant::now()))
+        };
+        // A slow gate can leave many batches already waiting. Drain a
+        // bounded burst before the next publication, even when it is due.
+        match rx.recv_timeout(wait) {
+            Ok(first) => {
+                for msg in std::iter::once(first).chain(rx.try_iter().take(1024)) {
+                    match msg {
+                        Message::Batch(f) if f.number == 0 => {
+                            if !queue.is_empty() {
+                                live.publish(repo, std::mem::take(&mut queue))?;
+                            }
+                            live.catch_up(repo, *f)?;
+                        }
+                        Message::Batch(f) => queue.push(*f),
+                        Message::Touched(p) => live.folder.verify(&p)?,
+                        Message::Output(s, time) => live.line(&s, time),
+                        Message::Answer(page, status) => {
+                            if let Some(h) = &mut live.health {
+                                h.answer(&page, status);
+                            }
+                        }
+                        Message::Installed(root) => live.installed(repo, &root)?,
+                        Message::End(e) => bail!("{e}"),
+                    }
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => std::thread::sleep(wait),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+    }
+}

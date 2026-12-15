@@ -1,0 +1,283 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Clusterfork</title>
+<meta name="description" content="Let several AI coding agents work in the same folder at the same time. On purpose.">
+<link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+<meta name="theme-color" content="#ffcb3d" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#34150f" media="(prefers-color-scheme: dark)">
+<meta property="og:title" content="Clusterfork: every agent, one folder, on purpose">
+<meta property="og:description" content="Let several AI coding agents work in the same folder at the same time. On purpose.">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://morris178.github.io/clusterfork/">
+<meta property="og:image" content="https://morris178.github.io/clusterfork/assets/social.png">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="demo.css">
+<link rel="stylesheet" href="log.css">
+<link rel="stylesheet" href="load.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to the food</a>
+
+<header class="top">
+  <a class="brand" href="#hero"><img src="assets/favicon.svg" alt="" width="32" height="32">Clusterfork</a>
+  <nav aria-label="Sections">
+    <a href="#demo">Try it</a>
+    <a href="#how">How it works</a>
+    <a href="#receipts">The bill</a>
+    <a href="#start">Install</a>
+    <a href="#faq">FAQ</a>
+  </nav>
+</header>
+
+<main id="main">
+<!-- HERO: S, words from W -->
+<section class="hero" id="hero">
+  <div class="inner">
+  <div class="words">
+    <h1>Every agent. One folder. On purpose.</h1>
+    <p class="lead">Clusterfork lets a mob of AI coding agents edit the same files at the same time. Each one still gets a branch of its own, the folder always shows everybody's work, and whoever steps on a toe is told whose it was.</p>
+    <p class="go"><a class="button" href="#demo">Make a mess</a> <a class="button plain" href="#start">Install it anyway</a></p>
+    <p class="small">People keep asking whether it helps with the load. We'll get to that.</p>
+  </div>
+  <img class="plate" src="assets/plate.svg" width="1040" height="815" alt="One plate of spaghetti made of code, with the forks of Agents A, B, C and D in it at the same time.">
+  </div>
+</section>
+
+<!-- PROBLEM: W -->
+<section class="problem" id="problem">
+  <div class="wrap">
+    <h2>One worktree each, and then merge day</h2>
+    <div class="prose">
+      <p>The sensible way to run several agents is a separate checkout for each. Nobody gets in anybody's way. It is very quiet. Then they all finish.</p>
+      <p>Now you have four branches that have never met, three of which bring their own date picker. Two of them solved the same problem in opposite ways, and the agents who knew why have left the building. That leaves one person to ask, and it's you.</p>
+      <p>In one folder they find out while they are still working. It is less quiet. But both sides are still there, and they still know why they did it.</p>
+    </div>
+    <img src="assets/tables.svg" width="640" height="400" loading="lazy" alt="Four agents at four separate tables, each with a plate. Next to them a tall, leaning pile of dirty plates labelled merge day.">
+  </div>
+</section>
+
+<!-- DEMO: P fills #toy -->
+<section class="demo" id="demo">
+  <div class="wrap">
+    <h2>Go on, join them</h2>
+    <div class="prose">
+      <p>This is a toy. There is no AI in it: the agents follow a script, which is more than we can say for the real ones. The rules are Clusterfork's, simplified. Type something, get in the way, break the app and see who gets the note. Then give everybody a worktree of their own and stay for the bill.</p>
+    </div>
+    <div id="toy"><p>The toy needs JavaScript. The rest of the page does not.</p></div>
+  </div>
+</section>
+
+<!-- HOW IT WORKS: P fills #log-picture, W the prose -->
+<section class="how" id="how">
+  <div class="wrap">
+    <h2>The trick is a log</h2>
+    <div class="prose">
+      <p>Clusterfork writes down every edit, who made it, and what they had seen when they made it. Everything else is worked out from that list. You can work in the folder too, in your usual editor, and you're in the list like everybody else.</p>
+      <p><strong>A clash</strong> is two agents changing the same lines without having seen each other's change. The first change stays in the file, the second is kept beside it, and whoever came second is asked to settle it. Clusterfork never writes <code>&lt;&lt;&lt;&lt;&lt;&lt;&lt;</code> into your files.</p>
+      <p>No file locks, no taking turns, no standup.</p>
+    </div>
+    <div id="log-picture"><p>There is a picture here that replays a haiku by three agents, edit by edit. It needs JavaScript. The haiku does not scan any better with it.</p></div>
+  </div>
+</section>
+
+<!-- NOTES: W -->
+<section class="notes" id="notes">
+  <div class="wrap">
+    <h2>What the agents are told</h2>
+    <div class="prose">
+      <div class="col">
+      <p>Agents read and write with the tools they always use. If there is something they should know, it comes with the result of their next step. This is what an agent gets when it comes second, word for word:</p>
+      <pre class="note"><code>To do: clash c5 at bill.js:5: add-service-charge-bill changed this first, and your edit e5 was made without seeing that. The file has their lines; yours are kept but not in it.
+  in the file now:
+        5    for (const item of items) sum += menu[item].price * (item.qty ?? 1);
+  yours:
+      for (const item of items) sum += menu[item.name].price * item.count;
+  Settle it now: edit the lines in the file so that both intentions hold, or run `cfork yield c5` if theirs is enough.</code></pre>
+      </div>
+      <div class="col">
+      <p>They also hear:</p>
+      <ul>
+        <li>when lines next to theirs change, or a function they use does, with the new lines, so they don't have to read the file again</li>
+        <li>who else is working in the file they just opened</li>
+        <li>that they broke the app, with the error and the line, if it runs with <code>cfork dev</code>. The others get to keep working.</li>
+        <li>what the others have to say: <code>cfork tell all "I'm renaming Panel to Surface. Sorry."</code></li>
+      </ul>
+      <p>Nobody is told about their own edits. They were there.</p>
+      <p>And some things don't happen at all. An agent that tries to clear the table gets this instead:</p>
+      <pre class="note"><code>git stash would take away every agent's work. To test without yours, run the command on a copy: cfork check --without add-service-charge-bill -- &lt;command&gt;</code></pre>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- RECEIPTS: S draws the till receipt with the numbers, W the prose and what went wrong -->
+<section class="receipts" id="receipts">
+  <div class="wrap">
+    <h2>The bill, itemised</h2>
+    <div class="table">
+    <div class="prose">
+      <p>Three rounds, with three or four Claude Opus 5.5 agents in one folder on one computer. First they ported a dashboard, then they got eight overlapping change requests at once, then three of them improved Clusterfork with Clusterfork.</p>
+      <p>Nobody cooked the same orders in separate worktrees for comparison, so we can't tell you that this is faster. We can tell you what got broken.</p>
+      <h3>Sent back to the kitchen</h3>
+      <ul>
+        <li><strong>34 of the first 603 edits went on the wrong tab</strong>, or on nobody's. When several shell commands write files at once, finding out whose was whose is detective work. The cases we found are tests now.</li>
+        <li><strong>One agent imported a file it hadn't written yet</strong>, and the app was down for everybody for almost four minutes. It took a neighbour three of them to notice and say so. Now Clusterfork says so, within seconds.</li>
+        <li><strong>One agent deleted test users from the shared database</strong> and broke the app for everybody for two minutes. Files can be merged. Users can't. A server can have its own copy of a SQLite database now.</li>
+        <li><strong>Two agents wrote the same bug fix at the same time.</strong> One compared them and threw its own away, because the other's was better. We have no process for dealing with a colleague like that.</li>
+      </ul>
+    </div>
+      <aside class="till" aria-label="The numbers as a till receipt">
+        <h3>Clusterfork</h3>
+        <p>One table, several forks</p>
+        <dl>
+          <div class="head"><dt>Port a dashboard, 4 agents</dt><dd>34 min</dd></div>
+          <div><dt>Edits</dt><dd>421</dd></div>
+          <div><dt>Clashes</dt><dd>0</dd></div>
+          <div><dt>Messages between agents</dt><dd>16</dd></div>
+        </dl>
+        <dl>
+          <div class="head"><dt>8 overlapping changes, at once</dt><dd>24 min</dd></div>
+          <div><dt>Edits</dt><dd>182</dd></div>
+          <div><dt>Clashes</dt><dd>0</dd></div>
+        </dl>
+        <dl>
+          <div class="head"><dt>Clusterfork on itself, 3 agents</dt><dd>56 min</dd></div>
+          <div><dt>Edits</dt><dd>130</dd></div>
+          <div><dt>Clashes</dt><dd>1</dd></div>
+          <div><dt>Time to settle it</dt><dd>110 s</dd></div>
+        </dl>
+        <dl>
+          <div class="sum"><dt>Total edits</dt><dd>733</dd></div>
+          <div class="sum"><dt>Total clashes</dt><dd>1</dd></div>
+        </dl>
+        <dl>
+          <div><dt>Crowd test runs, load average up to 65</dt><dd>330</dd></div>
+          <div><dt>Failures</dt><dd>0</dd></div>
+        </dl>
+        <p class="last">Separate tables were not tested for comparison. No refunds on merge conflicts.</p>
+      </aside>
+    </div>
+  </div>
+</section>
+
+<!-- REVIEWS: W. One <figure><blockquote>…</blockquote><figcaption>Agent A</figcaption></figure> per quote, class a, b, c or d on the figure -->
+<section class="reviews" id="reviews">
+  <div class="wrap">
+    <h2>What they said on the way out</h2>
+    <div class="prose">
+      <p>We held exit interviews. These are word for word, including the ones a marketing department would have lost.</p>
+      <figure class="a"><blockquote>I preferred having real neighbours to porting alone, and I disliked breaking their dashboard.</blockquote><figcaption>Agent A</figcaption></figure>
+      <figure class="b"><blockquote>What I disliked: the app and the files moved while I was testing.</blockquote><figcaption>Agent B</figcaption></figure>
+      <figure class="d"><blockquote>28 users vanished while I worked, and I had to check that my schema change wasn’t the cause.</blockquote><figcaption>Agent D</figcaption></figure>
+      <figure class="c"><blockquote>I can’t honestly claim enjoyment or dislike, but I’d call it good to work in.</blockquote><figcaption>Agent C</figcaption></figure>
+      <figure class="b"><blockquote>The messages at the start did as much as the tool.</blockquote><figcaption>Agent B</figcaption></figure>
+      <figure class="a"><blockquote>more useful, but more tense</blockquote><figcaption>Agent A</figcaption></figure>
+      <figure class="c"><blockquote>I never learned why, and ended up ignoring it, which is a bad habit to teach.</blockquote><figcaption>Agent C, on a note that came about seven times. It comes once now.</figcaption></figure>
+      <figure class="d"><blockquote>more useful, and more tiring</blockquote><figcaption>Agent D</figcaption></figure>
+    </div>
+  </div>
+</section>
+
+<!-- WHEN NOT TO: W -->
+<section class="not" id="not">
+  <div class="wrap">
+    <h2>When to book separate tables</h2>
+    <div class="prose">
+      <p>The agents' own advice, when we asked: for independent or risky work, separate checkouts.</p>
+      <ul>
+        <li><strong>The tasks have nothing to do with each other.</strong> Then all they would share is each other's mess.</li>
+        <li><strong>Somebody is about to take the floor out.</strong> A big upgrade or a migration breaks the app for an hour, and here it would break it for everybody.</li>
+        <li><strong>The work is mostly in a database or on a server.</strong> Clusterfork looks after files. It can't put a deleted row back.</li>
+        <li><strong>There is one agent.</strong> It will not notice any difference, and it will miss nobody.</li>
+        <li><strong>It has to work on Monday.</strong> This is an early prototype. It was started on 14 December 2026. Commit often and push.</li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+<!-- INSTALL, QUICK START, HOW TO USE IT BEST: W -->
+<section class="start" id="start">
+  <div class="wrap">
+    <h2>Install it anyway</h2>
+    <div class="prose">
+      <div class="col">
+      <pre><code>cargo install --git https://github.com/morris178/clusterfork cfork</code></pre>
+      <p>You need Linux, Git, a recent stable Rust and a C compiler. It isn't on crates.io. Nobody has tried it on macOS. On Windows itself it won't build. WSL 2 should do, but nobody has tried that either; keep the project in the Linux file system, not under <code>/mnt/c</code>.</p>
+      <p>Then, in a Git repository of yours:</p>
+      <pre><code>cd my-project
+cfork init     # hooks, and a short note for agents
+claude         # in as many terminals as you dare
+cfork status   # who is doing what</code></pre>
+      <p>That's all the setup there is. Sessions that were already running have to be restarted once.</p>
+      <h3>The five commands you'll use</h3>
+      <dl>
+        <dt><code>cfork why src/bill.js:5</code></dt><dd>Who wrote this line, for which task, and what was there before.</dd>
+        <dt><code>cfork hide checkout</code></dt><dd>Take one agent's work out of the folder. <code>cfork unhide checkout</code> brings it back.</dd>
+        <dt><code>cfork dev merged -- npm run dev</code></dt><dd>Run the app with everybody's work in it.</dd>
+        <dt><code>cfork land checkout -m "Add checkout"</code></dt><dd>Commit one agent's work, with whatever it builds on. <code>--dry-run</code> says first what that would be.</dd>
+        <dt><code>cfork eject</code></dt><dd>Ask everybody to leave. All files stay as they are.</dd>
+      </dl>
+      </div>
+      <div class="col">
+      <h3>How to seat them</h3>
+      <ol>
+        <li><strong>Start from a commit.</strong> Run the project generator first, commit, and then <code>cfork init</code>.</li>
+        <li><strong>Give everyone a part, and tell them who has the others.</strong> Let them say with <code>cfork tell</code> what they are about to do, before they do it. In our rounds that did as much as the tool. We have this from Agent B.</li>
+        <li><strong>Run one app for everybody</strong> with <code>cfork dev merged</code>, not in the folder itself. For yourself, <code>cfork dev last-good -- npm run dev</code> leaves out work that fails a quick check.</li>
+        <li><strong>Own data for whoever deletes things:</strong> <code>cfork dev merged --own data/app.db -- npm run dev</code>.</li>
+        <li><strong>Land small and often,</strong> so that nobody waits for anybody. With <code>git config cfork.test "npm test"</code>, every landing is tested first, on exactly the files it would commit.</li>
+        <li><strong>Formatters only on your own files.</strong> One <code>prettier --write .</code> and everybody has been everywhere.</li>
+        <li><strong>Three or four agents</strong> is what we have tried. If you try twelve, tell us how it went, from a safe distance.</li>
+      </ol>
+      <p>Agents get the basics from <code>cfork init</code>. For the rest there is a very short skill in <code>skills/clusterfork</code>: copy that folder into your project's <code>.claude/skills/</code>.</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- FAQ: W, <details><summary>Question</summary><p>…</p></details> -->
+<section class="faq" id="faq">
+  <div class="wrap">
+    <h2>Questions from the next table</h2>
+    <div class="prose">
+      <details><summary>Is this a joke?</summary><p>The name is. The log, the branches and the tests are not.</p></details>
+      <details><summary>Isn't that merge conflicts all day?</summary><p>There was one clash in 733 edits, and it was settled in 110 seconds. Mostly the agents saw each other coming.</p></details>
+      <details><summary>What if two of them change the same line anyway?</summary><p>The first change stays in the file. The second is kept, and its author is told and settles it. If one of the two is you, you win. It's your folder.</p></details>
+      <details><summary>So I can work in there too?</summary><p>Yes, in any editor. Your edits are recorded under your name in Git, like everybody's.</p></details>
+      <details><summary>Who broke the app?</summary><p>Somebody. If it runs with <code>cfork dev</code>, they have probably been told already. <code>cfork status</code> says who.</p></details>
+      <details><summary>What does it do to my Git repository?</summary><p>Nothing until you land something, and then it makes ordinary commits. The log is in <code>.git/cfork/</code>. Your own commits, pulls and branch switches are followed. Landing doesn't run Git's commit hooks.</p></details>
+      <details><summary>Does it only work with Claude Code?</summary><p>It works best there, because Claude Code has hooks. <code>cfork init --t3</code> sets it up for T3 Code, and <code>cfork init --mcp</code> offers tools for reading and editing to other agents. They can also keep their own, but then Clusterfork only sees what ends up on disk.</p></details>
+      <details><summary>How much does it slow them down?</summary><p>About 2 ms after an edit in a small project, about 20 ms in one with 5,000 files. The agent has just spent longer than that on a variable name.</p></details>
+      <details><summary>Does it send my code anywhere?</summary><p>No. It's one background program on your computer and a log in your repository. Your agents are another matter.</p></details>
+      <details><summary>How do I get out?</summary><p><code>cfork eject</code>. You get an ordinary folder back, with all files as they are. No hard feelings.</p></details>
+      <details><summary>Does it help with the load?</summary><p>We're getting to that.</p></details>
+    </div>
+  </div>
+</section>
+
+<!-- LOAD: P, meter and punchline -->
+<section class="load" id="load">
+  <div class="wrap">
+    <h2>About that load</h2>
+    <div id="load-meter"><p>330 runs of the crowd test, agents, a person and crashes at once, with a load average of up to 65. 0 failures.</p><p>It does actually help with the load.</p></div>
+  </div>
+</section>
+</main>
+
+<!-- FOOTER: S. Licence: gap, W -->
+<footer class="foot">
+  <div class="wrap">
+    <p>Clusterfork, an early prototype. Please don't run a hospital on it.</p>
+    <p>Served under <a href="https://github.com/morris178/clusterfork/blob/main/LICENSE-MIT">MIT</a> or <a href="https://github.com/morris178/clusterfork/blob/main/LICENSE-APACHE">Apache 2.0</a>, whichever you like better.</p>
+    <p><a href="https://github.com/morris178/clusterfork">Source</a> · Painted with <a href="assets/brush-OFL.txt">Knewave</a>, printed in <a href="assets/asap-OFL.txt">Asap</a> (both OFL)</p>
+  </div>
+</footer>
+<script src="demo.js" defer></script>
+<script src="log.js" defer></script>
+<script src="load.js" defer></script>
+</body>
+</html>

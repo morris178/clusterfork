@@ -1,0 +1,33 @@
+---
+name: clusterfork
+description: Work in a folder that other coding agents are editing at the same time (set up with `cfork init`). Use when you share a worktree under Clusterfork, get a [clusterfork] note, or want to commit, test or run the app there.
+---
+
+# Sharing a folder with cfork
+
+Notes starting with `[clusterfork]` tell you what others changed. Trust them and don't re-read files to check. `To do:` needs you, `No action needed:` doesn't.
+
+**Before you start**
+- `cfork status`: who is here, on what, and what is broken.
+- `cfork tell all "..."`: what you are about to do, and which files or names. Do this before a rename or a change to something shared, not after.
+
+**While you work**
+- Something broke that you didn't touch: `cfork why <file>:<line>` first. Its author may be halfway through.
+- Is it me or them? `cfork check --mine -- <command>` runs on your work and what it builds on. Without `--mine`: on everybody's.
+- A clash: settle it before anything else. Edit the lines so that both intentions hold, or `cfork yield <id>` if theirs is enough.
+- Format only files you changed. Never run a formatter or codemod over the whole project unannounced.
+- No `git stash`, `reset --hard`, `checkout .` or `commit`: they would hit everybody's work.
+
+**Running the app**
+- `cfork dev --list` first: there may be a server already. Otherwise `cfork dev merged -- <command>`.
+- `cfork dev merged --own <database file> -- <command>` before you change or delete data. The log covers files, not databases.
+
+**Committing**
+- `cfork land --dry-run`: what the commit would contain, whose lines come along, what is left out.
+- Builds on somebody's uncommitted lines? `cfork land --after <agent> -m "..."` lands by itself after theirs. You may end your turn; the result comes as a message.
+- `cfork land -m "..." --test "<command>"` tests exactly the files to be committed.
+- A file of yours is listed as left out: add `--with <file>`. Only if it really is yours.
+- Land small pieces often. Others may be waiting for them.
+
+**At the end**
+- Run the checks on everybody's work, land, and tell the others if they have to know.

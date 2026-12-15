@@ -1,0 +1,606 @@
+//! Clusterfork: many coding agents in one worktree.
+
+mod agents;
+mod client;
+mod commands;
+mod core;
+mod daemon;
+mod dev;
+mod git_out;
+mod health;
+mod hooks;
+mod ignores;
+mod init;
+mod json;
+mod kinds;
+mod landing;
+mod mcp;
+mod measure;
+mod model;
+mod names;
+mod notes;
+mod own;
+mod packages;
+mod repo;
+mod shell;
+mod store;
+mod titles;
+mod tree;
+mod util;
+
+use anyhow::{Context, Result, bail, ensure};
+use clap::{Parser, Subcommand};
+use repo::Repo;
+use serde_json::{Value, json};
+use std::io::IsTerminal;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+use std::time::{Duration, Instant};
+
+#[derive(Parser)]
+#[command(name = "cfork", version, about = "Many coding agents in one worktree")]
+struct Cli {
+    /// Act on the repository at this path
+    #[arg(short = 'C', global = true, value_name = "DIR")]
+    dir: Option<PathBuf>,
+    #[command(subcommand)]
+    command: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Set this repository up for several agents, or undo that
+    Init {
+        /// Also make T3 Code threads work in the project folder
+        #[arg(long)]
+        t3: bool,
+        /// Also offer the tools over MCP, for harnesses without hooks
+        #[arg(long)]
+        mcp: bool,
+        /// Leave CLAUDE.md and AGENTS.md alone
+        #[arg(long)]
+        no_instructions: bool,
+        /// Remove hooks and instructions and stop the daemon; the log stays
+        #[arg(long)]
+        remove: bool,
+    },
+    /// Who is working on what, and open clashes
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Who wrote a line, and what it replaced
+    Why {
+        /// <file>:<line>
+        place: String,
+    },
+    /// Send a message to an agent
+    Tell {
+        /// A branch from `cfork status`, `human` or `all`
+        who: String,
+        #[arg(required = true, trailing_var_arg = true)]
+        text: Vec<String>,
+    },
+    /// What was recorded, newest first
+    Log {
+        /// A branch or a file
+        what: Option<String>,
+        #[arg(short = 'n', long, default_value_t = 30)]
+        count: usize,
+    },
+    /// A branch's work that is not committed yet, as a patch
+    Diff { branch: Option<String> },
+    /// Take a branch or one edit (e12) out of the folder
+    Hide {
+        what: String,
+        /// Also hide work of others that builds on it
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Put it back
+    Unhide { what: String },
+    /// Settle a clash by keeping what is in the file
+    Yield { clash: String },
+    /// Start a private attempt that others don't see
+    Try {
+        #[arg(long, required = true)]
+        hidden: bool,
+        name: Option<String>,
+        /// Run this on the new branch, for example `claude`
+        #[arg(last = true)]
+        command: Vec<String>,
+    },
+    /// Run a live server on merged, last-good, a branch or a frozen view
+    Dev(dev::Args),
+    /// Run a command on an exact copy of a view
+    Check {
+        /// merged (the default), mine or a branch
+        #[arg(conflicts_with_all = ["mine", "branch", "without"])]
+        view: Vec<String>,
+        /// Only your branch and what it builds on: is it me or them?
+        #[arg(long, conflicts_with_all = ["branch", "without"])]
+        mine: bool,
+        /// Only this branch
+        #[arg(long)]
+        branch: Option<String>,
+        /// Everything but this branch
+        #[arg(long, conflicts_with = "branch")]
+        without: Option<String>,
+        /// Default: `git config cfork.test`
+        #[arg(last = true)]
+        command: Vec<String>,
+    },
+    /// Commit a branch with what it builds on
+    Land {
+        branch: Option<String>,
+        /// Commit everybody's work, all of what is in the folder but hidden branches
+        #[arg(long, conflicts_with = "branch")]
+        all: bool,
+        /// With `--all`: also what agents have made in a turn they have not finished
+        #[arg(long, requires = "all")]
+        unfinished: bool,
+        #[arg(short, long)]
+        message: Option<String>,
+        /// Run this on exactly the tree to be committed. Default: `git config cfork.test`
+        #[arg(long)]
+        test: Option<String>,
+        #[arg(long, conflicts_with = "test")]
+        no_test: bool,
+        /// Also commit this file or edit (e12), recorded as the person's or as unattributed
+        /// although it is yours
+        #[arg(long, value_name = "FILE|EDIT", conflicts_with = "all")]
+        with: Vec<String>,
+        /// Commit without the unattributed edits: they are not yours
+        #[arg(long)]
+        leave: bool,
+        /// Only say what the commit would contain, and whose
+        #[arg(long)]
+        dry_run: bool,
+        /// Do it as soon as this agent has landed, without waiting here for it
+        #[arg(long, value_name = "AGENT", conflicts_with_all = ["all", "dry_run"])]
+        after: Option<String>,
+        /// Call off what `--after` started
+        #[arg(long, conflicts_with_all = ["after", "all", "dry_run"])]
+        cancel: bool,
+        /// Called by the daemon for a landing whose time has come
+        #[arg(long, hide = true)]
+        waited: Option<String>,
+    },
+    /// Stop the daemon
+    Stop,
+    /// How a run went: edits, clashes, notes, reads and waiting, per agent
+    Report {
+        /// Everything that was measured, with times
+        #[arg(long)]
+        json: bool,
+        /// Only the last so many minutes
+        #[arg(long, value_name = "MINUTES")]
+        last: Option<i64>,
+    },
+    /// Check that log, folder and setup are sound
+    Doctor,
+    /// Leave an ordinary folder: stop, remove hooks, put the log aside
+    Eject,
+    /// Batches of changed files in a view, one JSON line each
+    #[command(hide = true)]
+    Watch {
+        #[arg(default_value = "merged")]
+        view: String,
+    },
+    /// Called by the harness
+    #[command(hide = true)]
+    Hook,
+    /// Called by the harness
+    #[command(hide = true)]
+    Mcp,
+    #[command(hide = true)]
+    Daemon {
+        #[arg(long)]
+        root: PathBuf,
+        #[arg(long)]
+        create: bool,
+    },
+}
+
+fn main() -> ExitCode {
+    client::begun();
+    daemon::program();
+    // A closed pipe, as in `cfork log | head`, is no error.
+    match run(Cli::parse()) {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("cfork: {e:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn print(text: &str) {
+    use std::io::Write;
+    if !text.is_empty() {
+        let _ = writeln!(std::io::stdout(), "{}", text.trim_end());
+    }
+}
+
+fn run(cli: Cli) -> Result<ExitCode> {
+    if matches!(cli.command, Cmd::Hook) {
+        client::hook();
+        return Ok(ExitCode::SUCCESS);
+    }
+    if let Cmd::Daemon { root, create } = &cli.command {
+        daemon::run(Repo::find(root)?, *create)?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    let here = match (&cli.dir, std::env::var_os("CLAUDE_PROJECT_DIR")) {
+        (Some(dir), _) => dir.clone(),
+        // An agent on a hidden branch runs commands in a copy outside the repository.
+        (None, project) => {
+            let cwd = std::env::current_dir()?;
+            match project {
+                Some(p) if Repo::find(&cwd).is_err() => p.into(),
+                _ => cwd,
+            }
+        }
+    };
+    let repo = match Repo::find(&here) {
+        Ok(repo) => repo,
+        Err(e) => origin_of_view(&here).ok_or(e)?,
+    };
+    let ask = |name: &str, args: Value| client::ask(&repo, name, args);
+    match cli.command {
+        Cmd::Init { remove: true, .. } => {
+            for line in init::uninstall(&repo)? {
+                print(&line);
+            }
+            if client::running(&repo) {
+                ask("stop", json!({}))?;
+            }
+            print(
+                "Clusterfork is off here. The log is kept; `cfork init` goes on from it, `cfork eject` puts it aside.",
+            );
+        }
+        Cmd::Init { t3, mcp, no_instructions, .. } => {
+            let new = !repo.initialised();
+            if new {
+                client::start(&repo, true, Instant::now() + Duration::from_secs(600))?;
+            }
+            // What changes now is our doing and nobody's work.
+            ask("ping", json!({ "init": true }))?;
+            let options = init::Options { t3, mcp, instructions: !no_instructions };
+            let did = init::install(&repo, &options)?;
+            ask("ping", json!({ "init": false }))?;
+            print(&format!("{} is ready for several agents:", repo.root.display()));
+            did.iter().for_each(|d| print(&format!("  {d}")));
+            print(&ask("status", json!({}))?.text);
+            let on_path = std::env::var_os("PATH")
+                .is_some_and(|p| std::env::split_paths(&p).any(|d| d.join("cfork").is_file()));
+            if !on_path {
+                let me = std::env::current_exe()?;
+                print(&format!(
+                    "Agents call `cfork` by name, but it is not on your PATH. For example:\n  ln -s {} ~/.local/bin/cfork",
+                    me.display()
+                ));
+            }
+            print(
+                "Start agents in this folder as usual. Sessions that are already running have to be restarted.",
+            );
+        }
+        Cmd::Status { json } => {
+            let r = ask("status", json!({}))?;
+            print(&if json { serde_json::to_string_pretty(&r.data)? } else { r.text });
+        }
+        Cmd::Why { place } => {
+            print(&ask("why", json!({ "place": from_here(&repo, &here, &place) }))?.text)
+        }
+        Cmd::Tell { who, text } => {
+            print(&ask("tell", json!({ "to": who, "text": text.join(" ") }))?.text)
+        }
+        Cmd::Log { what, count } => {
+            let what = what.map(|w| from_here(&repo, &here, &w));
+            print(&ask("log", json!({ "what": what, "count": count }))?.text)
+        }
+        Cmd::Diff { branch } => print(&ask("diff", json!({ "branch": branch }))?.text),
+        Cmd::Hide { what, yes } => {
+            let r = ask("hide", json!({ "what": what, "yes": yes }));
+            match r {
+                Err(e)
+                    if !yes
+                        && e.to_string().contains("--yes")
+                        && std::io::stdin().is_terminal() =>
+                {
+                    let text = e.to_string();
+                    print(text.rsplit_once('\n').map_or(text.as_str(), |t| t.0));
+                    eprint!("Hide it all? [y/N] ");
+                    let mut answer = String::new();
+                    std::io::stdin().read_line(&mut answer)?;
+                    if !answer.trim().eq_ignore_ascii_case("y") {
+                        return Ok(ExitCode::FAILURE);
+                    }
+                    print(&ask("hide", json!({ "what": what, "yes": true }))?.text);
+                }
+                r => print(&r?.text),
+            }
+        }
+        Cmd::Unhide { what } => print(&ask("unhide", json!({ "what": what }))?.text),
+        Cmd::Yield { clash } => print(&ask("yield", json!({ "clash": clash }))?.text),
+        Cmd::Try { name, command, .. } => {
+            let r = ask("try", json!({ "name": name }))?;
+            let Some((program, args)) = command.split_first() else {
+                print(&r.text);
+                return Ok(ExitCode::SUCCESS);
+            };
+            let branch = r.data["branch"].as_str().context("no branch")?;
+            let status = Command::new(program).args(args).env("CFORK_BRANCH", branch).status();
+            return Ok(code(status.with_context(|| program.clone())?));
+        }
+        Cmd::Dev(args) => return dev::run(&repo, &here, args),
+        Cmd::Check { view, mine, branch, without, command } => {
+            // Without the dashes a command looks like a view.
+            let typed = view.join(" ");
+            let dashes = format!("if \"{typed}\" is the command: `cfork check merged -- {typed}`");
+            ensure!(view.len() < 2, "{dashes}");
+            let known = matches!(&typed[..], "" | "merged" | "me" | "mine");
+            let branch = match &typed[..] {
+                _ if mine => Some("me".to_string()),
+                "" => branch,
+                "merged" => None,
+                _ => Some(typed.clone()),
+            };
+            let command = if command.is_empty() {
+                let Some(c) = test_command(&repo) else {
+                    ensure!(known, "which command? {dashes}");
+                    let view = if typed.is_empty() { "merged" } else { &typed };
+                    bail!(
+                        "which command? `cfork check {view} -- npm test`, or set one: git config cfork.test \"npm test\""
+                    );
+                };
+                vec!["sh".into(), "-c".into(), c]
+            } else if command.len() == 1 {
+                vec!["sh".into(), "-c".into(), command[0].clone()]
+            } else {
+                command
+            };
+            let args = json!({ "branch": branch, "without": without });
+            let copy = ask("copy", args.clone());
+            let copy = if known { copy } else { copy.context(dashes) }?.data;
+            let dir = PathBuf::from(copy["dir"].as_str().context("no directory")?);
+            // Before the files are changed, which may be under somebody's running build.
+            let by = copy["by"].as_str().unwrap_or_default();
+            let _held = landing::hold(&dir, by, command.last().expect("not empty"))?;
+            let r = ask("check_prepare", args)?;
+            eprintln!(
+                "cfork: running on {} in {}",
+                r.data["view"].as_str().unwrap_or_default(),
+                dir.display()
+            );
+            give_modules(&repo, &dir);
+            let status = landing::run_in(&dir, Command::new(&command[0]).args(&command[1..]));
+            return Ok(code(status.with_context(|| command[0].clone())?));
+        }
+        Cmd::Land { waited: Some(branch), .. } => {
+            let landed = || -> Result<()> {
+                let mut args = ask("land_waited", json!({ "waited": branch }))?.data;
+                let test = args["test"].as_str().map(String::from);
+                args["waited"] = branch.clone().into();
+                land(&repo, args, test).map(|_| ())
+            };
+            if let Err(e) = landed() {
+                ask("land_failed", json!({ "waited": branch, "text": format!("{e:#}") }))?;
+            }
+        }
+        Cmd::Land { branch, cancel: true, .. } => {
+            print(&ask("land_cancel", json!({ "branch": branch }))?.text)
+        }
+        Cmd::Land {
+            branch,
+            all,
+            unfinished,
+            message,
+            test,
+            no_test,
+            with,
+            leave,
+            dry_run: dry,
+            after,
+            ..
+        } => {
+            let untested = test.is_none() && !no_test && test_command(&repo).is_none();
+            let test = if no_test { None } else { test.or_else(|| test_command(&repo)) };
+            let args = json!({
+                "branch": branch, "all": all, "unfinished": unfinished, "message": message, "with": with, "leave": leave,
+                "dry": dry, "untested": untested,
+            });
+            if dry {
+                print(&ask("land_prepare", args)?.text);
+                return Ok(ExitCode::SUCCESS);
+            }
+            if let Some(after) = after {
+                let mut args = args.clone();
+                args["after"] = after.into();
+                args["test"] = test.clone().into();
+                args["path"] = std::env::var("PATH").ok().into();
+                let r = ask("land_after", args)?;
+                print(&r.text);
+                if r.data["now"] != true {
+                    return Ok(ExitCode::SUCCESS);
+                }
+            }
+            print(&land(&repo, args, test)?);
+        }
+        Cmd::Stop => {
+            if client::running(&repo) {
+                print(&ask("stop", json!({}))?.text);
+            } else {
+                print("not running");
+            }
+        }
+        Cmd::Report { json, last } => {
+            let r = ask("report", json!({ "last": last }))?;
+            print(&if json { serde_json::to_string_pretty(&r.data)? } else { r.text });
+        }
+        Cmd::Doctor => return doctor(&repo),
+        Cmd::Eject => eject(&repo)?,
+        Cmd::Watch { view } => {
+            client::follow(&repo, json!({ "view": view }), |line| {
+                print(line);
+                Ok(())
+            })?;
+        }
+        Cmd::Mcp => mcp::run(&repo)?,
+        Cmd::Hook | Cmd::Daemon { .. } => unreachable!("handled above"),
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn code(status: std::process::ExitStatus) -> ExitCode {
+    ExitCode::from(status.code().and_then(|c| u8::try_from(c).ok()).unwrap_or(1))
+}
+
+/// Tests and commits. If others commit meanwhile, it starts again on top of theirs.
+fn land(repo: &Repo, mut args: Value, test: Option<String>) -> Result<String> {
+    let ask = |name: &str, args: Value| client::ask(repo, name, args);
+    let waited = args["waited"].is_string();
+    args["export"] = test.is_some().into();
+    let mut held = None;
+    let mut tries = 0;
+    loop {
+        if let Some(test) = test.as_ref().filter(|_| held.is_none()) {
+            let mut which = args.clone();
+            which["land"] = true.into();
+            let copy = ask("copy", which)?.data;
+            let dir = Path::new(copy["dir"].as_str().context("no directory")?);
+            held = Some(landing::hold(dir, copy["by"].as_str().unwrap_or_default(), test)?);
+        }
+        let plan = ask("land_prepare", args.clone())?.data;
+        if let Some(test) = &test {
+            let dir = PathBuf::from(plan["dir"].as_str().context("no directory")?);
+            give_modules(repo, &dir);
+            eprintln!("cfork: testing exactly what will be committed: {test}");
+            let mut command = Command::new("sh");
+            command.arg("-c").arg(test);
+            // Nobody sees the output of a landing that waited, so its end goes into the message.
+            let log = waited.then(|| dir.with_extension("log"));
+            if let Some(log) = &log {
+                let file = std::fs::File::create(log)?;
+                command.stdout(file.try_clone()?).stderr(file);
+            }
+            if !landing::run_in(&dir, &mut command)?.success() {
+                bail!(
+                    "not landed: `{test}` failed on the tree to be committed, in {}{}",
+                    dir.display(),
+                    log.map(|l| landing::end_of(&l)).unwrap_or_default()
+                );
+            }
+        }
+        tries += 1;
+        match ask("land_finish", plan) {
+            Err(e) if tries < 4 && e.to_string().contains(landing::MOVED) => {
+                eprintln!("cfork: somebody else committed meanwhile; once more on top of that");
+            }
+            done => return Ok(done?.text),
+        }
+    }
+}
+
+/// The link that is there otherwise is good enough for most commands.
+fn give_modules(repo: &Repo, dir: &Path) {
+    if let Err(e) = core::own_modules(&repo.root, dir) {
+        eprintln!("cfork: node_modules is only linked, because it could not be copied: {e:#}");
+    }
+}
+
+fn test_command(repo: &Repo) -> Option<String> {
+    repo.text(&["config", "cfork.test"]).ok().filter(|c| !c.is_empty())
+}
+
+/// A path typed in a subdirectory, seen from the root.
+fn from_here(repo: &Repo, here: &Path, path: &str) -> String {
+    let here = here.canonicalize().unwrap_or_else(|_| here.into());
+    let full = here.join(path);
+    let file = path.rsplit_once(':').map_or(path, |p| p.0);
+    match full.strip_prefix(&repo.root) {
+        Ok(inside) if here.join(file).exists() => inside.display().to_string(),
+        _ => path.into(),
+    }
+}
+
+/// The repository behind a directory Clusterfork made for one view.
+fn origin_of_view(dir: &Path) -> Option<Repo> {
+    let dir = dir.canonicalize().ok()?;
+    dir.ancestors().find_map(|d| {
+        let root = std::fs::read_to_string(d.join(".origin")).ok()?;
+        Repo::find(Path::new(root.trim())).ok()
+    })
+}
+
+fn doctor(repo: &Repo) -> Result<ExitCode> {
+    let mut bad = false;
+    let mut line = |ok: bool, text: String| {
+        bad |= !ok;
+        print(&format!("{}   {text}", if ok { "ok " } else { "BAD" }));
+    };
+    line(repo.initialised(), format!("set up in {}", repo.root.display()));
+    let settings =
+        std::fs::read_to_string(repo.root.join(".claude/settings.local.json")).unwrap_or_default();
+    let command = settings.lines().find_map(|l| {
+        let c = l.trim().strip_prefix("\"command\": \"")?.trim_end_matches([',', '"']);
+        c.strip_suffix(" hook")
+            .filter(|c| c.trim_matches('\'').ends_with("cfork"))
+            .map(|c| c.trim_matches('\'').to_string())
+    });
+    match command {
+        Some(c) => line(Path::new(&c).is_file(), format!("hooks call {c}")),
+        None => line(false, "no hooks in .claude/settings.local.json; run `cfork init`".into()),
+    }
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let found = std::env::split_paths(&path).map(|d| d.join("cfork")).find(|p| p.is_file());
+    line(
+        found.is_some(),
+        found.map_or("cfork is not on PATH, so agents cannot call it".into(), |p| {
+            format!("agents find {}", p.display())
+        }),
+    );
+    if repo.initialised() {
+        match client::ask(repo, "doctor", json!({})) {
+            Ok(r) => {
+                bad |= r.text.contains("BAD");
+                print(&r.text);
+            }
+            Err(e) => {
+                bad = true;
+                print(&format!("BAD   {e:#}"));
+            }
+        }
+    }
+    Ok(if bad { ExitCode::FAILURE } else { ExitCode::SUCCESS })
+}
+
+fn eject(repo: &Repo) -> Result<()> {
+    let aside = repo.git.join(format!("cfork-ejected-{}", util::now_ms() / 1000));
+    let mut kept = String::new();
+    // Even with a damaged log: the folder is what counts.
+    match client::ask(repo, "eject", json!({ "to": aside })) {
+        Ok(r) => {
+            kept = r.text;
+            client::ask(repo, "stop", json!({}))?;
+        }
+        Err(e) => eprintln!("cfork: {e:#}; the files stay as they are"),
+    }
+    init::uninstall(repo)?;
+    std::fs::create_dir_all(&aside)?;
+    // The daemon lets go of its lock when it is gone.
+    let lock = std::fs::File::create(repo.state().join("lock"))?;
+    rustix::fs::flock(&lock, rustix::fs::FlockOperation::LockExclusive)?;
+    std::fs::rename(repo.state(), aside.join("state"))?;
+    let _ = repo.run(&["update-ref", "-d", "refs/cfork/base"]);
+    let _ = std::fs::remove_dir_all(repo.views());
+    print("This is an ordinary folder again, with everything as it was in the merged view.");
+    if !kept.is_empty() {
+        print(&format!("Not in the folder, so kept aside:\n{kept}"));
+    }
+    print(&format!("The log is in {}; delete it when you no longer need it.", aside.display()));
+    Ok(())
+}
+
+#[cfg(test)]
+mod recovery_tests;

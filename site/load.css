@@ -1,0 +1,44 @@
+/* The load meter. It stands on tomato red, see #load in style.css. */
+.loadmeter{display:grid;grid-template-columns:minmax(0,400px) minmax(0,1fr);gap:clamp(28px,6vw,88px);align-items:center;margin-top:28px}
+.m-machine{--ink:#2a1311}
+.m-machine svg{display:block;width:100%;height:auto;overflow:visible}
+.m-body{fill:#fff}
+.m-feet,.m-catch{fill:#2a1311}
+.m-rule,.m-shine{fill:none;stroke:#e6d6cf;stroke-width:3;stroke-linecap:round}
+.m-shine{stroke:#fff;stroke-width:9;opacity:.85}
+.m-drawer{fill:#fff;stroke:#e6d6cf;stroke-width:3}
+.m-read{font:700 34px/1 var(--mono);fill:#2a1311}
+.m-dial{fill:#ffcb3d}
+.m-hand{stroke:#2a1311;stroke-width:6;stroke-linecap:round}
+.m-rim{fill:#ffcb3d}
+.m-glass{fill:#f6dcd6}
+.m-sock path{fill:var(--who);stroke:#fff;stroke-width:1.5;stroke-linejoin:round}
+.m-sock .m-cuff{fill:#fff;fill-opacity:.55;stroke:none}
+.m-a{--who:#1f55c4}.m-b{--who:#0d7a55}.m-c{--who:#7b35a6}.m-d{--who:#c2410c}.m-you{--who:#b8195f}
+.m-sock{opacity:0}
+.m-in{opacity:1}
+
+.m-label{display:block;font-weight:700;font-size:20px}
+.m-now{font-variant-numeric:tabular-nums}
+.loadmeter input{width:100%;max-width:520px;height:44px;margin:0 0 18px;accent-color:#ffcb3d;cursor:pointer}
+.loadmeter :focus-visible{outline-color:#ffcb3d}
+.m-said{min-height:clamp(300px,31vw,430px)}
+.m-cycle{font:400 32px/1.1 var(--title);margin:0 0 8px}
+.m-text{font-size:19px;max-width:44ch}
+.m-fact b{font-variant-numeric:tabular-nums}
+.m-fact{margin-bottom:18px}
+.m-punch{font:400 clamp(40px,6.2vw,88px)/1.08 var(--title);color:#ffcb3d;max-width:none;text-wrap:balance;margin:0 0 28px}
+.m-more{font:700 17px/1 var(--text);min-height:48px;padding:0 24px;border:0;border-radius:99px;background:#fff;color:#2a1311;cursor:pointer}
+@media(hover:hover){.m-more:hover{background:#ffcb3d}}
+.m-fine{font-size:15px;margin:16px 0 0}
+@media(prefers-reduced-motion:no-preference){
+  .m-sock{transition:opacity .3s}
+  .m-hand{transition:transform .3s}
+  .m-full .m-punch{animation:m-land .5s cubic-bezier(.2,.9,.3,1) both}
+  @keyframes m-land{from{transform:translateY(18px) rotate(-2deg);opacity:0}}
+}
+@media(max-width:800px){
+  .loadmeter{grid-template-columns:minmax(0,1fr);gap:20px}
+  .m-machine{max-width:280px;margin-inline:auto;width:100%}
+  .m-said{min-height:330px}
+}

@@ -1,0 +1,726 @@
+//! The adapter between the engine and the rest: the only module that calls `cfork_core::Engine`.
+//!
+//! Adds what the engine leaves to its host: durability, large and binary files, the executable
+//! bit, and which edits have landed in Git.
+
+use crate::repo::Repo;
+use crate::store::{BaseFile, Entry, Meta, Store};
+use crate::util;
+use anyhow::{Context, Result, anyhow, bail};
+use cfork_core::{
+    Actor, At, AuditIssue, Clash, Edit, Engine, Event, FileId, Id, Kind, Role, Target, View, Why,
+};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+
+/// The engine keeps every line in memory and diffs by line, which suits neither binary nor very
+/// large files. It gets a stand-in with their hash instead and treats them as a whole.
+pub(crate) const STAND_IN: &[u8] = b"\0cfork:";
+const MAX_TEXT: usize = 1 << 20;
+
+pub struct Model {
+    engine: Engine,
+    pub store: Store,
+    meta: Vec<Meta>,
+    calls: HashSet<String>,
+    first: Id,
+    pub head: Option<String>,
+    pub landed: BTreeSet<Id>,
+    branches: BTreeMap<String, BTreeSet<Id>>,
+    exec: HashMap<FileId, bool>,
+    /// Hash of each base file, by file number. Files without edits are still that, in every view,
+    /// and asking the engine for thousands of them takes seconds.
+    base: Vec<String>,
+    edited: HashSet<FileId>,
+    /// The last files written that merged never had in that form: path, copy, bytes.
+    raw: VecDeque<(String, At, Vec<u8>)>,
+}
+
+/// One change to make. `seen` is the copy its author worked from, `None` if they had none.
+pub enum Change<'a> {
+    Write { path: &'a str, bytes: &'a [u8], exec: Option<bool> },
+    Delete { path: &'a str },
+    Rename { from: &'a str, to: &'a str },
+}
+
+pub struct Done {
+    pub edits: Vec<Id>,
+    pub next: At,
+    pub clashes: Vec<Clash>,
+    /// Where the engine's result is not what the author wrote, in words. Never expected.
+    pub wrong: Vec<String>,
+}
+
+impl Model {
+    /// Starts a log on the current commit.
+    pub fn create(repo: &Repo, mut store: Store, first: Id) -> Result<Model> {
+        let head = repo.head()?;
+        let files = head.as_deref().map_or(Ok(vec![]), |h| repo.files(h))?;
+        let oids: Vec<String> = files.iter().map(|f| f.oid.clone()).collect();
+        let blobs = if oids.is_empty() { vec![] } else { repo.blobs(&oids)? };
+        let dirty: BTreeSet<String> = match &head {
+            Some(_) => {
+                let out = repo.run(&[
+                    "diff",
+                    "--name-only",
+                    "-z",
+                    "--no-renames",
+                    "--no-ext-diff",
+                    "HEAD",
+                ])?;
+                let paths = out.split(|&b| b == 0);
+                paths.filter_map(|p| String::from_utf8(p.to_vec()).ok()).collect()
+            }
+            None => BTreeSet::new(),
+        };
+        let mut base = Vec::new();
+        for (f, bytes) in files.into_iter().zip(blobs) {
+            // Line-ending conversion and the like: what is on disk is the file, if Git says it
+            // is unchanged.
+            let disk =
+                (!dirty.contains(&f.path)).then(|| std::fs::read(repo.root.join(&f.path)).ok());
+            let other = disk.flatten().filter(|d| *d != bytes);
+            let blob = other.as_deref().map(util::hash);
+            base.push((BaseFile { path: f.path, oid: Some(f.oid), blob, exec: f.exec }, other));
+        }
+        if let Some(head) = &head {
+            // Keeps the base from being garbage-collected after a rebase.
+            repo.run(&["update-ref", "refs/cfork/base", head])?;
+        }
+        store.begin_epoch(first, head.as_deref(), &base)?;
+        Model::load(repo, store)
+    }
+
+    pub fn load(repo: &Repo, mut store: Store) -> Result<Model> {
+        let epoch = store.epoch()?.context("no log here; run `cfork init`")?;
+        let oids: Vec<String> =
+            epoch.base.iter().filter(|f| f.blob.is_none()).filter_map(|f| f.oid.clone()).collect();
+        let mut blobs = if oids.is_empty() { vec![] } else { repo.blobs(&oids)? }.into_iter();
+        let mut base = Vec::with_capacity(epoch.base.len());
+        let mut hashes = Vec::with_capacity(epoch.base.len());
+        let mut stand_ins = Vec::new();
+        for f in &epoch.base {
+            let bytes = match &f.blob {
+                Some(hash) => store.blob(hash)?,
+                None => blobs.next().context("base is incomplete")?,
+            };
+            let (text, blob) = encode(&bytes);
+            hashes.push(blob.clone().unwrap_or_else(|| util::hash(&bytes)));
+            stand_ins.extend(blob.map(|h| (h, bytes)));
+            base.push((f.path.clone(), text));
+        }
+        if !stand_ins.is_empty() {
+            let blobs: Vec<_> = stand_ins.iter().map(|(h, b)| (h.clone(), &b[..])).collect();
+            store.append(1, &[], &blobs)?;
+        }
+        let rows = store.events()?;
+        let (events, meta): (Vec<Event>, Vec<Meta>) = rows.into_iter().unzip();
+        let engine = Engine::replay(base, events).map_err(|e| anyhow!("replaying the log: {e}"))?;
+        let mut model = Model {
+            store,
+            meta,
+            calls: HashSet::new(),
+            first: epoch.first,
+            head: epoch.commit,
+            landed: BTreeSet::new(),
+            branches: BTreeMap::new(),
+            exec: HashMap::new(),
+            base: hashes,
+            raw: VecDeque::new(),
+            edited: HashSet::new(),
+            engine,
+        };
+        // Base files are numbered in path order.
+        model.exec =
+            epoch.base.iter().enumerate().map(|(i, f)| (FileId(i as u32), f.exec)).collect();
+        // An executable bit can be set by either a content edit or a
+        // standalone chmod. Replay them in the same order as live writes.
+        let mut indexed = 0;
+        for (after, _, entry) in model.store.journal()? {
+            for pos in indexed + 1..=after.min(model.pos()) {
+                model.index(pos);
+                indexed = pos;
+            }
+            match entry {
+                Entry::Landed { edits, commit, .. } => {
+                    model.landed.extend(edits);
+                    model.head = Some(commit);
+                }
+                Entry::Head { commit } => model.head = commit,
+                Entry::Exec { file, exec, .. } => {
+                    model.exec.insert(FileId(file), exec);
+                }
+                Entry::Tell { .. } => {}
+            }
+        }
+        for pos in indexed + 1..=model.pos() {
+            model.index(pos);
+        }
+        model.remember_raw();
+        Ok(model)
+    }
+
+    fn index(&mut self, pos: Id) {
+        if let Some(e) = self.engine.edit(pos) {
+            if let Some(id) = self.meta[pos as usize - 1].call.as_ref().filter(|id| !id.is_empty())
+            {
+                self.calls.insert(id.clone());
+            }
+            self.branches.entry(e.by.branch.clone()).or_default().insert(pos);
+            self.edited.insert(e.file);
+            if let Some(exec) = self.meta[pos as usize - 1].exec {
+                self.exec.insert(e.file, exec);
+            }
+        }
+    }
+
+    // ---- ids ----
+
+    pub fn pos(&self) -> Id {
+        self.engine.head()
+    }
+
+    /// "e12": counts on when a new log starts on a later commit.
+    pub fn label(&self, pos: Id) -> String {
+        if pos == 0 { "base".into() } else { format!("e{}", self.first + pos) }
+    }
+
+    pub fn parse_label(&self, text: &str) -> Option<Id> {
+        let digits = text.strip_prefix(['e', 'c']).unwrap_or(text);
+        let pos = digits.parse::<Id>().ok()?.checked_sub(self.first)?;
+        (1..=self.pos()).contains(&pos).then_some(pos)
+    }
+
+    pub fn event(&self, pos: Id) -> Option<(&Event, &Meta)> {
+        let i = (pos as usize).checked_sub(1)?;
+        Some((self.engine.log().get(i)?, self.meta.get(i)?))
+    }
+
+    pub fn edit(&self, pos: Id) -> Option<(&Edit, &Meta)> {
+        Some((self.engine.edit(pos)?, &self.meta[pos as usize - 1]))
+    }
+
+    /// Whether a harness's edit call is in the log. A daemon that was killed before it could
+    /// answer hears of the call again.
+    pub fn has_call(&self, call: &str) -> bool {
+        self.calls.contains(call)
+    }
+
+    // ---- changes: in the log and synced before they return ----
+
+    pub fn apply(
+        &mut self,
+        by: &Actor,
+        change: Change,
+        seen: Option<&At>,
+        shown: &[Id],
+        mut meta: Meta,
+    ) -> Result<Done> {
+        meta.time = util::now_ms();
+        let from = self.pos();
+        let mut blobs: Vec<(String, &[u8])> = Vec::new();
+        let mut text = Vec::new();
+        if let Change::Write { path, bytes, exec } = &change {
+            let hash = util::hash(bytes);
+            meta.raw = Some(hash.clone());
+            blobs.push((hash, bytes));
+            text = encode(bytes).0;
+            let now = self.engine.files(&self.home(&by.branch)).get(*path).map(|f| self.exec(*f));
+            meta.exec = exec.filter(|&e| now != Some(e) && (e || now.is_some()));
+        }
+        let mut expected = self.expect(&change, &text, seen, &by.branch);
+        let attempt = |engine: &mut Engine, seen: Option<&At>| {
+            catch_unwind(AssertUnwindSafe(|| match &change {
+                Change::Write { path, .. } => engine.write_shown(by, path, &text, seen, shown),
+                Change::Delete { path } => engine.delete_shown(by, path, seen, shown),
+                Change::Rename { from, to } => engine.rename_shown(by, from, to, seen, shown),
+            }))
+        };
+        let written = match attempt(&mut self.engine, seen) {
+            Ok(result) => result.map_err(|e| anyhow!("{e}"))?,
+            // The engine gave up halfway. The log is intact, so start it afresh and record the
+            // change as made to the current version, which needs the least of it.
+            Err(_) => {
+                eprintln!("engine panic on {}; retrying on the current version", describe(&change));
+                let log = self.engine.log()[..from as usize].to_vec();
+                self.engine = self.rebuild(log)?;
+                let home = self.home(&by.branch);
+                expected = self.expect(&change, &text, Some(&home), &by.branch);
+                match attempt(&mut self.engine, Some(&home)) {
+                    Ok(result) => result.map_err(|e| anyhow!("{e}"))?,
+                    Err(_) => {
+                        let log = self.engine.log()[..from as usize].to_vec();
+                        self.engine = self.rebuild(log)?;
+                        bail!("the engine cannot record {}", describe(&change));
+                    }
+                }
+            }
+        };
+        self.persist(from, meta, &blobs)?;
+        let wrong = if written.edits.is_empty() {
+            vec![]
+        } else {
+            self.engine.audit_write(&written, &expected).iter().map(describe_issue).collect()
+        };
+        if let Change::Write { path, bytes, .. } = &change
+            && bytes.len() < 1 << 20
+            && self.content(&self.merged(), path).is_none_or(|c| c != *bytes)
+        {
+            self.raw.truncate(31);
+            self.raw.push_front(((*path).into(), written.next.clone(), bytes.to_vec()));
+        }
+        Ok(Done { edits: written.edits, next: written.next, clashes: written.clashes, wrong })
+    }
+
+    /// The author's folder after their change, worked out without the engine's merging. Only the
+    /// files a change touches need their bytes for the check; the others are there by name.
+    fn expect(
+        &self,
+        change: &Change,
+        text: &[u8],
+        seen: Option<&At>,
+        branch: &str,
+    ) -> BTreeMap<String, Vec<u8>> {
+        let copy = seen.cloned().unwrap_or_else(|| self.home(branch));
+        let files = self.engine.files(&copy).into_keys();
+        let mut all: BTreeMap<String, Vec<u8>> = files.map(|p| (p, Vec::new())).collect();
+        match change {
+            Change::Write { path, .. } => {
+                all.insert((*path).into(), text.to_vec());
+            }
+            Change::Delete { path } => {
+                all.remove(*path);
+            }
+            Change::Rename { from, to } => {
+                all.remove(*from);
+                let moved = self.engine.render(&copy, from).unwrap_or_default();
+                all.insert((*to).into(), moved);
+            }
+        }
+        all
+    }
+
+    fn rebuild(&self, log: Vec<Event>) -> Result<Engine> {
+        let at = At::merged(0);
+        let base = self.engine.files(&at).into_keys();
+        let base = base.map(|p| (p.clone(), self.engine.render(&at, &p).unwrap_or_default()));
+        Engine::replay(base.collect::<Vec<_>>(), log).map_err(|e| anyhow!("{e}"))
+    }
+
+    pub fn set_exec(&mut self, by: &str, path: &str, exec: bool) -> Result<()> {
+        let files = self.engine.files(&At::merged(self.pos()));
+        let Some(&file) = files.get(path) else { return Ok(()) };
+        if self.exec(file) == exec {
+            return Ok(());
+        }
+        self.store.note(self.pos(), &Entry::Exec { file: file.0, exec, by: by.into() })?;
+        self.exec.insert(file, exec);
+        Ok(())
+    }
+
+    pub fn hide(&mut self, by: &str, target: Target, hide: bool) -> Result<Id> {
+        let from = self.pos();
+        let done = if hide { self.engine.hide(by, target) } else { self.engine.unhide(by, target) };
+        let pos = done.map_err(|e| anyhow!("{e}"))?;
+        self.persist(
+            from,
+            Meta { time: util::now_ms(), how: "cli".into(), ..Meta::default() },
+            &[],
+        )?;
+        Ok(pos)
+    }
+
+    pub fn yield_clash(&mut self, by: &str, loser: Id) -> Result<Id> {
+        let from = self.pos();
+        let pos = self.engine.yield_clash(by, loser).map_err(|e| anyhow!("{e}"))?;
+        self.persist(
+            from,
+            Meta { time: util::now_ms(), how: "cli".into(), ..Meta::default() },
+            &[],
+        )?;
+        Ok(pos)
+    }
+
+    pub fn land(&mut self, by: &str, edits: &BTreeSet<Id>, commit: &str) -> Result<()> {
+        let entry = Entry::Landed {
+            edits: edits.iter().copied().collect(),
+            commit: commit.into(),
+            by: by.into(),
+        };
+        self.store.note(self.pos(), &entry)?;
+        self.landed.extend(edits);
+        self.head = Some(commit.into());
+        Ok(())
+    }
+
+    pub fn move_head(&mut self, commit: Option<String>) -> Result<()> {
+        self.store.note(self.pos(), &Entry::Head { commit: commit.clone() })?;
+        self.head = commit;
+        Ok(())
+    }
+
+    fn persist(&mut self, from: Id, meta: Meta, blobs: &[(String, &[u8])]) -> Result<()> {
+        let new = &self.engine.log()[from as usize..];
+        let rows: Vec<(&Event, &Meta)> = new.iter().map(|e| (e, &meta)).collect();
+        if rows.is_empty() {
+            return Ok(());
+        }
+        if let Err(e) = self.store.append(from + 1, &rows, blobs) {
+            // Memory is now ahead of the log. Nothing has reached the working tree yet, so the
+            // next start finds the change there and records it again.
+            eprintln!("cannot write the log: {e:#}");
+            std::process::exit(3);
+        }
+        self.meta.resize(self.engine.log().len(), meta);
+        for pos in from + 1..=self.pos() {
+            self.index(pos);
+        }
+        Ok(())
+    }
+
+    // ---- views ----
+
+    pub fn merged(&self) -> At {
+        At::merged(self.pos())
+    }
+
+    pub fn is_hidden(&self, branch: &str) -> bool {
+        matches!(self.engine.home(branch).view, View::Branch(_))
+    }
+
+    /// What a branch's agent has in front of it.
+    pub fn home(&self, branch: &str) -> At {
+        if self.is_hidden(branch) { self.branch_at(branch) } else { self.merged() }
+    }
+
+    /// The latest commit plus the branch's work and what that builds on.
+    pub fn branch_at(&self, branch: &str) -> At {
+        let edits = self.landed.iter().copied().chain(self.land_set(branch));
+        At::set(edits, self.pos())
+    }
+
+    /// The latest commit, as far as Clusterfork made or recorded it.
+    pub fn landed_at(&self) -> At {
+        At::set(self.landed.iter().copied(), self.pos())
+    }
+
+    pub fn content(&self, at: &At, path: &str) -> Option<Vec<u8>> {
+        self.engine.render(at, path).map(|t| self.decode(t))
+    }
+
+    /// Hash of what `content` would return. `file` is what `files` says is at `path`.
+    pub fn hash(&self, at: &At, path: &str, file: FileId) -> String {
+        match self.base.get(file.0 as usize) {
+            Some(hash) if !self.edited.contains(&file) => hash.clone(),
+            _ => util::hash(&self.content(at, path).unwrap_or_default()),
+        }
+    }
+
+    /// Every file of a view with its bytes.
+    pub fn contents(&self, repo: &Repo, at: &At) -> Result<Vec<(String, FileId, Vec<u8>)>> {
+        let base = self.store.epoch_files()?;
+        let oid = |f: FileId| {
+            let file = base.get(f.0 as usize).filter(|b| b.blob.is_none());
+            file.filter(|_| !self.edited.contains(&f)).and_then(|b| b.oid.clone())
+        };
+        let files: Vec<(String, FileId)> = self.files(at).into_iter().collect();
+        let oids: Vec<String> = files.iter().filter_map(|(_, f)| oid(*f)).collect();
+        let mut blobs = if oids.is_empty() { vec![] } else { repo.blobs(&oids)? }.into_iter();
+        let all = files.into_iter().map(|(path, f)| {
+            let bytes = match oid(f) {
+                Some(_) => blobs.next().unwrap_or_default(),
+                None => self.content(at, &path).unwrap_or_default(),
+            };
+            (path, f, bytes)
+        });
+        Ok(all.collect())
+    }
+
+    pub fn files(&self, at: &At) -> BTreeMap<String, FileId> {
+        self.engine.files(at)
+    }
+
+    pub fn exec(&self, file: FileId) -> bool {
+        self.exec.get(&file).copied().unwrap_or(false)
+    }
+
+    pub fn changed(&self, view: &View, from: Id, to: Id) -> Vec<String> {
+        if from == to { vec![] } else { self.engine.changed(view, from, to) }
+    }
+
+    /// Paths that differ between two views.
+    pub fn differing(&self, a: &At, b: &At) -> Vec<String> {
+        let (files_a, files_b) = (self.files(a), self.files(b));
+        let paths: BTreeSet<&String> = files_a.keys().chain(files_b.keys()).collect();
+        let differs = |p: &&&String| match (files_a.get(**p), files_b.get(**p)) {
+            (Some(f), Some(g)) if f == g && !self.edited.contains(f) => false,
+            (Some(_), Some(_)) => self.engine.render(a, p) != self.engine.render(b, p),
+            _ => true,
+        };
+        paths.iter().filter(differs).map(|p| p.to_string()).collect()
+    }
+
+    // ---- questions ----
+
+    pub fn branches(&self) -> impl Iterator<Item = &String> {
+        self.branches.keys()
+    }
+
+    pub fn edits_of(&self, branch: &str) -> impl Iterator<Item = Id> + '_ {
+        self.branches.get(branch).into_iter().flatten().copied()
+    }
+
+    /// A branch's edits that no commit contains yet.
+    pub fn unlanded(&self, branch: &str) -> BTreeSet<Id> {
+        self.edits_of(branch).filter(|e| !self.landed.contains(e)).collect()
+    }
+
+    /// The branch's unlanded edits and the unlanded edits of others that they build on.
+    pub fn land_set(&self, branch: &str) -> BTreeSet<Id> {
+        self.land_set_of(self.unlanded(branch))
+    }
+
+    pub fn land_set_of(&self, own: BTreeSet<Id>) -> BTreeSet<Id> {
+        let mut all = own.clone();
+        for e in own {
+            all.extend(self.engine.dependencies(e).into_iter().flatten());
+        }
+        all.retain(|e| !self.landed.contains(e));
+        all
+    }
+
+    /// The edits that this one builds on, landed or not.
+    pub fn builds_on(&self, edit: Id) -> BTreeSet<Id> {
+        self.engine.dependencies(edit).unwrap_or_default()
+    }
+
+    /// The edits that build on this one.
+    pub fn built_on(&self, edit: Id) -> BTreeSet<Id> {
+        self.engine.dependents(edit).unwrap_or_default()
+    }
+
+    pub fn clashes(&self) -> Vec<Clash> {
+        self.clashes_at(&self.merged())
+    }
+
+    pub fn clashes_at(&self, at: &At) -> Vec<Clash> {
+        self.engine.clashes(at)
+    }
+
+    pub fn blame(&self, at: &At, path: &str) -> Vec<Why> {
+        self.engine.blame(at, path).unwrap_or_default()
+    }
+
+    pub fn would_hide(&self, target: &Target) -> Vec<Id> {
+        self.engine.would_hide(target)
+    }
+
+    pub fn path_of(&self, file: FileId) -> Option<String> {
+        let files = self.engine.files(&self.merged());
+        files.into_iter().find(|(_, f)| *f == file).map(|(p, _)| p)
+    }
+
+    /// Where an edit's file is now, or was when the edit was made.
+    pub fn path_of_edit(&self, pos: Id) -> String {
+        let Some(e) = self.engine.edit(pos) else { return "?".into() };
+        let was = |at: &At| self.engine.files(at).into_iter().find(|(_, f)| *f == e.file);
+        let found = self.path_of(e.file);
+        let found = found.or_else(|| was(&e.seen.clone().plus(pos)).map(|f| f.0));
+        found.or_else(|| was(&e.seen).map(|f| f.0)).unwrap_or_else(|| "?".into())
+    }
+
+    pub fn as_written(&self, pos: Id) -> Option<Vec<u8>> {
+        self.store.blob(self.meta.get(pos as usize - 1)?.raw.as_ref()?).ok()
+    }
+
+    /// What somebody may just have read: versions of merged, and files as others wrote them, which
+    /// were on disk for a moment before everything was merged.
+    pub fn bases(&self, path: &str) -> Vec<(At, Vec<u8>)> {
+        let mut out = self.versions(path, 8);
+        out.extend(self.raw(path));
+        out
+    }
+
+    /// If we had to infer several edits at once, the real intermediate
+    /// copy may contain a different subset of them than the log prefixes.
+    /// Only remember a copy if a tool actually reported reading its bytes.
+    pub fn observe_input(&mut self, path: &str, input: &[u8], since: Id) {
+        if input.len() > MAX_TEXT {
+            return;
+        }
+        let mut file = None;
+        let mut end = self.pos();
+        let limit = since.max(end.saturating_sub(64));
+        let mut budget = 32;
+        while end > limit {
+            let Some(first) = self.meta[end as usize - 1].chain else {
+                end -= 1;
+                continue;
+            };
+            let Some((edit, _)) = self.edit(first) else { break };
+            let n = end - first + 1;
+            end = first - 1;
+            let file = file.get_or_insert_with(|| self.files(&self.merged()).get(path).copied());
+            if !(2..=5).contains(&n) || *file != Some(edit.file) {
+                continue;
+            }
+            // Independent edits commute. Look at subsets, not permutations.
+            for mask in 1u32..1 << n {
+                if mask & (mask + 1) == 0 {
+                    continue; // An ordinary prefix is in bases already.
+                }
+                if budget == 0 {
+                    return;
+                }
+                budget -= 1;
+                let mut at = edit.seen.clone();
+                at.plus.extend((0..n).filter(|i| mask & (1 << i) != 0).map(|i| first + i));
+                if self.content(&at, path).as_deref() == Some(input) {
+                    self.raw.truncate(31);
+                    self.raw.push_front((path.into(), at, input.to_vec()));
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Finds `raw` again after a restart.
+    fn remember_raw(&mut self) {
+        let mut found: Vec<(String, At, Vec<u8>)> = Vec::new();
+        let mut last: Option<(Option<String>, At)> = None;
+        for pos in self.pos().saturating_sub(63).max(1)..=self.pos() {
+            let Some((e, meta)) = self.edit(pos) else { continue };
+            if meta.time < util::now_ms() - 120_000 {
+                continue;
+            }
+            let same = last.take().filter(|(call, _)| call.is_some() && *call == meta.call);
+            let at = same.map_or_else(|| e.seen.clone(), |(_, at)| at).plus(pos);
+            last = Some((meta.call.clone(), at.clone()));
+            let bytes = meta.raw.as_ref().and_then(|h| self.store.blob(h).ok());
+            let Some(bytes) = bytes.filter(|b| b.len() < 1 << 20) else { continue };
+            let path = self.path_of_edit(pos);
+            if self.content(&at, &path).is_some_and(|c| c == bytes) {
+                found.push((path, at, bytes));
+            }
+        }
+        self.raw = found.into_iter().rev().take(32).collect();
+    }
+
+    /// The file as single writers left it on disk, newest first, before merged was written there.
+    pub fn raw(&self, path: &str) -> impl Iterator<Item = (At, Vec<u8>)> {
+        self.raw.iter().filter(move |r| r.0 == path).map(|r| (r.1.clone(), r.2.clone()))
+    }
+
+    /// Distinct versions merged had of a file, newest first, with the position each ended at.
+    pub fn versions(&self, path: &str, limit: usize) -> Vec<(At, Vec<u8>)> {
+        self.versions_at(path, limit, self.pos())
+    }
+
+    pub fn versions_at(&self, path: &str, limit: usize, through: Id) -> Vec<(At, Vec<u8>)> {
+        let mut out: Vec<(At, Vec<u8>)> = Vec::new();
+        let file = self.engine.files(&At::merged(through)).get(path).copied();
+        let mut looked = 0;
+        for pos in (0..=through).rev() {
+            // Only events after which the file may have been different.
+            let relevant = pos == through
+                || match &self.engine.log()[pos as usize] {
+                    Event::Edit(e) => {
+                        Some(e.file) == file || file.is_none() || e.kind == Kind::Create
+                    }
+                    _ => true,
+                };
+            if !relevant {
+                continue;
+            }
+            looked += 1;
+            if out.len() >= limit || looked > limit * 4 {
+                break;
+            }
+            let at = At::merged(pos);
+            if let Some(text) = self.content(&at, path)
+                && out.iter().all(|(_, t)| *t != text)
+            {
+                out.push((at, text));
+            }
+        }
+        out
+    }
+
+    fn decode(&self, text: Vec<u8>) -> Vec<u8> {
+        let Some(hash) = text.strip_prefix(STAND_IN) else { return text };
+        self.store.blob(&String::from_utf8_lossy(hash)).unwrap_or_else(|e| {
+            eprintln!("{e:#}");
+            text
+        })
+    }
+
+    /// True if nothing but the commit is left, so that a new log can start from it.
+    pub fn is_clean(&self) -> bool {
+        self.pos() > 0
+            && self.branches.keys().all(|b| self.unlanded(b).is_empty() && !self.is_hidden(b))
+            && self.differing(&self.merged(), &self.landed_at()).is_empty()
+    }
+
+    pub fn next_first(&self) -> Id {
+        self.first + self.pos()
+    }
+
+    pub fn into_store(self) -> Store {
+        self.store
+    }
+
+    /// Compares what is in memory with a fresh replay.
+    pub fn audit(&self) -> Result<()> {
+        let again = self.rebuild(self.engine.log().to_vec())?;
+        for at in [self.merged(), self.landed_at()] {
+            let files = again.files(&at);
+            if files != self.engine.files(&at) {
+                bail!("a replay of the log gives other files");
+            }
+            for (path, _) in files.iter().filter(|(_, f)| self.edited.contains(f)) {
+                if again.render(&at, path) != self.engine.render(&at, path) {
+                    bail!("a replay of the log gives another {path}");
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn encode(bytes: &[u8]) -> (Vec<u8>, Option<String>) {
+    if bytes.len() <= MAX_TEXT && !bytes.contains(&0) {
+        return (bytes.to_vec(), None);
+    }
+    let hash = util::hash(bytes);
+    ([STAND_IN, hash.as_bytes()].concat(), Some(hash))
+}
+
+fn describe_issue(issue: &AuditIssue) -> String {
+    let size = |b: &Option<Vec<u8>>| match b {
+        Some(b) => format!("{} bytes", b.len()),
+        None => "no file".into(),
+    };
+    match issue {
+        AuditIssue::Copy { path, expected, actual } => {
+            format!("{path}: written {}, recorded {}", size(expected), size(actual))
+        }
+        AuditIssue::Merged { path, expected, actual } => {
+            format!("{path}: written {}, in the folder {}", size(expected), size(actual))
+        }
+        AuditIssue::Missing { path, edit, text, .. } => {
+            format!("{path}: a line of e{edit} went missing: {}", util::show(text))
+        }
+    }
+}
+
+fn describe(change: &Change) -> String {
+    match change {
+        Change::Write { path, .. } => format!("the write to {path}"),
+        Change::Delete { path } => format!("the deletion of {path}"),
+        Change::Rename { from, to } => format!("the move of {from} to {to}"),
+    }
+}
+
+pub fn agent(author: &str, branch: &str) -> Actor {
+    Actor { author: author.into(), role: Role::Agent, branch: branch.into() }
+}

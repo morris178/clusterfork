@@ -1,0 +1,275 @@
+//! Asking the daemon, and starting it if there is none.
+
+use crate::daemon::{Request, Response, build, program, replaced};
+use crate::repo::Repo;
+use anyhow::{Context, Result, anyhow, bail};
+use serde_json::{Value, json};
+use std::io::{BufRead, BufReader, ErrorKind, Write};
+use std::os::unix::net::UnixStream;
+use std::os::unix::process::ExitStatusExt;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+/// What tells the daemon who is asking.
+pub fn environment() -> Value {
+    let names = [
+        "CLAUDE_CODE_SESSION_ID",
+        "CFORK_SESSION",
+        "CFORK_BRANCH",
+        "T3CODE_THREAD_ID",
+        "T3CODE_CLI_PATH",
+    ];
+    let vars =
+        names.iter().filter_map(|n| Some((n.to_string(), Value::String(std::env::var(n).ok()?))));
+    Value::Object(vars.collect())
+}
+
+/// Roughly when this process started.
+pub fn begun() -> Instant {
+    static BEGUN: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    *BEGUN.get_or_init(Instant::now)
+}
+
+pub fn ask(repo: &Repo, name: &str, args: Value) -> Result<Response> {
+    let mut env = environment();
+    // A CLI invocation (init, for instance) can make multiple requests.
+    // MCP supplies a call field even when the harness omitted its ID.
+    if args.get("call").is_none() && !matches!(name, "dev-note" | "app-health") {
+        env["cli_pid"] = std::process::id().into();
+    }
+    let r = ask_within(repo, name, args, env, Duration::from_secs(120))?;
+    if let Some(warning) = &r.warning {
+        eprintln!("{warning}");
+    }
+    match r.error {
+        Some(e) => bail!("{e}"),
+        None => Ok(r),
+    }
+}
+
+pub fn ask_within(
+    repo: &Repo,
+    name: &str,
+    args: Value,
+    env: Value,
+    time: Duration,
+) -> Result<Response> {
+    if replaced() {
+        bail!("cfork was updated while this was running; start it again");
+    }
+    let until = Instant::now() + time;
+    while Instant::now() < until {
+        let request =
+            Request { build: build(), name: name.into(), args: args.clone(), env: env.clone() };
+        let stream = connect(repo, until)?;
+        let remaining =
+            || until.saturating_duration_since(Instant::now()).max(Duration::from_millis(1));
+        let mut line = serde_json::to_vec(&request)?;
+        line.push(b'\n');
+        let gone = || HungUp(repo.state().join("daemon.log"));
+        let mut unsent = &line[..];
+        while !unsent.is_empty() {
+            stream.set_write_timeout(Some(remaining()))?;
+            match (&stream).write(unsent) {
+                Ok(0) => return Err(gone().into()),
+                Ok(n) => unsent = &unsent[n..],
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => return Err(gone().into()),
+            }
+        }
+        stream.set_read_timeout(Some(remaining()))?;
+        let mut text = String::new();
+        match BufReader::new(&stream).read_line(&mut text) {
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                bail!("no answer from the daemon in {} s", time.as_secs());
+            }
+            Ok(_) if text.ends_with('\n') => {}
+            _ => return Err(gone().into()),
+        }
+        let response: Response = serde_json::from_str(&text)?;
+        if name == "hook" {
+            let _ = stream.set_nonblocking(true);
+            let _ = writeln!(&stream, "{}", begun().elapsed().as_micros());
+        }
+        if !response.outdated {
+            return Ok(response);
+        }
+        // The old one is on its way out; its lock tells when it has gone.
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    bail!("could not replace an outdated daemon")
+}
+
+/// The answers of a subscription, one per line.
+pub fn follow(repo: &Repo, args: Value, mut each: impl FnMut(&str) -> Result<()>) -> Result<()> {
+    ask(repo, "ping", json!({}))?;
+    let stream = connect(repo, Instant::now() + Duration::from_secs(30))?;
+    let request = Request { build: build(), name: "subscribe".into(), args, env: environment() };
+    writeln!(&stream, "{}", serde_json::to_string(&request)?)?;
+    for line in BufReader::new(&stream).lines() {
+        each(&line?)?;
+    }
+    Ok(())
+}
+
+// Even connect can block when a stopped daemon has a full listen queue.
+fn dial(repo: &Repo) -> std::io::Result<UnixStream> {
+    use rustix::net::{
+        AddressFamily, SocketAddrUnix, SocketFlags, SocketType, connect, socket_with,
+    };
+    let flags = SocketFlags::CLOEXEC | SocketFlags::NONBLOCK;
+    let fd = socket_with(AddressFamily::UNIX, SocketType::STREAM, flags, None)?;
+    connect(&fd, &SocketAddrUnix::new(repo.socket())?)?;
+    let stream = UnixStream::from(fd);
+    stream.set_nonblocking(false)?;
+    Ok(stream)
+}
+
+pub fn running(repo: &Repo) -> bool {
+    dial(repo).is_ok()
+}
+
+pub(crate) fn connect(repo: &Repo, until: Instant) -> Result<UnixStream> {
+    if let Ok(stream) = dial(repo) {
+        return Ok(stream);
+    }
+    if !repo.initialised() {
+        bail!("Clusterfork is not set up in {}; run `cfork init`", repo.root.display());
+    }
+    start(repo, false, until)
+}
+
+/// Starts a daemon and waits until it answers.
+pub fn start(repo: &Repo, create: bool, until: Instant) -> Result<UnixStream> {
+    let state = repo.state();
+    std::fs::create_dir_all(&state)?;
+    let log_path = state.join("daemon.log");
+    if std::fs::metadata(&log_path).is_ok_and(|m| m.len() > 4 << 20) {
+        let _ = std::fs::rename(&log_path, state.join("daemon.log.1"));
+    }
+    loop {
+        let log = std::fs::File::options().create(true).append(true).open(&log_path)?;
+        let before = log.metadata()?.len();
+        let mut command = Command::new(&program().0);
+        command.arg("daemon").arg("--root").arg(&repo.root);
+        if create {
+            command.arg("--create");
+        }
+        // Not the session that happens to start it: the daemon serves everybody.
+        for var in [
+            "CLAUDE_CODE_SESSION_ID",
+            "T3CODE_THREAD_ID",
+            "CFORK_BRANCH",
+            "CFORK_SESSION",
+            "CFORK_COPY",
+            "CLAUDECODE",
+        ] {
+            command.env_remove(var);
+        }
+        let child =
+            command.current_dir("/").stdin(Stdio::null()).stdout(Stdio::null()).stderr(log).spawn();
+        let mut child = child.context("starting the daemon")?;
+        loop {
+            if let Ok(stream) = dial(repo) {
+                return Ok(stream);
+            }
+            if let Some(status) = child.try_wait()? {
+                if (status.success() || status.signal() == Some(libc::SIGKILL))
+                    && Instant::now() < until
+                {
+                    // Another one holds the lock, or ours was killed before
+                    // we could connect. No request has been sent yet.
+                    std::thread::sleep(Duration::from_millis(25));
+                    break;
+                }
+                let text = std::fs::read(&log_path).unwrap_or_default();
+                let text = text.get(before as usize..).unwrap_or_default();
+                return Err(anyhow!(
+                    "the daemon did not start: {}",
+                    String::from_utf8_lossy(text).trim()
+                ));
+            }
+            if Instant::now() > until {
+                bail!("the daemon is still starting; see {}", log_path.display());
+            }
+            std::thread::sleep(Duration::from_millis(3));
+        }
+    }
+}
+
+// ---- `cfork hook` ----
+
+pub const HOOK_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Never fails and never makes the harness wait long: whatever goes wrong, the edit is on disk
+/// and is found there.
+pub fn hook() {
+    let mut input = String::new();
+    if std::io::stdin().read_line(&mut input).is_err() {
+        return;
+    }
+    let _ = std::io::Read::read_to_string(&mut std::io::stdin(), &mut input);
+    let Ok(args) = serde_json::from_str::<Value>(&input) else { return };
+    let start =
+        std::env::var("CLAUDE_PROJECT_DIR").ok().or_else(|| args["cwd"].as_str().map(String::from));
+    let Some(repo) = start.and_then(|s| Repo::find(s.as_ref()).ok()) else { return };
+    if !repo.initialised() {
+        return;
+    }
+    let mut env = environment();
+    let event = args["hook_event_name"].as_str().unwrap_or_default();
+    let waiting = repo.state().join("waiting");
+    let name = format!("{:020}-{}.json", crate::util::now_ms(), std::process::id());
+    if event == "UserPromptSubmit" {
+        env["CFORK_PROMPT_ID"] = name.clone().into();
+    }
+    let queue = || {
+        let text = json!({ "args": args, "env": env }).to_string();
+        let half = waiting.join(format!("{name}.half"));
+        std::fs::create_dir_all(&waiting)?;
+        std::fs::write(&half, text)?;
+        std::fs::rename(&half, waiting.join(&name))
+    };
+    let until = begun() + HOOK_TIMEOUT;
+    let mut queued = false;
+    loop {
+        // A daemon that has to be started looks at the folder first. It should know by then whose
+        // edit it finds there.
+        if !queued && event.starts_with("PostToolUse") && !running(&repo) {
+            queued = queue().is_ok();
+        }
+        let left = until.saturating_duration_since(Instant::now());
+        match ask_within(&repo, "hook", args.clone(), env.clone(), left) {
+            Ok(r) => {
+                if queued {
+                    let _ = std::fs::remove_file(waiting.join(&name));
+                }
+                if !r.data.is_null() {
+                    println!("{}", r.data);
+                }
+                return;
+            }
+            // The daemon was killed while it had our call. Every call has an id, so asking the
+            // next one is safe.
+            Err(e) if e.is::<HungUp>() && Instant::now() < until => {}
+            Err(_) => break,
+        }
+    }
+    // The daemon hears of it later, so that the edit keeps its author. What comes before a tool
+    // is only of use in time.
+    if !queued && event != "PreToolUse" {
+        let _ = queue();
+    }
+}
+
+/// The daemon was there and went without an answer.
+#[derive(Debug)]
+struct HungUp(std::path::PathBuf);
+
+impl std::fmt::Display for HungUp {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "the daemon hung up; see {}", self.0.display())
+    }
+}
+
+impl std::error::Error for HungUp {}

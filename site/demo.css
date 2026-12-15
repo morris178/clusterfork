@@ -1,0 +1,118 @@
+/* The toy: one file, one app, and who is told what. Colours come from style.css. */
+.toy{--who:var(--muted);margin-top:28px;font-size:15px;line-height:1.4}
+.toy ul,.toy ol{list-style:none;margin:0;padding:0;max-width:none}
+.toy li,.toy p{margin:0;max-width:none}
+.toy [hidden]{display:none!important}
+.t-a{--who:var(--agent-a)}.t-b{--who:var(--agent-b)}.t-c{--who:var(--agent-c)}.t-you{--who:var(--you)}.t-none{--who:var(--muted)}
+
+.toy button{font:inherit;color:inherit;background:none;border:0;border-radius:99px;cursor:pointer;touch-action:manipulation}
+.t-controls{display:flex;flex-wrap:wrap;gap:10px;margin-bottom:18px}
+.t-controls button,.t-bill>button{min-height:44px;padding:0 18px;border:2px solid var(--ink);font-weight:700;background:var(--card)}
+.t-controls .t-main,.t-bill>button{background:var(--ink);color:var(--paper)}
+@media(hover:hover){
+  .t-controls button:hover{background:var(--ink);color:var(--paper)}
+  .t-controls .t-main:hover,.t-bill>button:hover{background:var(--card);color:var(--ink)}
+}
+.t-controls .t-switch{display:inline-flex;align-items:center;gap:10px}
+.t-switch::before{content:"";width:34px;height:20px;border-radius:99px;border:2px solid;background:radial-gradient(circle at 8px 50%,currentColor 5px,#0000 5.5px)}
+.t-switch[aria-checked=true]::before{background:radial-gradient(circle at 22px 50%,currentColor 5px,#0000 5.5px)}
+
+.t-people{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;margin-bottom:10px!important}
+.t-who{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;background:var(--card);border-radius:10px;padding:6px 8px 6px 14px;min-height:56px}
+.t-name{color:var(--who);font-weight:700}
+.t-doing{grid-row:2;color:var(--muted);font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.t-who button{grid-column:2;grid-row:1/3;min-height:44px;min-width:60px;padding:0 10px;font-size:13px;text-decoration:underline;text-underline-offset:.2em}
+.t-hidden{background:none;box-shadow:inset 0 0 0 2px var(--line)}
+.t-hidden .t-name{text-decoration:line-through}
+
+.t-stage{display:grid;grid-template-columns:minmax(0,1.2fr) minmax(0,.85fr) minmax(0,1.1fr);gap:10px}
+.t-panel{background:var(--card);border-radius:10px;overflow:hidden;display:flex;flex-direction:column;height:440px}
+.t-panel>header{display:flex;flex-wrap:wrap;align-items:center;gap:0 10px;min-height:44px;padding:0 14px;border-bottom:1px solid var(--line)}
+.t-title{font-weight:700}
+.t-add{margin-left:auto!important;min-height:44px;padding:0 6px!important;text-decoration:underline!important;text-underline-offset:.2em}
+.t-tabs{display:flex;flex-wrap:wrap}
+.t-p-app .t-tabs{margin-left:auto}
+.toy .t-tab{min-height:44px;padding:0 8px;color:var(--muted);border-radius:0;font-size:14px}
+.toy .t-tab[aria-pressed=true]{color:var(--ink);font-weight:700;box-shadow:inset 0 -3px var(--ink)}
+.t-p-file .t-tab[aria-pressed=true]{color:var(--who);box-shadow:inset 0 -3px var(--who)}
+
+.t-code{font:14px/1 var(--mono);padding:6px 0!important;overflow:hidden auto;flex:1}
+.t-line{display:grid;grid-template-columns:44px minmax(0,1fr);align-items:center;min-height:32px;position:relative}
+.toy .t-no{height:32px;border-radius:0;color:var(--who);font-weight:700;text-align:center;font-variant-numeric:tabular-nums}
+.t-no:hover{text-decoration:underline}
+.toy .t-text{grid-column:2;grid-row:1;height:32px;border-radius:4px;text-align:left;white-space:pre;overflow:hidden;text-overflow:ellipsis;padding:0 4px;color:var(--who)}
+.t-line.t-none .t-text,.t-line.t-none .t-no{color:var(--ink)}
+.t-line.t-none .t-no{font-weight:400;color:var(--muted)}
+.toy .t-text:disabled{cursor:default;color:var(--muted)}
+.t-text:not(:disabled):hover{box-shadow:inset 0 0 0 1px var(--who)}
+.toy .t-line .t-under{color:#0000}
+.t-drafts{grid-column:2;grid-row:1;display:flex;gap:10px;pointer-events:none;padding:0 4px;white-space:pre;overflow:hidden}
+.t-draft{color:var(--who);padding:3px 0}
+.t-draft i{display:inline-block;width:2px;height:1.25em;margin:-.2em 0;vertical-align:middle;background:var(--who)}
+.t-input{grid-column:2;grid-row:1;width:calc(100% - 8px);height:32px;font:inherit;color:var(--you);background:var(--paper);border:2px solid var(--you);border-radius:4px;padding:0 2px}
+.t-bad .t-text{text-decoration:underline wavy var(--accent)}
+.t-clash{background:color-mix(in srgb,var(--pasta) 35%,#0000)}
+
+.t-shop{--shop:#888;flex:1;display:flex;flex-direction:column;overflow:hidden}
+.t-awning{height:52px;flex:none;background:repeating-linear-gradient(90deg,var(--shop) 0 26px,color-mix(in srgb,var(--shop) 18%,#fff) 26px 52px);
+  -webkit-mask:radial-gradient(circle at 13px 38px,#000 13px,#0000 13.5px) 0 0/26px 100%,linear-gradient(#000 0 0) 0 0/100% 38px no-repeat;
+  mask:radial-gradient(circle at 13px 38px,#000 13px,#0000 13.5px) 0 0/26px 100%,linear-gradient(#000 0 0) 0 0/100% 38px no-repeat}
+.t-menu{flex:1;display:flex;flex-direction:column;padding:12px 22px 18px;overflow:hidden}
+.t-shopname{font:400 25px/1.1 var(--title);text-align:center;overflow-wrap:anywhere}
+.t-sign{align-self:center;margin:12px 0 14px!important;padding:3px 14px;background:var(--pasta);color:#2a1311;font-weight:700;transform:rotate(-2deg);overflow-wrap:anywhere}
+.t-menu li{display:flex;justify-content:space-between;gap:12px;padding:4px 0;border-bottom:1px dotted var(--muted);font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.t-menu li::first-letter{text-transform:uppercase}
+.t-tip{margin-top:auto!important;padding-top:10px;color:var(--muted);font-size:14px}
+.t-broken .t-awning{transform:rotate(7deg) translateY(10px);transform-origin:0 0}
+.t-closed{font:400 38px/1 var(--title);text-align:center;margin:56px 0 18px!important}
+.t-error{font:14px/1.5 var(--mono);color:var(--accent);text-align:center}
+
+.t-notes{flex:1;overflow:hidden auto;padding:4px 14px!important;overscroll-behavior:auto;font-size:14px}
+.t-note{padding:10px 0;border-bottom:1px solid var(--line);overflow-wrap:anywhere}
+.t-to{display:block;color:var(--who)}
+.t-quiet{color:var(--muted)}
+.t-note code{display:block;background:none!important;padding:2px 0 0;color:var(--ink);font-size:13px}
+.t-mark{color:var(--muted)}
+.t-note pre{margin:4px 0 0;padding:0;border:0;background:none;white-space:pre-wrap;font-size:13px}
+.t-command .t-what{font-family:var(--mono);font-size:13px}
+.t-acts{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}
+.t-acts button{min-height:40px;padding:0 14px;border:2px solid var(--who);color:var(--who);font-weight:700}
+.t-acts button:hover{background:var(--who);color:var(--card)}
+
+.t-apart .t-who{border-radius:99px}
+.t-bill{background:#fff;color:#2a1311;color-scheme:light;max-width:560px;margin:0 auto;padding:28px 26px 26px;font:15px/1.5 var(--mono);
+  --muted:#6b4f4b;--agent-a:#1f55c4;--agent-b:#0d7a55;--agent-c:#7b35a6;--you:#b8195f;--ink:#2a1311;--paper:#fff;--card:#fff}
+.t-bill h3{font:400 34px/1.1 var(--title);text-align:center;margin:0 0 10px}
+.t-bill h3:focus{outline:0}
+.t-bill h3+p{text-align:center;margin-bottom:16px}
+.t-row,.t-total{display:flex;justify-content:space-between;gap:20px;padding:3px 0;font-variant-numeric:tabular-nums}
+.t-conflicts{border-block:2px dashed #2a131166;margin:12px 0!important;padding:8px 0!important}
+.t-conflicts li{padding:6px 0}
+.t-conflicts code{display:block;background:none!important;padding:0 0 0 2ch;color:var(--who)}
+.t-conflicts code:first-child{color:var(--muted);padding:0;text-decoration:line-through}
+.t-total{font-size:19px;font-weight:700}
+.t-bill .t-fine{margin:12px 0 18px}
+.t-fine{font-size:14px;color:var(--muted);margin-top:14px!important;max-width:80ch!important}
+.t-said{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+
+@media(max-width:1020px){
+  .t-stage{grid-template-columns:minmax(0,1.2fr) minmax(0,1fr)}
+  .t-p-notes{grid-column:1/-1;height:320px}
+}
+@media(max-width:680px){
+  .t-people{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .t-who{padding-left:12px;min-height:60px}
+  .t-who button{min-width:0;padding:0 8px}
+  .t-stage{grid-template-columns:minmax(0,1fr)}
+  .t-p-file{height:auto;min-height:350px}
+  .t-p-notes{order:1}
+  .t-p-app{order:2}
+  .t-code{font-size:13px;overflow:visible}
+  .t-input{font-size:16px}
+  .t-p-app{height:400px}
+  .t-p-notes{height:340px}
+  .t-controls{gap:8px}
+  .t-controls button{padding:0 14px}
+  .t-bill{padding-inline:18px;font-size:14px}
+}
+.t-code :focus-visible{outline-offset:-3px}

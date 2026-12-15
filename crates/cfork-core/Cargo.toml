@@ -1,0 +1,16 @@
+[package]
+name = "cfork-core"
+description = "Clusterfork's engine: an edit log and the views computed from it"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde = { version = "1", features = ["derive", "rc"] }
+similar = { version = "3", default-features = false }
+
+[dev-dependencies]
+proptest = "1"
+serde_json = "1"

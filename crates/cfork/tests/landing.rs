@@ -1,0 +1,396 @@
+//! Commits of one agent's work among others', and the copies they are tested in.
+
+mod harness;
+
+use harness::{Project, wait_for};
+use std::time::Duration;
+
+const LONG: Duration = Duration::from_secs(60);
+
+fn shop() -> Project {
+    Project::new(&[("src/price.py", "def total(items):\n    s = 0\n    return s\n")])
+}
+
+fn head(p: &Project) -> String {
+    p.git(&["log", "-1", "--format=%s"]).trim().into()
+}
+
+#[test]
+fn a_dry_run_says_whose_lines_come_along() {
+    let p = shop();
+    let (mut a, mut b) = (p.agent("First"), p.agent("Second"));
+    a.write("src/new.py", "one = 1\ntwo = 2\n");
+    b.read("src/new.py");
+    b.edit("src/new.py", "two = 2\n", "two = 2\nthree = 3\n");
+    b.write("src/own.py", "own = 1\n");
+    a.write("src/else.py", "x = 1\n");
+    p.put("docs/note.md", "by hand\n");
+    let before = p.git(&["rev-parse", "HEAD"]);
+    let said = b.bash_as_agent(&["land", "--dry-run"]);
+    assert!(said.contains("would commit 2 files"), "{said}");
+    assert!(said.contains("src/own.py  +1 -0") && said.contains("src/new.py  +3 -0"), "{said}");
+    assert!(said.contains("first  src/new.py  +2 -0, because your e"), "{said}");
+    assert!(said.contains("(line 3) builds on them"), "{said}");
+    assert!(said.contains("docs/note.md (e") && !said.contains("else.py"), "{said}");
+    assert!(said.contains("cfork land second --after first"), "{said}");
+    assert_eq!(p.git(&["rev-parse", "HEAD"]), before, "nothing happened");
+    // The landing itself says it too, to both.
+    let said = p.cfork(&["land", "second"]);
+    assert!(said.contains("by first (src/new.py +2 -0)"), "{said}");
+    assert!(a.bash("true").contains("edits of yours that it builds on, in src/new.py"));
+    p.cfork(&["land", "first"]);
+    assert!(p.fails(&["land", "first", "--dry-run"]).contains("nothing that is not committed"));
+    p.sound();
+}
+
+#[test]
+fn a_dry_run_names_what_stands_in_the_way() {
+    let p = shop();
+    let (mut a, mut b) = (p.agent("First"), p.agent("Second"));
+    a.read("src/price.py");
+    b.read("src/price.py");
+    a.edit("src/price.py", "    s = 0\n", "    s = 1\n");
+    b.edit("src/price.py", "    s = 0\n", "    s = 2\n");
+    let said = p.cfork(&["land", "second", "--dry-run"]);
+    assert!(said.contains("it would not land") && said.contains("unsettled clashes"), "{said}");
+    let said = p.cfork(&["land", "--all", "--dry-run"]);
+    assert!(said.contains("Landing everybody would commit 1 file"), "{said}");
+}
+
+/// One agent's commit of everything had files in it that two others were still writing.
+#[test]
+fn everybodys_work_is_not_committed_while_somebody_is_at_it() {
+    let p = shop();
+    let (mut a, mut b, mut c) = (p.agent("First"), p.agent("Second"), p.agent("Third"));
+    a.write("src/one.py", "one = 1\n");
+    b.write("src/two.py", "two = (\n");
+    b.write("src/more.py", "more = 1\n");
+    c.write("src/three.py", "three = 3\n");
+    c.stop();
+    let refused = |said: &str| {
+        assert!(said.contains("in the middle of a turn"), "{said}");
+        assert!(said.contains("second: src/more.py, src/two.py"), "{said}");
+        assert!(!said.contains("one.py") && !said.contains("three.py"), "{said}");
+        assert!(said.contains("cfork land first") && said.contains("--unfinished"), "{said}");
+    };
+    refused(&a.bash_as_agent(&["land", "--all", "-m", "All"]));
+    assert_eq!(head(&p), "base");
+    let said = a.bash_as_agent(&["land", "--all", "--dry-run"]);
+    assert!(said.contains("would commit 4 files") && said.contains("not land"), "{said}");
+    // The person is told as well, about everybody who is at work.
+    let said = p.fails(&["land", "--all"]);
+    assert!(said.contains("first: src/one.py") && said.contains("second: "), "{said}");
+    // With the others done there is nothing to ask.
+    b.write("src/two.py", "two = 2\n");
+    b.stop();
+    a.bash_as_agent(&["land", "--all", "-m", "All"]);
+    assert_eq!(head(&p), "All");
+    assert_eq!(p.git(&["show", "HEAD:src/two.py"]), "two = 2\n");
+    // Or somebody knows better.
+    b.write("src/two.py", "two = 22\n");
+    a.bash_as_agent(&["land", "--all", "--unfinished", "-m", "Agreed"]);
+    assert_eq!(head(&p), "Agreed");
+    p.sound();
+}
+
+#[test]
+fn everybodys_work_is_tested_too() {
+    let p = shop();
+    let mut a = p.agent("First");
+    a.write("src/one.py", "one = 1\n");
+    p.git(&["config", "cfork.test", "grep -q 'one = 11' src/one.py"]);
+    let said = a.bash_as_agent(&["land", "--all", "-m", "All"]);
+    assert!(said.contains("failed on the tree to be committed"), "{said}");
+    assert_eq!(head(&p), "base");
+    a.write("src/one.py", "one = 11\n");
+    a.bash_as_agent(&["land", "--all", "-m", "All"]);
+    assert_eq!(head(&p), "All");
+}
+
+/// It went into the commit, although the folder did not show it.
+#[test]
+fn a_hidden_edit_is_not_committed() {
+    let p = shop();
+    let mut a = p.agent("First");
+    a.read("src/price.py");
+    a.edit("src/price.py", "    s = 0\n", "    s = 42\n");
+    a.write("src/new.py", "one = 1\n");
+    p.cfork(&["hide", "e1"]);
+    let said = p.cfork(&["land", "first", "--dry-run"]);
+    assert!(said.contains("1 file:\n  src/new.py"), "{said}");
+    assert!(said.contains("as hidden:\n  src/price.py (e1)"), "{said}");
+    assert!(p.cfork(&["land", "first"]).contains("as hidden:\n  src/price.py (e1)"));
+    assert!(!p.git(&["show", "HEAD"]).contains("s = 42"));
+    assert!(p.fails(&["land", "first"]).contains("nothing but hidden edits"));
+    p.cfork(&["unhide", "e1"]);
+    p.cfork(&["land", "first"]);
+    assert!(p.git(&["show", "HEAD"]).contains("+    s = 42"));
+    p.sound();
+}
+
+#[test]
+fn starting_to_build_on_somebody_is_said_once() {
+    let p = shop();
+    let (mut a, mut b) = (p.agent("First"), p.agent("Second"));
+    a.write("src/new.py", "one = 1\ntwo = 2\n");
+    b.read("src/new.py");
+    let said = b.edit("src/new.py", "two = 2\n", "two = 2\nthree = 3\n");
+    let note = "your edit to src/new.py builds on uncommitted lines of first";
+    assert!(said.contains(note), "{said}");
+    assert!(said.contains("cfork land second --after first"), "{said}");
+    let said = b.edit("src/new.py", "two = 2\n", "two = 22\n");
+    assert!(!said.contains("builds on uncommitted"), "once is enough: {said}");
+    // Beside each other, or on what is committed, there is nothing to say.
+    b.read("src/price.py");
+    assert!(!b.edit("src/price.py", "    s = 0\n", "    s = 1\n").contains("builds on"));
+    p.cfork(&["land", "first"]);
+    p.cfork(&["land", "second"]);
+    a.read("src/price.py");
+    assert!(!a.edit("src/price.py", "    s = 1\n", "    s = 3\n").contains("builds on"));
+}
+
+#[test]
+fn landing_after_somebody_else() {
+    let p = shop();
+    let (mut a, mut b) = (p.agent("First"), p.agent("Second"));
+    a.write("src/new.py", "one = 1\n");
+    b.read("src/new.py");
+    b.edit("src/new.py", "one = 1\n", "one = 1\ntwo = 2\n");
+    let test = "grep -q two src/new.py && ! grep -rq later src";
+    let said = b.bash_as_agent(&["land", "--after", "first", "-m", "Add two", "--test", test]);
+    assert!(said.contains("second lands by itself as soon as first has"), "{said}");
+    assert!(p.cfork(&["status"]).contains("lands after first"));
+    assert!(a.bash("true").contains("second lands as soon as you have landed"));
+    // Neither further work nor a new daemon gets in the way.
+    b.write("src/more.py", "later = 1\n");
+    p.restart();
+    assert!(p.fails(&["land", "first", "--after", "second"]).contains("already waits for first"));
+    assert_eq!(head(&p), "base");
+    p.cfork(&["land", "first", "-m", "Add one"]);
+    wait_for(|| head(&p) == "Add two", LONG);
+    assert_eq!(p.git(&["show", "--format=", "--name-only", "HEAD"]), "src/new.py\n");
+    assert_eq!(p.git(&["show", "HEAD~1:src/new.py"]), "one = 1\n", "each has their own");
+    let mut said = String::new();
+    let mut told = || {
+        said += &b.bash("true");
+        said.contains("first has landed, and then yours by itself. Landed second as")
+    };
+    wait_for(&mut told, LONG);
+    assert!(said.contains("not in it:\n  src/more.py (e"), "{said}");
+    assert!(!p.cfork(&["status"]).contains("lands after"));
+    // Nothing to wait for: at once.
+    let said = p.cfork(&["land", "second", "--after", "first", "-m", "More"]);
+    assert!(said.contains("nothing to wait for") && said.contains("Landed second"), "{said}");
+    p.sound();
+}
+
+#[test]
+fn a_landing_that_waited_and_failed_is_reported() {
+    let p = shop();
+    let (mut a, mut b) = (p.agent("First"), p.agent("Second"));
+    a.write("src/one.py", "one = 1\n");
+    b.write("src/two.py", "two = 2\n");
+    let test = "echo looking; echo two is wrong >&2; false";
+    b.bash_as_agent(&["land", "--after", "first", "--test", test]);
+    assert_eq!(b.stop(), "", "it may end its turn");
+    p.cfork(&["land", "first", "-m", "One"]);
+    let mut said = String::new();
+    let mut told = || {
+        said += &b.bash("true");
+        said.contains("second could not land after it")
+    };
+    wait_for(&mut told, LONG);
+    assert!(said.contains("not landed: `echo looking") && said.contains("two is wrong"), "{said}");
+    assert_eq!(head(&p), "One");
+    // Called off, it stays where it is.
+    a.write("src/one.py", "one = 11\n");
+    b.bash_as_agent(&["land", "--after", "first"]);
+    assert!(p.cfork(&["land", "second", "--cancel"]).contains("no longer waits"));
+    p.cfork(&["land", "first", "-m", "Eleven"]);
+    std::thread::sleep(Duration::from_millis(2500));
+    assert_eq!(head(&p), "Eleven");
+}
+
+/// Both agents of a circle would wait for ever; so would one whose counterpart has gone home.
+#[test]
+fn whoever_waits_hears_that_the_other_is_gone() {
+    let p = shop();
+    let (mut a, mut b) = (p.agent("First"), p.agent("Second"));
+    a.write("src/one.py", "one = 1\n");
+    b.write("src/two.py", "two = 2\n");
+    b.bash_as_agent(&["land", "--after", "first"]);
+    a.hook("SessionEnd", serde_json::json!({}));
+    let mut said = String::new();
+    let mut told = || {
+        said += &b.bash("true");
+        said.contains("first ended without landing, and second still waits")
+    };
+    wait_for(&mut told, LONG);
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(!b.bash("true").contains("ended without landing"), "once");
+    // It still does what it was asked for.
+    p.cfork(&["land", "first"]);
+    wait_for(|| p.git(&["log", "--format=%b", "-1"]).contains("Branch: second"), LONG);
+}
+
+#[test]
+fn a_commit_by_hand_ends_the_waiting() {
+    let p = shop();
+    let (mut a, mut b) = (p.agent("First"), p.agent("Second"));
+    a.write("src/one.py", "one = 1\n");
+    b.write("src/two.py", "two = 2\n");
+    b.bash_as_agent(&["land", "--after", "first"]);
+    p.git(&["add", "-A"]);
+    p.git(&["commit", "-qm", "All of it"]);
+    let mut said = String::new();
+    let mut told = || {
+        said += &b.bash("true");
+        said.contains("a commit made by hand has it")
+    };
+    wait_for(&mut told, LONG);
+    assert_eq!(head(&p), "All of it");
+}
+
+/// One build failed because another started in the same directory.
+/// As the instructions say it, and with the names `cfork dev` has for views.
+#[test]
+fn a_check_takes_the_name_of_a_view() {
+    let p = shop();
+    let (mut a, mut b) = (p.agent("First"), p.agent("Second"));
+    a.write("one", "1\n");
+    b.write("two", "2\n");
+    assert!(a.bash("cfork check merged -- 'ls one two && echo both'").contains("both"));
+    assert!(a.bash("cfork check mine -- 'ls one && ! test -e two && echo one'").contains("one"));
+    assert!(a.bash("cfork check second -- 'ls two && ! test -e one && echo two'").contains("two"));
+    let err = p.fails(&["check", "merged"]);
+    assert!(err.contains("`cfork check merged -- npm test`"), "{err}");
+    // Somebody forgot the dashes.
+    let err = p.fails(&["check", "npm", "test"]);
+    assert!(err.contains("cfork check merged -- npm test"), "{err}");
+    let err = p.fails(&["check", "pytest"]);
+    assert!(err.contains("cfork check merged -- pytest"), "{err}");
+    p.git(&["config", "cfork.test", "test -e one && test -e two"]);
+    p.cfork(&["check", "merged"]);
+}
+
+#[test]
+fn two_checks_in_one_copy_take_turns() {
+    let p = shop();
+    let (mut a, mut b) = (p.agent("First"), p.agent("Second"));
+    a.write("src/new.py", "one = 1\n");
+    let (started, go) = (p.root.with_file_name("started"), p.root.with_file_name("go"));
+    // Fails if anybody else is in there, or the files change meanwhile.
+    let build = format!(
+        "mkdir busy && touch {} && until test -e {}; do sleep 0.05; done; \
+         ! grep two src/new.py && rmdir busy && echo first is through",
+        started.display(),
+        go.display()
+    );
+    let first = a.start(&format!("cfork check -- '{build}'"));
+    wait_for(|| started.exists(), LONG);
+    b.read("src/new.py");
+    b.edit("src/new.py", "one = 1\n", "one = 1\ntwo = 2\n");
+    let second = b.start("cfork check -- 'mkdir busy && grep two src/new.py && rmdir busy'");
+    // Another view is another copy.
+    assert!(b.bash("cfork check --mine -- 'echo mine is free'").contains("mine is free"));
+    std::fs::write(go, "").unwrap();
+    let said = a.finish(first);
+    assert!(said.contains("first is through"), "{said}");
+    let said = b.finish(second);
+    assert!(said.contains("waiting for first, who runs `mkdir busy"), "{said}");
+    assert!(said.contains("two = 2"), "what is there when its turn comes: {said}");
+    // A check inside a check does not wait for itself.
+    assert!(a.bash("cfork check -- 'cfork check -- echo inner'").contains("inner"));
+}
+
+#[test]
+fn a_landing_without_a_test_mentions_tests_once() {
+    let p = shop();
+    let mut a = p.agent("First");
+    a.write("src/one.py", "one = 1\n");
+    let said = p.cfork(&["land", "first"]);
+    assert!(said.contains("git config cfork.test"), "{said}");
+    p.restart();
+    a.write("src/two.py", "two = 2\n");
+    assert!(!p.cfork(&["land", "first"]).contains("cfork.test"), "once per project");
+    // Whoever has one need not hear of it.
+    let p = shop();
+    let mut a = p.agent("First");
+    a.write("src/one.py", "one = 1\n");
+    assert!(!p.cfork(&["land", "first", "--no-test"]).contains("cfork.test"));
+    a.write("src/two.py", "two = 2\n");
+    p.git(&["config", "cfork.test", "test -e src/two.py"]);
+    assert!(!p.cfork(&["land", "first"]).contains("cfork.test"));
+}
+
+#[test]
+fn an_idle_agent_in_t3_code_is_woken_with_the_result() {
+    use std::os::unix::fs::PermissionsExt;
+    let p = shop();
+    let (cli, sent) = (p.root.with_file_name("t3"), p.root.with_file_name("sent"));
+    let script = format!("#!/bin/sh\n[ \"$2\" = send ] && echo \"$3: $4\" >> {}\n", sent.display());
+    std::fs::write(&cli, script).unwrap();
+    std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut a = p.agent("First");
+    let mut b = p.agent_in_t3("Second", "thread-2", &cli.display().to_string());
+    a.write("src/one.py", "one = 1\n");
+    b.write("src/two.py", "two = 2\n");
+    b.bash_as_agent(&["land", "--after", "first"]);
+    b.stop();
+    p.cfork(&["land", "first"]);
+    wait_for(|| std::fs::read_to_string(&sent).is_ok_and(|s| s.contains("Landed second as")), LONG);
+    let said = std::fs::read_to_string(&sent).unwrap();
+    assert!(said.starts_with("thread-2: [clusterfork] first has landed"), "{said}");
+    assert!(!b.bash("true").contains("Landed second"), "told once");
+}
+
+/// A long test is no reason to fail because somebody else was faster.
+#[test]
+fn a_commit_during_the_test_starts_the_landing_again() {
+    let p = shop();
+    let (mut a, mut b) = (p.agent("First"), p.agent("Second"));
+    a.write("src/one.py", "one = 1\n");
+    b.write("src/two.py", "two = 2\n");
+    let runs = p.root.with_file_name("runs");
+    let test = format!(
+        "ls src | tr '\\n' ' ' >> {0}; echo >> {0}; until test -e src/two.py || test -e {0}.go; do sleep 0.05; done",
+        runs.display()
+    );
+    let landing = a.start(&format!("cfork land first --test \"{test}\""));
+    wait_for(|| runs.exists(), LONG);
+    p.cfork(&["land", "second", "-m", "Two"]);
+    std::fs::write(p.root.with_file_name("runs.go"), "").unwrap();
+    let said = a.finish(landing);
+    assert!(said.contains("once more on top of that") && said.contains("Landed first"), "{said}");
+    let runs = std::fs::read_to_string(runs).unwrap();
+    assert_eq!(runs, "one.py price.py \none.py price.py two.py \n", "tested with the other's work");
+    assert_eq!(p.git(&["log", "--format=%s"]), "First\nTwo\nbase\n");
+}
+
+#[test]
+fn a_waiting_landing_outlives_the_daemon() {
+    let p = shop();
+    let (mut a, mut b) = (p.agent("First"), p.agent("Second"));
+    a.write("src/one.py", "one = 1\n");
+    b.write("src/two.py", "two = 2\n");
+    let (runs, go) = (p.root.with_file_name("runs"), p.root.with_file_name("go"));
+    let test = format!(
+        "echo run >> {}; until test -e {}; do sleep 0.05; done",
+        runs.display(),
+        go.display()
+    );
+    b.bash_as_agent(&["land", "--after", "first", "--test", &test]);
+    p.cfork(&["land", "first"]);
+    wait_for(|| runs.exists(), LONG);
+    let pid = p.pid();
+    let there = format!("/proc/{pid}");
+    harness::kill(pid);
+    wait_for(|| !std::path::Path::new(&there).exists(), LONG);
+    p.cfork(&["status"]);
+    // Longer than the new daemon takes to look for landings that are due.
+    std::thread::sleep(Duration::from_millis(2500));
+    assert_eq!(std::fs::read_to_string(&runs).unwrap(), "run\n", "not started a second time");
+    std::fs::write(go, "").unwrap();
+    wait_for(|| p.git(&["log", "--format=%b", "-1"]).contains("Branch: second"), LONG);
+    assert!(b.bash("true").contains("Landed second as"));
+}

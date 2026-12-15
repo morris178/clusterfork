@@ -1,0 +1,1234 @@
+//! Reads an agent's shell command well enough to say which files it writes and shows.
+//!
+//! Agents write many files from the shell, several agents at once, and all that Clusterfork sees
+//! of it is a file that changed. Which of the running commands was it?
+
+use crate::kinds::{self, Reach};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeSet, HashMap};
+use std::path::{Component, Path, PathBuf};
+
+/// One program of a command line.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Step {
+    /// Program and arguments without quotes.
+    pub words: Vec<String>,
+    /// Files the output goes to, and whether it is appended.
+    pub outputs: Vec<(String, bool)>,
+    /// A here document, and whether it is meant literally.
+    pub body: Option<(String, bool)>,
+    /// Where it runs.
+    pub dir: PathBuf,
+    /// Started with `&`.
+    pub detached: bool,
+}
+
+/// How strongly a command looks like the author of a change, weakest first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Evidence {
+    /// It may do anything.
+    Unclear,
+    /// It goes over the directory, or the whole project.
+    Sweep,
+    /// A kind of file that such commands write.
+    Reach,
+    /// Its script names the file.
+    Names,
+    /// An output path matches, but one component comes from a dynamic loop.
+    Pattern,
+    /// It writes that file.
+    Writes,
+    /// Exactly this text is in the command.
+    Exact,
+}
+
+/// A shell command that may be writing files.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Shell {
+    pub agent: String,
+    pub call: String,
+    pub command: String,
+    /// Only the part the parser lost, never the arguments of earlier readers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unparsed: Option<String>,
+    pub steps: Vec<Step>,
+    pub since: i64,
+    pub background: bool,
+    /// It has come to its end, so whatever it wrote is complete.
+    #[serde(default)]
+    pub done: bool,
+}
+
+/// A change found on disk, as far as it helps to find its author.
+pub struct Change<'a> {
+    pub path: &'a str,
+    /// `None` if the file is gone.
+    pub bytes: Option<&'a [u8]>,
+    /// Only the format changed.
+    pub formatted: bool,
+}
+
+const FORMATTERS: &[&str] = &[
+    "prettier",
+    "black",
+    "ruff",
+    "isort",
+    "rustfmt",
+    "gofmt",
+    "eslint",
+    "biome",
+    "dprint",
+    "oxfmt",
+    "oxlint",
+    "stylelint",
+];
+const FILE_TOOLS: &[&str] =
+    &["sed", "perl", "rm", "mv", "cp", "touch", "ln", "truncate", "install", "chmod", "tee"];
+const VIEWERS: &[&str] =
+    &["cat", "head", "tail", "less", "more", "nl", "bat", "sed", "grep", "rg", "awk", "jq", "tac"];
+
+impl Shell {
+    /// Keep a bounded excerpt in each edit, even for long multi-file scripts.
+    pub fn detail(&self) -> String {
+        self.command.chars().take(4000).collect()
+    }
+
+    pub fn evidence(&self, root: &Path, change: &Change) -> Option<Evidence> {
+        let found = self.steps.iter().filter_map(|s| s.evidence(root, change)).max();
+        // A server that runs on and on is not who changes the sources.
+        if self.background || found >= Some(Evidence::Names) {
+            return found.filter(|e| *e != Evidence::Unclear);
+        }
+        if self.unparsed.as_ref().is_some_and(|text| mentions(text, change)) {
+            return Some(Evidence::Names);
+        }
+        found
+    }
+
+    /// Whether the file has the beginning of a text that the command puts there.
+    pub fn is_writing(&self, root: &Path, path: &str, bytes: &[u8]) -> bool {
+        self.steps.iter().any(|s| {
+            let is_it = |o: &String| s.resolve(root, o).is_some_and(|w| w == path);
+            let begun = |b: &str| b.len() > bytes.len() && b.as_bytes().starts_with(bytes);
+            s.body.as_ref().is_some_and(|(b, literal)| *literal && begun(b))
+                && s.outputs.iter().any(|(o, append)| !append && is_it(o))
+        })
+    }
+
+    /// Words that may turn up in what the command writes: package names, for the most part.
+    pub fn words(&self) -> BTreeSet<&str> {
+        let words = self
+            .steps
+            .iter()
+            .filter(|s| kinds::reach(&s.words.join(" ")) != Reach::Nothing)
+            .flat_map(|s| s.words.iter().skip(1));
+        words.map(String::as_str).filter(|w| w.len() > 2 && !w.starts_with('-')).collect()
+    }
+
+    /// Files it has probably shown, as with `cat` and `sed -n`.
+    pub fn shows(&self, root: &Path) -> BTreeSet<String> {
+        let viewers = self.steps.iter().filter(|s| VIEWERS.contains(&s.program().0));
+        viewers.flat_map(|s| s.words.iter().skip(1).filter_map(|w| s.resolve(root, w))).collect()
+    }
+
+    /// What goes on when the command itself is done.
+    pub fn detached(&self) -> Option<Shell> {
+        let steps: Vec<Step> = self.steps.iter().filter(|s| s.detached).cloned().collect();
+        let lines: Vec<String> = steps.iter().map(|s| s.words.join(" ")).collect();
+        (!steps.is_empty()).then(|| Shell {
+            call: format!("{}&", self.call),
+            command: lines.join("\n"),
+            steps,
+            background: true,
+            ..self.clone()
+        })
+    }
+}
+
+/// Opaque shell syntax can hide the entire tail of a script. Check
+/// intact path tokens (including $dir/sub/file) and complete text,
+/// never empty content or a substring of another word.
+fn mentions(script: &str, change: &Change) -> bool {
+    let cut = |c: char| c.is_whitespace() || "\"'`;|&<>()=,:".contains(c);
+    let path = change.path;
+    let named = script.contains(name(path))
+        && script.split(cut).any(|w| {
+            let w = w.strip_prefix("./").unwrap_or(w);
+            w == path
+                || w == name(path)
+                || w.strip_prefix('$')
+                    .and_then(|v| v.split_once('/'))
+                    .is_some_and(|(_, tail)| !tail.is_empty() && Path::new(path).ends_with(tail))
+        });
+    let contains = |bytes: &[u8]| {
+        let script = script.as_bytes();
+        !bytes.is_empty()
+            && bytes.len() <= script.len()
+            && memchr::memmem::find_iter(script, bytes).any(|i| {
+                let before = i.checked_sub(1).map(|p| script[p]);
+                let after = script.get(i + bytes.len());
+                matches!(before, None | Some(b'\n')) && (bytes.ends_with(b"\n") || after.is_none())
+                    || matches!(before, Some(b'"' | b'\'')) && after == before.as_ref()
+            })
+    };
+    named || change.bytes.is_some_and(contains)
+}
+
+impl Step {
+    /// The program, without `npx` and the like, and its arguments.
+    pub fn program(&self) -> (&str, &[String]) {
+        let mut rest = &self.words[..];
+        while let Some(first) = rest.first() {
+            let next = rest.get(1).map_or("", String::as_str);
+            let skip = match name(first) {
+                "time" | "env" | "sudo" | "exec" | "nohup" | "setsid" | "command" | "npx"
+                | "bunx" | "pnpx" | "xargs" | "uvx" => 1,
+                "timeout" | "nice" => 2,
+                "pnpm" | "npm" | "yarn" | "bun" if matches!(next, "exec" | "dlx" | "x") => 2,
+                "pnpm" | "yarn" if FORMATTERS.contains(&next) => 1,
+                "uv" | "poetry" if next == "run" => 2,
+                _ => break,
+            };
+            rest = rest.get(skip..).unwrap_or(&[]);
+            // `npx --yes prettier`, `env A=1 x`
+            while rest.first().is_some_and(|w| w.starts_with('-') || w.contains('=')) {
+                rest = &rest[1..];
+            }
+        }
+        rest.split_first().map_or(("", &[]), |(first, rest)| (name(first), rest))
+    }
+
+    /// An argument as a path below the root; "" is the root itself.
+    pub fn resolve(&self, root: &Path, word: &str) -> Option<String> {
+        if word.is_empty() || word.starts_with('-') && word.len() > 1 {
+            return None;
+        }
+        Some(clean(&self.dir.join(word)).strip_prefix(root).ok()?.to_str()?.to_string())
+    }
+
+    /// The script being run, as opposed to a program passed with -c or -e.
+    /// Keep the path of a direct invocation (program() gives only its name).
+    fn script(&self) -> Option<(&str, &str)> {
+        let (program, args) = self.program();
+        match program {
+            "sh" | "bash" | "zsh" | "node" | "python" | "python3" | "perl" => {
+                let file = args.first().filter(|w| !w.starts_with('-'))?;
+                Some((program, file))
+            }
+            _ => {
+                let file = self.words.first().filter(|w| w.contains('/'))?;
+                Some(("", file))
+            }
+        }
+    }
+
+    /// What `bash -c` is given to run.
+    fn command_text(&self) -> Option<&str> {
+        let ("sh" | "bash" | "zsh", [flag, text, ..]) = self.program() else { return None };
+        matches!(flag.as_str(), "-c" | "-lc" | "-ec" | "-euc").then_some(text)
+    }
+
+    /// Text of a file written in this command. No attempt to evaluate
+    /// arbitrary printf formats, pipelines or append operations.
+    fn script_text(&self) -> Option<&str> {
+        match self.program() {
+            ("cat", []) | ("tee", _) => {
+                self.body.as_ref().and_then(|(s, known)| known.then_some(s.as_str()))
+            }
+            ("echo", [text]) if !text.starts_with('-') => Some(text),
+            ("printf", [fmt, text]) if fmt == "%s" || fmt == "%s\\n" => Some(text),
+            _ => None,
+        }
+    }
+
+    /// A helper launched outside the project or pointed at a URL with
+    /// viewport dimensions isn't evidence for an unrelated source edit.
+    fn node_helper(&self, root: &Path) -> bool {
+        let ("node", [file, args @ ..]) = self.program() else { return false };
+        self.body.is_none()
+            && self.resolve(root, file).is_none()
+            && (!self.dir.starts_with(root)
+                || args.windows(3).any(|w| {
+                    (w[0].starts_with('/') || w[0].contains("://"))
+                        && w[1].parse::<u32>().is_ok()
+                        && w[2].parse::<u32>().is_ok()
+                }))
+    }
+
+    /// A supplied program with literal file paths gives us a narrower
+    /// scope than an opaque invocation like `python fix.py`.
+    fn has_file_literals(&self, root: &Path) -> bool {
+        let Some((text, _)) = &self.body else { return false };
+        text.split(['\'', '"', '`']).skip(1).step_by(2).any(|w| {
+            w.contains('/')
+                && !w.contains(['*', '?', '$', '{', '\n', ' '])
+                && Path::new(w).extension().is_some()
+                && self.resolve(root, w).is_some()
+        })
+    }
+
+    fn evidence(&self, root: &Path, change: &Change) -> Option<Evidence> {
+        let path = change.path;
+        let is_it = |word: &str| self.resolve(root, word).is_some_and(|w| w == path);
+        let (program, args) = self.program();
+        let tee = args.iter().filter(|a| program == "tee" && is_it(a));
+        let append = args.iter().any(|a| a == "-a");
+        let outputs = self.outputs.iter().filter(|(o, _)| is_it(o)).map(|(_, append)| *append);
+        for append in outputs.chain(tee.map(|_| append)) {
+            match (&self.body, change.bytes) {
+                // The text is known, so it is this or somebody else's.
+                (Some((body, true)), Some(bytes)) if matches!(program, "cat" | "tee") => {
+                    let body = body.as_bytes();
+                    if bytes == body || append && bytes.ends_with(body) {
+                        return Some(Evidence::Exact);
+                    }
+                    if body.starts_with(bytes) {
+                        return Some(Evidence::Writes);
+                    }
+                }
+                _ => return Some(Evidence::Writes),
+            }
+        }
+        // The destination is still useful if its directory is dynamic.
+        // Never search the text arguments of an echo, tell, commit, etc.
+        if self.outputs.iter().any(|(w, _)| {
+            w.contains('$')
+                && (mentions(w, change)
+                    || program == "cat"
+                        && self
+                            .body
+                            .as_ref()
+                            .is_some_and(|(body, _)| change.bytes == Some(body.as_bytes())))
+        }) {
+            return Some(Evidence::Names);
+        }
+        // An unknown loop value can match a name, not an arbitrary subtree.
+        // Escape the rest (in particular Next.js [route] directories).
+        let pattern = |word: &str| {
+            if !word.contains('*') {
+                return false;
+            }
+            let Some(w) = self.resolve(root, word) else { return false };
+            let pattern = w.split('*').map(globset::escape).collect::<Vec<_>>().join("*");
+            globset::GlobBuilder::new(&pattern)
+                .literal_separator(true)
+                .build()
+                .is_ok_and(|g| g.compile_matcher().is_match(path))
+        };
+        if self.outputs.iter().any(|(o, _)| pattern(o))
+            || program == "tee" && args.iter().any(|a| pattern(a))
+        {
+            return Some(Evidence::Pattern);
+        }
+        let covers = |word: &str| -> Option<Evidence> {
+            let w = self.resolve(root, word)?;
+            if w == path {
+                return Some(Evidence::Writes);
+            }
+            let inside = w.is_empty() || path.strip_prefix(&w).is_some_and(|r| r.starts_with('/'));
+            let fits = || {
+                w.contains(['*', '?', '{', '['])
+                    && globset::Glob::new(&w).is_ok_and(|g| g.compile_matcher().is_match(path))
+            };
+            (inside || fits()).then_some(Evidence::Sweep)
+        };
+        let line = self.words.join(" ");
+        // Perl with a script is an interpreter, unlike perl -pi on files.
+        let perl_script = program == "perl" && (self.body.is_some() || self.script().is_some());
+        let reach = if perl_script { Reach::Unclear } else { kinds::reach(&line) };
+        let is_formatter = FORMATTERS.contains(&program) || kinds::says(&line, &["format", "fmt"]);
+        let found = match reach {
+            Reach::Nothing => None,
+            Reach::Everything | Reach::Unclear if FILE_TOOLS.contains(&program) && !perl_script => {
+                args.iter().filter_map(|a| covers(a)).max()
+            }
+            Reach::Everything if FORMATTERS.contains(&program) => {
+                let named = args.iter().filter(|a| !a.starts_with('-')).count();
+                if named == 0 {
+                    Some(Evidence::Sweep)
+                } else {
+                    args.iter().filter_map(|a| covers(a)).max()
+                }
+            }
+            Reach::Everything => Some(Evidence::Sweep),
+            Reach::Manifests | Reach::Generated => {
+                let named = args.iter().any(|a| is_it(a));
+                (named || reach.covers(path)).then_some(Evidence::Reach)
+            }
+            Reach::Unclear => {
+                // `python - <<E`, `node -e '...'`, `./port.sh lib/a.ts`
+                let mut code = args.iter().chain(self.body.iter().map(|b| &b.0));
+                let cut = |c: char| c.is_whitespace() || "\"'`;|&<>()[]=,:".contains(c);
+                if code.any(|c| c.split(cut).any(is_it) || mentions(c, change)) {
+                    Some(Evidence::Names)
+                } else if self.node_helper(root) || self.has_file_literals(root) {
+                    None
+                } else {
+                    Some(Evidence::Unclear)
+                }
+            }
+        };
+        // A formatter is the likely author of a change in format.
+        match found {
+            Some(Evidence::Sweep) if change.formatted && is_formatter => Some(Evidence::Writes),
+            found => found,
+        }
+    }
+}
+
+fn shell_script(program: &str, file: &str, text: &str) -> bool {
+    if !program.is_empty() {
+        return matches!(program, "bash" | "sh" | "zsh");
+    }
+    // A direct invocation can name the interpreter on its first line.
+    if let Some(line) = text.strip_prefix("#!").and_then(|s| s.lines().next()) {
+        return line.split_whitespace().any(|w| matches!(name(w), "bash" | "sh" | "zsh"));
+    }
+    !matches!(file.rsplit('.').next(), Some("py" | "js" | "mjs" | "cjs" | "pl"))
+}
+
+fn name(program: &str) -> &str {
+    program.rsplit('/').next().unwrap_or(program)
+}
+
+/// Without `.` and `..`, and without looking at the disk.
+pub fn clean(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::CurDir => {}
+            part => out.push(part),
+        }
+    }
+    out
+}
+
+// ---- parsing ----
+
+/// The programs of a command line, with where each runs. Replay literal
+/// for-loops within the expansion budget. Other branches are visited once.
+pub fn parse(command: &str, dir: &Path) -> Vec<Step> {
+    Parser::read(command, dir, 1 << 20).out
+}
+
+/// What the word that comes next is for.
+enum Next {
+    Word,
+    Output { append: bool },
+    Ignored,
+}
+
+struct ForLoop {
+    start: usize,
+    name: String,
+    remaining: std::vec::IntoIter<String>,
+}
+
+struct Parser {
+    unparsed: Option<String>,
+    text: Vec<char>,
+    at: usize,
+    vars: HashMap<String, String>,
+    // Repeated x=$x$x assignments can otherwise exhaust the daemon
+    // while it holds the shared lock for a pre-tool hook.
+    expansion_left: usize,
+    dir: PathBuf,
+    before: PathBuf,
+    stack: Vec<PathBuf>,
+    // None marks a while/until nested in a for-loop.
+    loops: Vec<Option<ForLoop>>,
+    step: Step,
+    word: Option<String>,
+    /// Here documents announced on this line: step, end marker, literal, tabs stripped.
+    here: Vec<(usize, String, bool, bool)>,
+    out: Vec<Step>,
+}
+
+impl Parser {
+    fn read(command: &str, dir: &Path, expansion_left: usize) -> Self {
+        let mut p = Self {
+            unparsed: None,
+            text: command.chars().collect(),
+            at: 0,
+            vars: HashMap::new(),
+            expansion_left,
+            dir: dir.into(),
+            before: dir.into(),
+            stack: vec![],
+            loops: vec![],
+            step: Step::default(),
+            word: None,
+            here: vec![],
+            out: vec![],
+        };
+        p.run();
+        p
+    }
+
+    // Use only text supplied in this command. Never open a path from
+    // an agent, even when it looks like a script. Expand one level in
+    // execution order so later writes and recursive calls stay bounded.
+    fn inline_scripts(&mut self) {
+        let mut scripts = HashMap::<PathBuf, usize>::new();
+        for mut step in std::mem::take(&mut self.out) {
+            // `timeout 60 bash -c '...'` is a command line of its own.
+            if let Some(text) = step.command_text()
+                && text.len() <= self.expansion_left
+                && step.outputs.is_empty()
+            {
+                self.expansion_left -= text.len();
+                let child = Self::read(text, &step.dir, self.expansion_left);
+                self.expansion_left = child.expansion_left;
+                self.unparsed = self.unparsed.take().or(child.unparsed);
+                for mut inner in child.out {
+                    inner.detached |= step.detached;
+                    self.out.push(inner);
+                }
+                continue;
+            }
+            if let Some((program, file)) = step.script()
+                && let Some(&index) = scripts.get(&clean(&step.dir.join(file)))
+                && let Some(text) = self.out[index].script_text()
+                && text.len() <= self.expansion_left
+            {
+                self.expansion_left -= text.len();
+                if shell_script(program, file, text) {
+                    let child = Self::read(text, &step.dir, self.expansion_left);
+                    self.expansion_left = child.expansion_left;
+                    self.unparsed = self.unparsed.take().or(child.unparsed);
+                    for mut inner in child.out {
+                        inner.detached |= step.detached;
+                        self.out.push(inner);
+                    }
+                    // Keep the caller's own redirections, but not a second
+                    // opaque bash step competing with the known body.
+                    if step.outputs.is_empty() {
+                        continue;
+                    }
+                    step.words.clear();
+                } else {
+                    step.body = Some((text.into(), true));
+                }
+            }
+            let mut record = |file: &str, append| {
+                let dest = clean(&step.dir.join(file));
+                if append || step.script_text().is_none() {
+                    scripts.remove(&dest);
+                } else {
+                    scripts.insert(dest, self.out.len());
+                }
+            };
+            for (file, append) in &step.outputs {
+                record(file, *append);
+            }
+            if let ("tee", args) = step.program() {
+                let append = args.iter().any(|w| w == "-a" || w == "--append");
+                for file in args.iter().filter(|w| !w.starts_with('-')) {
+                    record(file, append);
+                }
+            }
+            self.out.push(step);
+        }
+    }
+
+    /// In `for f in $(grep -rl PATTERN src README); ...` we don't know
+    /// the matches. We do know the search can't reach other directories.
+    fn loop_values(&mut self, word: String) -> Vec<String> {
+        if let Some(cmd) = word.strip_prefix("$(").and_then(|w| w.strip_suffix(')'))
+            && cmd.starts_with("grep -")
+            && cmd.len() <= self.expansion_left
+        {
+            // Zero budget prevents recursive expansion in the search.
+            self.expansion_left -= cmd.len();
+            let search = Self::read(cmd, &self.dir, 0);
+            if let Some(first) = search.out.first()
+                && let ("grep", [flags, _, roots @ ..]) = first.program()
+                && flags.contains('l')
+                && flags.chars().all(|c| "-rlREFIwiv".contains(c))
+                && !roots.is_empty()
+                && roots.iter().all(|r| !r.starts_with('-') && !r.contains('$'))
+            {
+                return roots.to_vec();
+            }
+        }
+        vec![if word.contains(['$', '*', '?', '[', '`']) { "*".into() } else { word }]
+    }
+
+    fn peek(&self, ahead: usize) -> Option<char> {
+        self.text.get(self.at + ahead).copied()
+    }
+
+    fn run(&mut self) {
+        let mut next = Next::Word;
+        loop {
+            let Some(c) = self.peek(0) else {
+                self.end_word(&mut next);
+                self.end_step(false);
+                // The last word may have been a 'done' without a newline.
+                if self.at < self.text.len() {
+                    continue;
+                }
+                break;
+            };
+            self.at += 1;
+            match c {
+                '\\' => match self.peek(0) {
+                    Some('\n') => self.at += 1,
+                    Some(c) => {
+                        self.at += 1;
+                        self.push(c);
+                    }
+                    None => {}
+                },
+                '\'' | '`' => self.quoted(c),
+                '"' => self.double_quoted(),
+                '$' => self.variable(),
+                '#' if self.word.is_none() => {
+                    while self.peek(0).is_some_and(|c| c != '\n') {
+                        self.at += 1;
+                    }
+                }
+                ' ' | '\t' | '\r' => self.end_word(&mut next),
+                '\n' => {
+                    self.end_word(&mut next);
+                    self.end_step(false);
+                    self.here_documents();
+                }
+                ';' => {
+                    self.end_word(&mut next);
+                    self.end_step(false);
+                }
+                '|' => {
+                    self.end_word(&mut next);
+                    self.end_step(false);
+                    if matches!(self.peek(0), Some('|' | '&')) {
+                        self.at += 1;
+                    }
+                }
+                '&' if self.peek(0) == Some('>') => {
+                    self.end_word(&mut next);
+                    self.at += 1;
+                    let append = self.peek(0) == Some('>');
+                    self.at += append as usize;
+                    next = Next::Output { append };
+                }
+                '&' => {
+                    self.end_word(&mut next);
+                    let and = self.peek(0) == Some('&');
+                    self.at += and as usize;
+                    self.end_step(!and);
+                }
+                '(' => {
+                    self.end_word(&mut next);
+                    self.end_step(false);
+                    self.stack.push(self.dir.clone());
+                }
+                ')' => {
+                    self.end_word(&mut next);
+                    self.end_step(false);
+                    if let Some(dir) = self.stack.pop() {
+                        self.dir = dir;
+                    }
+                }
+                '>' | '<' => next = self.redirect(c, &mut next),
+                c => self.push(c),
+            }
+        }
+    }
+
+    fn push(&mut self, c: char) {
+        self.word.get_or_insert_default().push(c);
+    }
+
+    fn quoted(&mut self, quote: char) {
+        let start = self.at;
+        self.word.get_or_insert_default();
+        while let Some(c) = self.peek(0) {
+            self.at += 1;
+            if c == quote {
+                return;
+            }
+            self.push(c);
+        }
+        self.unparsed = Some(self.text[start..].iter().collect());
+    }
+
+    fn double_quoted(&mut self) {
+        let start = self.at;
+        self.word.get_or_insert_default();
+        while let Some(c) = self.peek(0) {
+            self.at += 1;
+            match c {
+                '"' => return,
+                '\\' if self.peek(0).is_some_and(|c| "\"\\$`\n".contains(c)) => {
+                    let c = self.peek(0).expect("checked");
+                    self.at += 1;
+                    if c != '\n' {
+                        self.push(c);
+                    }
+                }
+                '$' => self.variable(),
+                c => self.push(c),
+            }
+        }
+        self.unparsed.get_or_insert_with(|| self.text[start..].iter().collect());
+    }
+
+    /// After a `$`.
+    fn variable(&mut self) {
+        match self.peek(0) {
+            Some('(') => self.substitution(),
+            Some('\'') => {}
+            Some(c) if c == '{' || c == '_' || c.is_ascii_alphabetic() => {
+                let braces = c == '{';
+                self.at += braces as usize;
+                let mut name = String::new();
+                while let Some(c) = self.peek(0).filter(|c| *c == '_' || c.is_ascii_alphanumeric())
+                {
+                    name.push(c);
+                    self.at += 1;
+                }
+                if braces {
+                    while let Some(c) = self.peek(0) {
+                        self.at += 1;
+                        if c == '}' {
+                            break;
+                        }
+                    }
+                }
+                let variable = self.vars.get(&name);
+                let word = self.word.get_or_insert_default();
+                if let Some(value) = variable.filter(|v| v.len() <= self.expansion_left) {
+                    self.expansion_left -= value.len();
+                    word.push_str(value);
+                } else if variable.is_none() && name == "PWD" {
+                    word.push_str(&self.dir.to_string_lossy());
+                } else if variable.is_none() && name == "HOME" {
+                    word.push_str(&std::env::var("HOME").unwrap_or_default());
+                } else {
+                    word.push('$');
+                    word.push_str(&name);
+                }
+            }
+            _ => self.push('$'),
+        }
+    }
+
+    // Keep $(...) as opaque text. Only unquoted parentheses balance,
+    // and a nested substitution inside double quotes has its own quotes.
+    fn substitution(&mut self) {
+        let start = self.at - 1;
+        self.at += 1;
+        let mut ends = vec![')'];
+        while let (Some(&end), Some(c)) = (ends.last(), self.peek(0)) {
+            self.at += 1;
+            match c {
+                _ if c == end => {
+                    ends.pop();
+                }
+                _ if end == '\'' => {}
+                '\\' => self.at += self.peek(0).is_some() as usize,
+                '$' if self.peek(0) == Some('(') => {
+                    self.at += 1;
+                    ends.push(')');
+                }
+                '(' if end == ')' => ends.push(')'),
+                '\'' | '"' | '`' if end == ')' => ends.push(c),
+                _ => {}
+            }
+        }
+        if !ends.is_empty() {
+            self.unparsed = Some(self.text[start..].iter().collect());
+        }
+        self.word.get_or_insert_default().extend(&self.text[start..self.at]);
+    }
+
+    fn redirect(&mut self, c: char, next: &mut Next) -> Next {
+        // `2>` is not a word and a redirection.
+        if self.word.as_ref().is_some_and(|w| w.bytes().all(|b| b.is_ascii_digit())) {
+            self.word = None;
+        }
+        self.end_word(next);
+        if c == '>' {
+            let append = self.peek(0) == Some('>');
+            self.at += append as usize;
+            return match self.peek(0) {
+                Some('&') => {
+                    self.at += 1;
+                    Next::Ignored
+                }
+                Some('|') => {
+                    self.at += 1;
+                    Next::Output { append }
+                }
+                _ => Next::Output { append },
+            };
+        }
+        if self.peek(0) != Some('<') {
+            return Next::Ignored;
+        }
+        self.at += 1;
+        if self.peek(0) == Some('<') {
+            self.at += 1;
+            return Next::Ignored;
+        }
+        let tabs = self.peek(0) == Some('-');
+        self.at += tabs as usize;
+        while self.peek(0) == Some(' ') {
+            self.at += 1;
+        }
+        let (mut end, mut literal) = (String::new(), false);
+        while let Some(c) = self.peek(0).filter(|c| !c.is_whitespace() && !";|&<>()".contains(*c)) {
+            self.at += 1;
+            match c {
+                '\'' | '"' | '\\' => literal = true,
+                c => end.push(c),
+            }
+        }
+        self.here.push((self.out.len(), end, literal, tabs));
+        Next::Word
+    }
+
+    fn end_word(&mut self, next: &mut Next) {
+        let Some(word) = self.word.take() else { return };
+        match std::mem::replace(next, Next::Word) {
+            Next::Word => self.step.words.push(word),
+            Next::Output { append } if word != "/dev/null" => {
+                self.step.outputs.push((word, append))
+            }
+            _ => {}
+        }
+    }
+
+    fn end_step(&mut self, detached: bool) {
+        let mut step = std::mem::take(&mut self.step);
+        const BEFORE: &[&str] =
+            &["if", "then", "else", "elif", "do", "while", "until", "{", "}", "!", "done", "fi"];
+        let prefix = step.words.iter().take_while(|w| BEFORE.contains(&w.as_str())).count();
+        for word in step.words.drain(..prefix) {
+            match word.as_str() {
+                "while" | "until" => self.loops.push(None),
+                "done" => {
+                    if let Some(Some(mut item)) = self.loops.pop()
+                        && let Some(value) = item.remaining.next()
+                    {
+                        // Charge repeated source too, including literal heredocs
+                        // and loops that reference no variables at all.
+                        let cost = (self.at - item.start) * 4 + self.dir.as_os_str().len();
+                        if cost <= self.expansion_left {
+                            self.expansion_left -= cost;
+                            self.at = item.start;
+                            self.vars.insert(item.name.clone(), value);
+                            self.loops.push(Some(item));
+                            return;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if step.words.first().is_some_and(|w| w == "for") && step.words.len() >= 2 {
+            let name = step.words[1].clone();
+            let mut values = step
+                .words
+                .into_iter()
+                .skip(3)
+                .flat_map(|w| self.loop_values(w))
+                .collect::<Vec<_>>()
+                .into_iter();
+            let first = values.next().unwrap_or_else(|| "*".into());
+            self.vars.insert(name.clone(), first);
+            self.loops.push(Some(ForLoop { start: self.at, name, remaining: values }));
+            return;
+        }
+        if step.words.first().is_some_and(|w| w == "export") {
+            step.words.remove(0);
+        }
+        let setting = |w: &String| {
+            let (name, value) = w.split_once('=')?;
+            let is_name = name.chars().all(|c| c == '_' || c.is_ascii_alphanumeric());
+            (is_name && !name.is_empty()).then(|| (name.to_string(), value.to_string()))
+        };
+        while let Some((name, value)) = step.words.first().and_then(setting) {
+            self.vars.insert(name, value);
+            step.words.remove(0);
+        }
+        if step.words.first().is_some_and(|w| matches!(w.as_str(), "cd" | "pushd")) {
+            let to = match step.words.get(1).map(String::as_str) {
+                Some("-") => self.before.clone(),
+                Some(to) => clean(&self.dir.join(to)),
+                None => std::env::var_os("HOME").map_or(self.dir.clone(), PathBuf::from),
+            };
+            self.before = std::mem::replace(&mut self.dir, to);
+            step.words.clear();
+        }
+        // A step may still get its here document, so it keeps its place.
+        let awaited = self.here.iter().any(|h| h.0 == self.out.len());
+        if step.words.is_empty() && step.outputs.is_empty() && !awaited {
+            return;
+        }
+        (step.dir, step.detached) = (self.dir.clone(), detached);
+        self.out.push(step);
+    }
+
+    /// Quotes inside an unquoted heredoc are ordinary text. Only claim
+    /// exact content when every expansion is understood.
+    fn expand_body(&mut self, body: String) -> (String, bool) {
+        if body.contains(['`', '\\']) {
+            return (body, false);
+        }
+        let mut rest = body.as_str();
+        let mut out = String::new();
+        while let Some((prefix, tail)) = rest.split_once('$') {
+            let braced = tail.starts_with('{');
+            let tail = tail.strip_prefix('{').unwrap_or(tail);
+            let end =
+                tail.find(|c: char| !c.is_ascii_alphanumeric() && c != '_').unwrap_or(tail.len());
+            let (name, suffix) = tail.split_at(end);
+            let Some(value) = self.vars.get(name) else { return (body, false) };
+            if value == "*"
+                || value.len() > self.expansion_left
+                || braced && !suffix.starts_with('}')
+            {
+                return (body, false);
+            }
+            self.expansion_left -= value.len();
+            out.push_str(prefix);
+            out.push_str(value);
+            rest = &suffix[braced as usize..];
+        }
+        if out.is_empty() && rest.len() == body.len() {
+            return (body, true);
+        }
+        out.push_str(rest);
+        (out, true)
+    }
+
+    fn here_documents(&mut self) {
+        for (step, end, literal, tabs) in std::mem::take(&mut self.here) {
+            let mut body = String::new();
+            while self.at < self.text.len() {
+                let rest = &self.text[self.at..];
+                let len = rest.iter().position(|c| *c == '\n').unwrap_or(rest.len());
+                let line: String = rest[..len].iter().collect();
+                self.at = (self.at + len + 1).min(self.text.len());
+                let line = if tabs { line.trim_start_matches('\t') } else { &line };
+                if line == end {
+                    break;
+                }
+                body.push_str(line);
+                body.push('\n');
+            }
+            let (body, literal) = if literal { (body, true) } else { self.expand_body(body) };
+            if let Some(step) = self.out.get_mut(step) {
+                step.body = Some((body, literal));
+            }
+        }
+    }
+}
+
+impl Shell {
+    pub fn new(agent: &str, call: &str, command: &str, dir: &Path, since: i64) -> Shell {
+        // Scripts of megabytes are data.
+        let end = (0..=command.len().min(1 << 20)).rev().find(|&i| command.is_char_boundary(i));
+        let command = &command[..end.unwrap_or(0)];
+        let mut parsed = Parser::read(command, dir, 1 << 20);
+        parsed.inline_scripts();
+        Shell {
+            agent: agent.into(),
+            call: call.into(),
+            command: command.into(),
+            steps: parsed.out,
+            unparsed: parsed.unparsed,
+            since,
+            background: false,
+            done: false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ROOT: &str = "/work/shop";
+
+    fn look(command: &str, path: &str, bytes: &str) -> Option<Evidence> {
+        let shell = Shell::new("a", "1", command, Path::new(ROOT), 0);
+        let change = Change { path, bytes: Some(bytes.as_bytes()), formatted: false };
+        shell.evidence(Path::new(ROOT), &change)
+    }
+
+    #[test]
+    fn read_only_commands_do_not_claim_saves_because_of_an_argument() {
+        for command in ["cat src/format.ts", "git log --format=%s", "rg prettier", "echo --write"] {
+            assert_eq!(look(command, "src/other.ts", ""), None, "{command}");
+        }
+        assert_eq!(look("echo format > f", "f", ""), Some(Evidence::Writes));
+        assert_eq!(look("cargo fmt", "src/lib.rs", ""), Some(Evidence::Sweep));
+    }
+
+    #[test]
+    fn read_only_text_is_not_evidence_even_in_a_mixed_command() {
+        let path = "src/users-view.tsx";
+        for program in [
+            "cfork tell all",
+            "cfork status",
+            "cfork log",
+            "t3 thread send abc",
+            "git commit -m",
+            "echo",
+            "printf '%s'",
+        ] {
+            let cmd = format!(r#"{program} "edit users-view.tsx --write"; echo ok > report"#);
+            assert_eq!(look(&cmd, path, "edit users-view.tsx --write"), None, "{cmd}");
+            assert_eq!(look(&cmd, "report", "ok\n"), Some(Evidence::Writes));
+            let command = Shell::new("a", "1", &cmd, Path::new(ROOT), 0);
+            assert!(!command.words().iter().any(|w| w.contains("users-view")));
+        }
+        let tell = include_str!("../tests/fixtures/case4-A-tell.sh");
+        let python = include_str!("../tests/fixtures/case4-B-python.sh");
+        for file in ["users-view", "user-dialogs"] {
+            let p = format!("src/app/dashboard/users/{file}.tsx");
+            assert_eq!(look(tell, &p, "manual"), None);
+            assert_eq!(look(python, &p, "changed"), Some(Evidence::Names));
+        }
+        assert_eq!(look("printf 'users-view.tsx' > out", path, "users-view.tsx"), None);
+        assert_eq!(look("echo 'hi' > $D/users-view.tsx", path, "hi\n"), Some(Evidence::Names));
+        let opaque =
+            "cfork tell all 'edit users-view.tsx now'; x=$(oops\ncat > $P/info <<E\ntext\nE";
+        assert_eq!(look(opaque, path, "by hand"), None);
+        assert_eq!(look(opaque, "src/info", "new"), Some(Evidence::Names));
+    }
+
+    /// `put` is a function the agent has defined. It must not tie with the real formatter.
+    #[test]
+    fn a_file_called_format_is_no_formatter() {
+        let formatted = |command: &str, path: &str| {
+            let shell = Shell::new("a", "1", command, Path::new(ROOT), 0);
+            shell.evidence(Path::new(ROOT), &Change { path, bytes: Some(b"x"), formatted: true })
+        };
+        let put = "put lib/format.ts <<'E'\nx\nE";
+        assert_eq!(formatted(put, "app/page.tsx"), Some(Evidence::Unclear));
+        assert_eq!(formatted(put, "lib/format.ts"), Some(Evidence::Names));
+        assert_eq!(formatted("pnpm format", "app/page.tsx"), Some(Evidence::Writes));
+    }
+
+    #[test]
+    fn large_shell_expansions_are_bounded_and_parsing_continues() {
+        let command = format!("x=a; {} echo $x; echo ok > file", "x=$x$x; ".repeat(22));
+        let steps = parse(&command, Path::new(ROOT));
+        assert!(steps[0].words[1].len() <= 1 << 20);
+        assert_eq!(steps[1].outputs, [("file".to_string(), false)]);
+    }
+
+    #[test]
+    fn loop_values_expand_in_paths_and_unquoted_here_documents() {
+        let cmd = "P=src/app/x; for s in ui charts shell; do cat > $P/sections/${s}.tsx <<E\nhello $s and ${s}\nE\ndone";
+        assert_eq!(
+            look(cmd, "src/app/x/sections/ui.tsx", "hello ui and ui\n"),
+            Some(Evidence::Exact)
+        );
+        assert_eq!(look(cmd, "src/app/x/sections/charts.tsx", "hello ui and ui\n"), None);
+        assert_eq!(
+            look(cmd, "src/app/x/sections/shell.tsx", "hello shell and shell\n"),
+            Some(Evidence::Exact)
+        );
+        let nested =
+            "for p in x y; do for s in a b; do cat > $p/$s <<'E'\n$s\nE\ndone; done; echo > tail";
+        assert_eq!(look(nested, "y/b", "$s\n"), Some(Evidence::Exact));
+        assert_eq!(look(nested, "x/a", "$s\n"), Some(Evidence::Exact));
+        assert_eq!(look(nested, "tail", ""), Some(Evidence::Writes));
+        for values in ["$(list names)", "*.tsx"] {
+            let cmd = format!("for s in {values}; do cat > src/$s.tsx <<E\n$s\nE\ndone");
+            let found = look(&cmd, "src/page.tsx", "page\n").unwrap();
+            assert!(found > Evidence::Sweep && found < Evidence::Writes);
+            assert_eq!(look(&cmd, "else/page.tsx", "page\n"), None);
+        }
+        let huge = format!(
+            "for x in {}; do cat > $x <<E\n{}\nE\ndone; echo > tail",
+            "a ".repeat(10000),
+            "x".repeat(8192)
+        );
+        let steps = parse(&huge, Path::new(ROOT));
+        assert!(steps.len() < 140);
+        assert_eq!(steps.last().unwrap().outputs[0].0, "tail");
+    }
+
+    #[test]
+    fn who_wrote_it() {
+        use Evidence::*;
+        let script = "cd /work/shop\nmkdir -p app lib\ncat > lib/a.ts <<'E'\nconst a = `${1}`\nE\n\
+                      cat > tsconfig.json <<'E'\n{ \"include\": [\"**/*.ts\"] }\nE\npnpm add zod | tail -3";
+        assert_eq!(look(script, "lib/a.ts", "const a = `${1}`\n"), Some(Exact));
+        assert_eq!(look(script, "lib/a.ts", "something else\n"), None);
+        assert_eq!(look(script, "lib/b.ts", "x"), None);
+        assert_eq!(look(script, "lib/a.ts", ""), Some(Writes));
+        assert!(Shell::new("a", "1", script, Path::new(ROOT), 0).is_writing(
+            Path::new(ROOT),
+            "lib/a.ts",
+            b"const"
+        ));
+        assert_eq!(look(script, "package.json", "{}"), Some(Reach));
+        assert_eq!(look("S=/work; cat >> $S/shop/a <<E\nx $Y\nE", "a", "x 1\n"), Some(Writes));
+        assert_eq!(look("cat >> a <<E\nx\nE", "a", "w\nx\n"), Some(Exact));
+        assert_eq!(look("sed -i '' 's/a/b/' src/a.py", "src/a.py", ""), Some(Writes));
+        assert_eq!(look("cd src && sed -i s/a/b/ a.py", "src/a.py", ""), Some(Writes));
+        assert_eq!(look("(cd src; true); sed -i s/a/b/ a.py", "src/a.py", ""), None);
+        assert_eq!(look("sed -n 1,5p src/a.py; npm test", "src/a.py", ""), None);
+        assert_eq!(look("python - <<E\nopen('src/a.py','w')\nE", "src/a.py", ""), Some(Names));
+        assert_eq!(look("node -e 'f(\"a.ts\")'", "a.ts", ""), Some(Names));
+        assert_eq!(look("./port.sh", "a.ts", ""), Some(Unclear));
+        assert_eq!(look("npx prettier --write src/", "src/ui/a.ts", ""), Some(Sweep));
+        assert_eq!(look("npx prettier --write src/", "lib/a.ts", ""), None);
+        assert_eq!(look("npx prettier --check .", "lib/a.ts", ""), None);
+        assert_eq!(
+            look("pnpm pkg set x='prettier --write .'; pnpm format", "a.ts", ""),
+            Some(Sweep)
+        );
+        assert_eq!(look("pnpm add x && prettier --write .", "package.json", ""), Some(Reach));
+        assert_eq!(look("black src/*.py", "src/a.py", ""), Some(Sweep));
+        assert_eq!(look("cargo fmt", "src/a.rs", ""), Some(Sweep));
+        assert_eq!(look("for f in a.ts b.ts; do rm $f; done", "c.ts", ""), None);
+        assert_eq!(look("cd ../other && rm -rf lib", "lib/a.ts", ""), None);
+        assert_eq!(look("echo hi > a.ts 2>&1", "a.ts", "hi\n"), Some(Writes));
+        assert_eq!(look("pnpm test > /dev/null 2>&1", "a.ts", ""), None);
+        assert_eq!(look("nohup pnpm dev > dev.txt 2>&1 &\nsleep 8", "dev.txt", ""), Some(Writes));
+    }
+
+    #[test]
+    fn what_stays_and_what_was_shown() {
+        let command =
+            "cat lib/a.ts ../x; nohup pnpm dev > dev.txt 2>&1 &\nsleep 8; grep -n foo b.ts";
+        let shell = Shell::new("a", "1", command, Path::new(ROOT), 0);
+        let shown: Vec<String> = shell.shows(Path::new(ROOT)).into_iter().collect();
+        assert_eq!(shown, ["b.ts", "foo", "lib/a.ts"]);
+        let left = shell.detached().unwrap();
+        assert_eq!(left.command, "nohup pnpm dev");
+        assert_eq!(left.steps[0].outputs, [("dev.txt".to_string(), false)]);
+        assert!(Shell::new("a", "1", "a && b", Path::new(ROOT), 0).detached().is_none());
+    }
+
+    #[test]
+    fn quoted_parentheses_in_a_substitution_do_not_swallow_later_commands() {
+        let cmd = include_str!("../tests/fixtures/misparsed-command.sh");
+        let root = Path::new(cmd.split_once(';').unwrap().0.strip_prefix("cd ").unwrap());
+        let shell = Shell::new("a", "1", cmd, root, 0);
+        let mut docs = cmd.split("<<'E'\n").skip(1);
+        for file in ["sample-loaves.ts", "sections/loaves.tsx"] {
+            let path = format!("src/app/oven/samples/{file}");
+            let body = docs.next().unwrap().split_once("\nE\n").unwrap().0.to_owned() + "\n";
+            let change = Change { path: &path, bytes: Some(body.as_bytes()), formatted: false };
+            assert_eq!(shell.evidence(root, &change), Some(Evidence::Exact), "{path}");
+            assert!(shell.is_writing(root, &path, &body.as_bytes()[..20]));
+        }
+        let other = Change { path: "other.ts", bytes: Some(b"by hand"), formatted: false };
+        assert_eq!(shell.evidence(root, &other), None);
+
+        let nested = r#"echo "$(echo "$(printf ')')" \()"; echo hi > out"#;
+        assert_eq!(look(nested, "out", "hi\n"), Some(Evidence::Writes));
+    }
+
+    #[test]
+    fn raw_script_evidence_is_only_a_fallback() {
+        let script = format!("x=$(oops\n{}\ncat > $P/page.ts <<E\nwhole file\nE", "#".repeat(5000));
+        assert_eq!(look(&script, "src/page.ts", "computed"), Some(Evidence::Names));
+        assert_eq!(look(&script, "src/other.ts", "whole file\n"), Some(Evidence::Names));
+        assert_eq!(look(&script, "src/age.ts", "file\n"), None);
+        assert_eq!(look(&script, "src/page.tsx", ""), None);
+        assert_eq!(look("cat src/page.ts", "src/page.ts", "by hand"), None);
+        for broken in ["x='oops", "x=\"oops", "x=`oops"] {
+            let cmd = format!("{broken}\ncat > $P/info <<E\ntext\nE");
+            assert_eq!(look(&cmd, "src/info", "new"), Some(Evidence::Names));
+        }
+        assert_eq!(
+            look("cat > $out <<EOF\ncomplete\nEOF", "a", "complete\n"),
+            Some(Evidence::Names)
+        );
+        let mut shell = Shell::new("a", "1", &script, Path::new(ROOT), 0);
+        shell.background = true;
+        let change = Change { path: "src/page.ts", bytes: Some(b"whole file\n"), formatted: false };
+        assert_eq!(shell.evidence(Path::new(ROOT), &change), None);
+    }
+
+    #[test]
+    fn run_heredoc_scripts_in_the_callers_directory() {
+        use Evidence::*;
+        let rename = include_str!("../tests/fixtures/case3-rename-script.sh");
+        assert_eq!(look(rename, "src/app/page.tsx", "<Surface/>"), Some(Sweep));
+        assert_eq!(look(rename, "src/components/ui/surface.tsx", "moved"), Some(Writes));
+        assert_eq!(look(rename, "docs/personal.md", "an unrelated edit"), None);
+        let write = "S=../scratch; cat > $S/task <<'SCRIPT'\ncd src; cat > result <<'E'\nvalue\nE\nSCRIPT\n";
+        assert_eq!(look(write, "src/result", "value\n"), None);
+        for run in ["bash $S/task", "sh $S/task", "zsh $S/task", "./../scratch/task"] {
+            let cmd = format!("{write}{run}");
+            assert_eq!(look(&cmd, "src/result", "value\n"), Some(Exact), "{run}");
+            assert_eq!(look(&cmd, "src/result", "by hand\n"), None, "{run}");
+            assert_eq!(look(&cmd, "other", "value\n"), None, "{run}");
+            // An earlier command may have written the script.
+            let opaque = format!("echo hi > report; {run}");
+            assert_eq!(look(&opaque, "src/result", "value\n"), Some(Unclear), "{run}");
+        }
+        let overwritten = format!("{write}echo true > $S/task; bash $S/task");
+        assert_eq!(look(&overwritten, "src/result", "value\n"), None);
+        for write in [
+            "echo 'touch src/result' > task",
+            "printf '%s' 'touch src/result' > task",
+            "tee task <<'END'\ntouch src/result\nEND",
+        ] {
+            assert_eq!(look(&format!("{write}\n./task"), "src/result", ""), Some(Writes));
+        }
+        let recursive = "cat > x <<'E'\n./x\nE\n./x";
+        assert_eq!(look(recursive, "some/file", "value\n"), Some(Unclear));
+    }
+
+    /// Both stood beside other agents' edits for minutes and took away their author.
+    #[test]
+    fn waiting_for_a_commit_writes_nothing() {
+        use Evidence::*;
+        for cmd in [
+            "until git cat-file -e HEAD:src/a.ts 2>/dev/null; do sleep 3; done; git log --oneline | head -4",
+            "timeout 1500 bash -c 'until git ls-files --error-unmatch src/a.ts >/dev/null 2>&1; do sleep 5; done'",
+            "while ! git merge-base --is-ancestor abc HEAD; do sleep 1; done",
+        ] {
+            assert_eq!(look(cmd, "src/a.ts", "new"), None, "{cmd}");
+            assert_eq!(look(cmd, "src/b.ts", "new"), None, "{cmd}");
+        }
+        let cmd = "timeout 60 bash -c 'cd src && echo hi > a.ts; ./gen'";
+        assert_eq!(look(cmd, "src/a.ts", "hi\n"), Some(Writes));
+        assert_eq!(look(cmd, "src/b.ts", "x"), Some(Unclear));
+        assert_eq!(look("git checkout -- .", "src/b.ts", "x"), look("git stash", "src/b.ts", "x"));
+        assert!(look("git stash", "src/b.ts", "x").is_some());
+    }
+
+    #[test]
+    fn interpreted_scripts_are_code_only_when_invoked() {
+        use Evidence::*;
+        for (program, file, body) in [
+            ("node", "fix.mjs", "fs.writeFileSync('src/item.ts', text)"),
+            ("python", "fix.py", "open('src/item.ts','w').write(text)"),
+            ("python3", "fix.py", "open('src/item.ts','w').write(text)"),
+            ("perl", "fix.pl", "open(F, '>', 'src/item.ts');"),
+        ] {
+            let write = format!("cat > ../{file} <<'END'\n{body}\nEND\n");
+            let run = format!("{program} ../{file}");
+            assert_eq!(look(&write, "src/item.ts", "manual"), None, "{run}");
+            assert_eq!(look(&run, "src/item.ts", "new"), Some(Unclear), "{run}");
+            let cmd = write + &run;
+            assert_eq!(look(&cmd, "src/item.ts", "new"), Some(Names), "{run}");
+            assert_eq!(look(&cmd, "docs/personal.md", "manual"), None, "{run}");
+        }
+    }
+
+    #[test]
+    fn odd_input_ends() {
+        for c in
+            ["cat <<", "cat <<E", "'", "\"$", "$(", "a \\", "> ", "((", "))", "${", "`x", "&", ""]
+        {
+            parse(c, Path::new("/"));
+        }
+    }
+}

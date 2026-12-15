@@ -1,0 +1,46 @@
+/* The log, the folder and the branches. */
+.logpic{display:grid;grid-template-columns:minmax(0,.8fr) minmax(0,1fr) minmax(0,1fr);gap:0 64px;margin-top:64px;font-size:15px;line-height:1.4}
+.logpic ol{list-style:none;margin:0;padding:0;max-width:none}
+.logpic li{margin:0}
+.logpic h3{margin:0 0 6px;font:400 26px/1.1 var(--title)}
+.l-text{color:var(--muted);min-height:2.8em;margin-bottom:14px}
+.l-a{--who:var(--agent-a)}.l-b{--who:var(--agent-b)}.l-c{--who:var(--agent-c)}
+.l-col{position:relative}
+.l-col+.l-col::before{content:"";position:absolute;left:-46px;top:134px;width:28px;height:28px;background:var(--pasta);clip-path:polygon(0 32%,52% 32%,52% 0,100% 50%,52% 100%,52% 68%,0 68%)}
+/* Not an arrow: the branches come from the log too, not from the folder. */
+.l-col3.l-col3::before{clip-path:polygon(36% 0,64% 0,64% 36%,100% 36%,100% 64%,64% 64%,64% 100%,36% 100%,36% 64%,0 64%,0 36%,36% 36%)}
+
+.l-bar{display:flex;align-items:center;gap:14px;margin-bottom:8px;min-height:44px}
+.l-play{font:700 15px/1 var(--text);min-height:44px;min-width:92px;padding:0 18px;border-radius:99px;border:2px solid var(--ink);background:var(--ink);color:var(--paper);cursor:pointer}
+.l-play:hover{background:var(--paper);color:var(--ink)}
+.l-range{flex:1;min-height:44px;margin:0;accent-color:var(--accent);cursor:pointer}
+.l-log button{display:flex;gap:10px;align-items:center;width:100%;min-height:44px;padding:0 12px;border:0;background:none;font:inherit;color:var(--ink);text-align:left;cursor:pointer;border-radius:8px}
+.l-log button:hover{background:var(--cloth)}
+.l-log b{color:var(--who)}
+.l-does{color:var(--muted)}
+.l-n{font:700 13px/1 var(--mono);background:var(--who);color:var(--paper);border-radius:99px;padding:5px 8px;min-width:34px;text-align:center;flex:none}
+.l-later .l-n{background:none;color:var(--muted);box-shadow:inset 0 0 0 1.5px var(--line)}
+.l-later b{color:var(--muted)}
+.l-now button{background:var(--cloth)}
+.l-out button{text-decoration:line-through}
+.l-out .l-n{background:none;color:var(--who);box-shadow:inset 0 0 0 1.5px var(--who)}
+
+.l-page{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:10px 14px 12px}
+.l-head{font-weight:700;margin:0 0 4px;color:var(--who,var(--ink))}
+.l-page li{display:flex;align-items:center;gap:10px;min-height:34px;color:var(--who);font-family:var(--mono);font-size:14px}
+.l-page li.l-empty{color:var(--muted)}
+.l-along{margin:4px 0 0;font-size:14px;color:var(--muted)}
+.l-branches{display:grid;gap:10px}
+.l-branches .l-empty{display:none}
+.l-branches .l-page{min-height:86px}
+.l-toggles{display:flex;flex-wrap:wrap;gap:4px 22px;margin-top:10px}
+.l-toggles label{display:inline-flex;align-items:center;gap:8px;min-height:44px;font-weight:700;color:var(--who);cursor:pointer}
+.l-toggles input{width:20px;height:20px;margin:0;accent-color:var(--who)}
+
+@media(max-width:1020px){
+  .logpic{grid-template-columns:minmax(0,1fr);gap:64px 0}
+  .l-col{max-width:560px}
+  .l-text{min-height:0}
+  .l-col+.l-col::before{left:8px;top:-46px;transform:rotate(90deg)}
+}
+@media(max-width:480px){.l-page li{font-size:13px;gap:8px}.l-page{padding-inline:10px}}

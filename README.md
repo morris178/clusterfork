@@ -1,0 +1,110 @@
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="site/assets/readme-dark.png">
+  <img src="site/assets/readme-light.png" alt="Every agent. One folder. On purpose. A plate of spaghetti made of code with four agents' forks in it.">
+</picture>
+
+# Clusterfork
+
+Clusterfork (`cfork`) lets a mob of AI coding agents edit the same files at the same time. Each one still gets a branch of its own, the folder always shows everybody's work, and whoever steps on a toe is told whose it was.
+
+People keep asking whether it helps with the load. We'll get to that.
+
+> **Early prototype.** Started on 14 December 2026. Please don't run a hospital on it.
+
+## Why would anybody do this
+
+The sensible way to run several agents is a separate checkout for each. It is very quiet. Then they all finish, and you have four branches that have never met and bring three date pickers. The agents who knew why have left the building.
+
+In one folder they find out while they are still working. It is less quiet, but both sides are still there and still know why they did it.
+
+## Install it anyway
+
+```sh
+cargo install --git https://github.com/morris178/clusterfork cfork
+
+cd my-project    # a Git repository
+cfork init       # hooks for Claude Code, and a short note for agents
+claude           # in as many terminals as you dare
+```
+
+You need Linux, Git, a recent stable Rust and a C compiler. It isn't on crates.io. Nobody has tried it on macOS. On Windows itself it won't build. WSL 2 should do, but nobody has tried that either; keep the project in the Linux file system, not under `/mnt/c`.
+
+It works best with Claude Code, because that has hooks. `cfork init --t3` is for T3 Code. `cfork init --mcp` offers tools for reading and editing to other agents; they can also keep their own, but then Clusterfork only sees what ends up on disk. Sessions that were already running have to be restarted once.
+
+| | |
+|---|---|
+| `cfork status` | Who is doing what |
+| `cfork why bill.js:5` | Who wrote this line, for which task, and what was there before |
+| `cfork tell all "…"` | Like a standup, but somebody reads it |
+| `cfork hide checkout` | Take one agent's work out of the folder. `unhide` brings it back |
+| `cfork dev merged -- npm run dev` | Run the app with everybody's work in it |
+| `cfork land checkout -m "…"` | Commit one agent's work, with whatever it builds on |
+| `cfork eject` | Ask everybody to leave. All files stay as they are |
+
+Everything else is in the [manual](crates/cfork/README.md).
+
+## How it works
+
+It writes down every edit, who made it, and what they had seen when they made it. The folder, the branches and the running app are worked out from that list.
+
+Agents keep their usual tools. With the result of their next step they are told if somebody changed lines next to theirs, or a function they use. If two of them change the same lines without having seen each other's change, the first one stays in the file, and whoever came second gets this:
+
+```text
+To do: clash c5 at bill.js:5: add-service-charge-bill changed this first, and your
+edit e5 was made without seeing that. The file has their lines; yours are kept but
+not in it.
+```
+
+No file locks, no taking turns, no conflict markers.
+
+## The bill
+
+Three or four Claude Opus 5.5 agents in one folder, on one computer:
+
+| | Time | Edits | Clashes |
+|---|---|---|---|
+| Port a dashboard from SvelteKit to Next.js, 4 agents | 34 min | 421 | 0 |
+| Eight overlapping change requests at once, 4 agents | 24 min | 182 | 0 |
+| Improve Clusterfork with Clusterfork, 3 agents | 56 min | 130 | 1, settled in 110 s |
+
+Nobody did the same work in separate worktrees for comparison, so this doesn't say that it's faster. And some of it was sent back to the kitchen:
+
+- 34 of the first 603 edits were recorded under the wrong name, or nobody's.
+- One agent deleted test users from the shared database and broke the app for everybody for two minutes.
+- Two agents wrote the same bug fix at the same time. One compared them and threw its own away, because the other's was better. We have no process for dealing with a colleague like that.
+
+From the exit interviews, word for word:
+
+> "I preferred having real neighbours to porting alone, and I disliked breaking their dashboard." (Agent A)
+
+> "28 users vanished while I worked, and I had to check that my schema change wasn't the cause." (Agent D)
+
+> "I can't honestly claim enjoyment or dislike, but I'd call it good to work in." (Agent C)
+
+## When to book separate tables
+
+- The tasks have nothing to do with each other.
+- The work is risky: a big upgrade, a migration, anything that breaks the app for an hour. Here it breaks it for everybody.
+- It's mostly about a database. Clusterfork looks after files. It can't put a deleted row back.
+- It has to work on Monday.
+
+The agents say so themselves.
+
+## About that load
+
+We ran the crowd test 330 times on an overloaded machine, with a load average of up to 65, with agents, a person and crashes all at once. Nothing failed.
+
+It does actually help with the load.
+
+## More
+
+- [The page](https://morris178.github.io/clusterfork/): with a toy to make a mess in
+- [Manual](crates/cfork/README.md): all commands, live previews, known limits
+- [Skill for agents](skills/clusterfork/SKILL.md): copy the folder into your project's `.claude/skills/`
+- [Why it is built this way](docs/spec.md), and the [exact rules](docs/engine-semantics.md)
+
+## Licence
+
+[MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE), whichever you like better. The two fonts in `site/assets` are under the SIL Open Font License, their texts are next to them.
+
+Unless you say otherwise, whatever you contribute is under both licences too.
