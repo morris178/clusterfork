@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -90,18 +90,6 @@ impl Passed {
     }
 }
 
-/// What there would be to say before a start. For `cfork doctor`.
-pub fn look(repo: &Repo) -> Result<Vec<String>> {
-    let trust = trust(repo)?;
-    Ok(trust.check(&hooks(&repo.root, &["-c", &trust.option()])?, false))
-}
-
-/// The same for T3 Code, which starts Codex by itself, once for all projects. It splits its
-/// "Launch arguments" as a shell does.
-pub fn for_t3(repo: &Repo) -> Result<String> {
-    Ok(format!("-c '{}'", trust(repo)?.option().replace('\'', "'\"'\"'")))
-}
-
 #[derive(Debug)]
 struct NotSetUp;
 
@@ -116,9 +104,9 @@ impl std::fmt::Display for NotSetUp {
 impl std::error::Error for NotSetUp {}
 
 /// Our hooks in a project, by the name Codex has for each, with the hash of what we write.
-struct Trust(BTreeMap<String, String>);
+pub struct Trust(pub BTreeMap<String, String>);
 
-fn trust(repo: &Repo) -> Result<Trust> {
+pub fn trust(repo: &Repo) -> Result<Trust> {
     let ours = init::codex_hooks()?;
     let file = repo.root.join(".codex/hooks.json");
     let there = std::fs::read_to_string(&file).unwrap_or_default();
@@ -241,67 +229,89 @@ impl Trust {
     }
 }
 
-struct Found {
-    hooks: Vec<Value>,
+pub struct Found {
+    pub hooks: Vec<Value>,
     /// The project's own settings are left out, because the folder is not trusted.
-    untrusted: bool,
+    pub untrusted: bool,
 }
 
 /// The hooks that Codex would have in a directory. It starts no session and runs none of them.
 fn hooks(dir: &Path, options: &[&str]) -> Result<Found> {
-    let mut server = Command::new("codex")
-        .args(options)
-        .arg("app-server")
-        .current_dir(dir)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .context("cannot start codex")?;
-    let mut to = server.stdin.take().expect("piped");
-    let from = BufReader::new(server.stdout.take().expect("piped"));
-    let (send, lines) = mpsc::channel();
-    std::thread::spawn(move || {
-        for line in from.lines().map_while(Result::ok) {
-            if send.send(line).is_err() {
-                break;
-            }
+    Server::start(dir, options, None)?.hooks(dir)
+}
+
+/// `codex app-server`, for questions about its settings.
+pub struct Server {
+    process: Child,
+    to: ChildStdin,
+    lines: mpsc::Receiver<String>,
+    asked: u32,
+}
+
+impl Server {
+    /// With another `CODEX_HOME` than ours, if one is given.
+    pub fn start(dir: &Path, options: &[&str], home: Option<&Path>) -> Result<Server> {
+        let mut command = Command::new("codex");
+        command.args(options).arg("app-server").current_dir(dir);
+        if let Some(home) = home {
+            command.env("CODEX_HOME", home);
         }
-    });
-    let until = Instant::now() + PATIENCE;
-    let mut ask = |id: u32, method: &str, params: Value| -> Result<Value> {
-        writeln!(to, "{}", json!({ "id": id, "method": method, "params": params }))?;
+        command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+        let mut process = command.spawn().context("cannot start codex")?;
+        let to = process.stdin.take().expect("piped");
+        let from = BufReader::new(process.stdout.take().expect("piped"));
+        let (send, lines) = mpsc::channel();
+        std::thread::spawn(move || {
+            for line in from.lines().map_while(Result::ok) {
+                if send.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        let mut server = Server { process, to, lines, asked: 0 };
+        let client = json!({ "name": "cfork", "version": env!("CARGO_PKG_VERSION") });
+        server.ask("initialize", json!({ "clientInfo": client }))?;
+        writeln!(server.to, "{}", json!({ "method": "initialized" }))?;
+        Ok(server)
+    }
+
+    pub fn ask(&mut self, method: &str, params: Value) -> Result<Value> {
+        self.asked += 1;
+        let id = self.asked;
+        writeln!(self.to, "{}", json!({ "id": id, "method": method, "params": params }))
+            .context("`codex app-server` is gone")?;
+        let until = Instant::now() + PATIENCE;
         loop {
             let left = until.saturating_duration_since(Instant::now());
-            let line = lines.recv_timeout(left).context("no answer from `codex app-server`")?;
+            let line =
+                self.lines.recv_timeout(left).context("no answer from `codex app-server`")?;
             let Ok(mut answer) = serde_json::from_str::<Value>(&line) else { continue };
             if answer["id"] == id && answer.get("method").is_none() {
                 if let Some(error) = answer.get("error") {
                     bail!("{}", error["message"].as_str().unwrap_or("Codex says no"));
                 }
-                if method == "initialize" {
-                    writeln!(to, "{}", json!({ "method": "initialized" }))?;
-                }
                 return Ok(answer["result"].take());
             }
         }
-    };
-    let mut all = || {
-        let client = json!({ "name": "cfork", "version": env!("CARGO_PKG_VERSION") });
-        ask(1, "initialize", json!({ "clientInfo": client }))?;
-        let mut list = ask(2, "hooks/list", json!({ "cwds": [dir] }))?;
+    }
+
+    pub fn hooks(&mut self, dir: &Path) -> Result<Found> {
+        let mut list = self.ask("hooks/list", json!({ "cwds": [dir] }))?;
         let Value::Array(hooks) = list["data"][0]["hooks"].take() else {
             bail!("this version of Codex doesn't list hooks as expected");
         };
-        let config = ask(3, "config/read", json!({ "cwd": dir, "includeLayers": true }));
+        let config = self.ask("config/read", json!({ "cwd": dir, "includeLayers": true }));
         let layers = config.map(|mut c| c["layers"].take()).unwrap_or_default();
         let untrusted = layers.as_array().is_some_and(|l| {
             l.iter().any(|l| l["name"]["type"] == "project" && l["disabledReason"].is_string())
         });
         Ok(Found { hooks, untrusted })
-    };
-    let found = all();
-    let _ = server.kill();
-    let _ = server.wait();
-    found
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+    }
 }

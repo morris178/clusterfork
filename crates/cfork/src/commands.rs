@@ -69,6 +69,9 @@ impl Core {
                     self.sync();
                     self.opening = init;
                 }
+                if args["trusted"] == true {
+                    self.silence = Default::default();
+                }
                 say("ok")
             }
             "status" => self.status(&me),
@@ -343,7 +346,8 @@ impl Core {
                 out.push_str(&format!("{m}\n"));
             }
         }
-        let warnings: Vec<_> = self.agents.values().filter_map(Agent::hook_warning).collect();
+        let warnings = self.agents.values().filter_map(Agent::hook_warning);
+        let warnings: Vec<_> = warnings.chain(self.silence.warning.clone()).collect();
         for warning in &warnings {
             out.push_str(&format!("{warning}\n"));
         }
@@ -831,6 +835,7 @@ impl Core {
             .map(|(p, _)| p)
             .collect();
         out.extend(self.agents.values().filter_map(Agent::hook_warning));
+        out.extend(self.silence.warning.clone());
         out.push(format!("ok    log: {} events, checksums good", merged.pos));
         match self.model.audit() {
             Ok(()) => out.push("ok    a replay gives the same files".into()),

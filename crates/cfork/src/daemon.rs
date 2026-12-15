@@ -164,6 +164,8 @@ pub fn run(repo: Repo, create: bool) -> Result<()> {
                     stop();
                 }
                 crate::titles::ask(&core);
+                crate::titles::find(&core);
+                crate::trust::listen(&core);
                 let mut core = lock(&core);
                 if let Err(e) = core.sweep() {
                     eprintln!("checking displaced files: {e:#}");
@@ -286,6 +288,7 @@ fn serve(core: &Shared, stream: UnixStream) -> Result<bool> {
     let sent = if stopping { Ok(()) } else { answer(&response) };
     if request.name == "hook" {
         crate::titles::ask(core);
+        crate::titles::find(core);
         // The client says how long it all took, its own start included.
         let mut took = String::new();
         stream.set_read_timeout(Some(Duration::from_millis(500)))?;

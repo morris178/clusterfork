@@ -69,9 +69,8 @@ pub struct Options {
 pub const CODEX_START: &str = "\
 Start Codex with `cfork codex`, and everything behind that goes to Codex: `cfork codex exec \"…\"`, \
 `cfork codex resume --last`. Codex runs a project's hooks only after a review, and this answers it \
-for Clusterfork's own hooks, for that run. If you start plain `codex`, trust the hooks that call \
-cfork at \"Hooks need review\", once; /hooks shows the list later. Without either, Codex agents get \
-no notes and their edits count as yours.";
+for Clusterfork's own hooks, for that run. For plain `codex` and T3 Code, run `cfork trust` once. Without either, Codex agents get no notes \
+and their edits count as yours.";
 
 /// Whether somebody here works with Codex.
 pub fn codex_in_use(repo: &Repo) -> bool {

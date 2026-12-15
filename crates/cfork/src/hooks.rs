@@ -53,6 +53,7 @@ impl Core {
                 if first {
                     self.want_title(&key, input["prompt"].as_str().unwrap_or_default());
                 }
+                self.want_thread(&key, input["prompt"].as_str().unwrap_or_default());
                 let hello = if first || retry { self.introduction(&key) } else { None };
                 let news = self.deliver(&key);
                 context(&event, [hello, news].into_iter().flatten().collect::<Vec<_>>())

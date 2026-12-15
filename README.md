@@ -36,7 +36,7 @@ install -D cfork-linux-*/cfork ~/.local/bin/cfork    # or wherever your PATH lea
 
 To build it, you need Linux, Git, a recent stable Rust and a C compiler. It isn't on crates.io. Nobody has tried it on macOS. On Windows itself it won't build. WSL 2 should do, but nobody has tried that either; keep the project in the Linux file system, not under `/mnt/c`.
 
-It works with Claude Code and Codex, also at the same table. Start Codex with `cfork codex`: it runs Clusterfork's hooks without asking you to review them, and nobody else's. With plain `codex` you trust them yourself, once, or its agents get no notes. [What else is different there](crates/cfork/README.md#codex). `cfork init --t3` is for T3 Code. `cfork init --mcp` offers tools for reading and editing to all other agents; they can also keep their own, but then Clusterfork only sees what ends up on disk. Sessions that were already running have to be restarted once.
+It works with Claude Code and Codex, also at the same table. Start Codex with `cfork codex`: it runs Clusterfork's hooks without asking you to review them, and nobody else's. For T3 Code and plain `codex`, run `cfork trust --folder` once, or its agents get no notes. [What else is different there](crates/cfork/README.md#codex). `cfork init --t3` is for T3 Code. `cfork init --mcp` offers tools for reading and editing to all other agents; they can also keep their own, but then Clusterfork only sees what ends up on disk. Sessions that were already running have to be restarted once.
 
 | | |
 |---|---|

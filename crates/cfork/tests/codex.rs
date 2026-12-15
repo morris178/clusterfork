@@ -101,10 +101,15 @@ fn apply(root: &Path, patch: &str) -> Result<(), String> {
 }
 
 impl<'a> Codex<'a> {
-    fn new(p: &'a Project, prompt: &str) -> Codex<'a> {
+    /// Nobody has heard of it yet.
+    fn bare(p: &'a Project) -> Codex<'a> {
         let n = COUNT.fetch_add(1, Ordering::Relaxed);
         let session = format!("{n:08x}-0000-7000-8000-{:012x}", std::process::id());
-        let me = Codex { p, session, sub: None };
+        Codex { p, session, sub: None }
+    }
+
+    fn new(p: &'a Project, prompt: &str) -> Codex<'a> {
+        let me = Codex::bare(p);
         me.hook("SessionStart", json!({ "source": "startup" }));
         me.prompt(prompt);
         me
@@ -434,6 +439,67 @@ fn an_idle_one_is_woken() {
     other.stop();
     claude.bash("cfork tell count-sheep three");
     assert!(said("t3").starts_with("thread send thread-7 [clusterfork] message"), "{}", said("t3"));
+}
+
+/// T3 Code runs all Codex threads in one process. Which one it is shows in what was typed there.
+#[test]
+fn its_thread_is_found_by_the_prompt() {
+    let p = Project::new(SRC);
+    let home = p.root.parent().unwrap().join("home");
+    let t3 = home.join("bin/t3");
+    let list = r#"[{"threadId":"old","status":"completed"},{"threadId":"other","status":"running"},
+        {"threadId":"mine","status":"running"},{"threadId":"twin","status":"running"}]"#;
+    let show = |text: &str| {
+        json!({ "thread": { "title": "Animal census" }, "messages": [
+            { "role": "user", "text": text }, { "role": "assistant", "text": "Count sheep" }] })
+    };
+    p.put("../home/list", list);
+    for (name, text) in [
+        ("old", "Count  goats"),
+        ("other", "Count hens"),
+        ("mine", "Count  goats"),
+        ("twin", "Count hens"),
+    ] {
+        p.put(&format!("../home/{name}"), &show(text).to_string());
+    }
+    let script = format!(
+        "#!/bin/sh\ncd {}\ncase \"$2\" in\nlist) cat list;;\nshow) cat \"$3\";;\n\
+         send) echo \"$3 $4\" >> sent;;\nesac\n",
+        home.display()
+    );
+    p.put("../home/bin/t3", &script);
+    std::fs::set_permissions(&t3, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let start = |text: &str| {
+        let codex = Codex::bare(&p);
+        let input = json!({ "session_id": codex.session, "cwd": p.root, "prompt": text,
+            "hook_event_name": "UserPromptSubmit" });
+        let mut child = p
+            .command(CFORK)
+            .args(["hook", "codex"])
+            .env("T3CODE_CLI_PATH", &t3)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(input.to_string().as_bytes()).unwrap();
+        assert!(child.wait().unwrap().success());
+        codex
+    };
+    let goats = start("[T3 Code]\n\nCount goats");
+    // Named after its thread, without a command of its own.
+    let named = || p.cfork(&["status"]).contains("animal-census");
+    wait_for(named, Duration::from_secs(20));
+    goats.stop();
+    let reply = p.cfork(&["tell", "animal-census", "well done"]);
+    assert!(reply.contains("as a new turn"), "{reply}");
+    let sent = || std::fs::read_to_string(home.join("sent")).unwrap_or_default();
+    wait_for(|| !sent().is_empty(), Duration::from_secs(20));
+    assert!(sent().starts_with("mine [clusterfork] message from"), "{}", sent());
+    // Two threads with the same prompt: better none than the wrong one.
+    let hens = start("Count hens");
+    std::thread::sleep(Duration::from_secs(1));
+    hens.stop();
+    assert!(p.cfork(&["tell", "count-hens", "hello"]).contains("is idle and will see it"));
 }
 
 #[test]

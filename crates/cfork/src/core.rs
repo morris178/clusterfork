@@ -58,6 +58,9 @@ pub struct Core {
     /// What running servers say of the app.
     pub apps: Apps,
     pub titles: Vec<crate::titles::Ask>,
+    /// T3 Code's threads to be found for agents that don't know theirs.
+    pub threads: Vec<crate::titles::Ask>,
+    pub silence: crate::trust::Silence,
     /// Landings that start when somebody else has landed.
     pub waiting: Vec<Waiting>,
     dirty_agents: BTreeSet<String>,
@@ -231,6 +234,8 @@ impl Core {
             issues: issues.unwrap_or_default(),
             apps: Apps::default(),
             titles: vec![],
+            threads: vec![],
+            silence: Default::default(),
             waiting: vec![],
             dirty_agents: BTreeSet::new(),
             dirty_knows: BTreeSet::new(),
@@ -496,6 +501,7 @@ impl Core {
         rest.sort_by_key(|f| f.now.is_some());
         for f in rest {
             let source = self.source(&f.path, f.now.as_ref().map(|n| &n.0[..]));
+            self.silence.heard |= source.how == "disk" || source.actor.author == UNATTRIBUTED;
             written.insert(f.path.clone());
             if let Err(e) = self.record(&source, &f) {
                 eprintln!("{}: {e:#}", f.path);

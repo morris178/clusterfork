@@ -62,6 +62,7 @@ Whole-folder Git commands by agents (`git stash`, `git reset --hard`, `git check
 |---|---|
 | `cfork init [--t3] [--codex\|--no-codex] [--mcp] [--remove]` | Set the repository up, or undo that. `--t3` makes T3 Code start threads in this folder instead of a worktree. |
 | `cfork codex […]` | Start [Codex](#codex) here, with Clusterfork's hooks and without their review |
+| `cfork trust [--folder] [--always] [--undo]` | Let Codex [run these hooks](#once-and-for-all-and-in-t3-code) without a review, for good |
 | `cfork status [--json]` | Branches, what they changed, open clashes |
 | `cfork why <file>:<line>` | Who wrote a line and with which task, and what was there before |
 | `cfork log [branch\|file] [-n N]` | What was recorded, newest first |
@@ -269,9 +270,34 @@ Codex runs a project's hooks only after you have reviewed them. `cfork codex` an
 - **The folder is another question**, and you answer it yourself, in Codex. Until you have, Codex ignores all hooks in it. `codex exec` doesn't ask, so `cfork codex` says it before the start.
 - Codex shows the warning "Running without the shared background server". That comes with options for a single run. Waking works all the same.
 
-The second way is for those who start plain `codex`: trust the hooks that call `cfork` at "Hooks need review", once per project. `/hooks` shows the list later. Codex asks again if the path of `cfork` changes. With neither of the two, Codex agents get no notes, and their edits count as yours.
+### Once and for all, and in T3 Code
 
-**T3 Code** starts Codex itself, once for all projects. Trusting the hooks once in plain `codex`, in the project's folder, is meant to count there too. The other possibility is "Launch arguments" in T3 Code's settings for Codex: `cfork init --t3` prints what to add. It can have only one `hooks.state`, so the entries of several projects go into the same braces. Here, too, the folder itself has to be trusted in Codex.
+T3 Code starts Codex itself, so there trust has to be saved. That also covers plain `codex`:
+
+```sh
+cfork trust             # Clusterfork's hooks in this project
+cfork trust --folder    # and the folder itself
+cfork trust --always    # and from now on cfork init does it for its hooks in every project
+cfork trust --undo      # take it back; cfork eject does that too
+```
+
+- **Hooks.** Codex's own app server writes into Codex's `config.toml` what `/hooks` would write, for exactly the hooks of `cfork init`. They are trusted from the next thread or session on; T3 Code needn't be restarted. If you use several Codex homes, set `CODEX_HOME` for the command.
+- **The folder.** Codex ignores all hooks in a folder it doesn't trust. Plain `codex` asks you about it. T3 Code's threads don't ask and don't say that anything is missing, unless your own `config.toml` sets a `sandbox_mode` that may write: then Codex trusts the folder when a thread starts. `--folder` also makes Codex follow the project's own `.codex/config.toml` and rules, so it is never included in `--always`.
+- **Whose word it is.** `--always` is noted in `~/.config/cfork/`, where no project can put it. An agent that runs `cfork trust` is refused and told to ask you.
+- **When something is missing**, `cfork init` and `cfork doctor` say so. `cfork status` does if files change that no agent has reported while a Codex is running.
+
+With plain `codex` you can also trust the hooks yourself, at "Hooks need review" or with `/hooks`. Without any of this, Codex agents get no notes, and their edits count as yours.
+
+What T3 Code's modes mean for Codex, as T3 Code's program has them:
+
+| Mode | Codex's sandbox | `status`, `why`, `tell`, `log`, `diff`, `yield` | `land`, `check`, `dev` and others |
+|---|---|---|---|
+| Approval required | Reads only | Run | Codex asks you |
+| Auto-accept edits | Writes in the project | Run | Codex asks you |
+| Auto | Writes in the project | Run | Codex's automatic review decides |
+| Full access | None | Run | Run |
+
+### Without a sandbox
 
 **`--yolo`** (`cfork codex --yolo`) turns off Codex's sandbox and its questions. Then `land`, `check` and `dev` run without asking you. It doesn't replace the trust in hooks: plain `codex exec --yolo` leaves out hooks you haven't reviewed, without a word. And nothing protects what Clusterfork doesn't record: files outside the project and files that Git ignores, such as `.env` or a database.
 
@@ -279,7 +305,7 @@ With the hooks running, Codex agents get the same notes, branches and commands a
 
 | | Claude Code | Codex |
 |---|---|---|
-| Start | `claude` | `cfork codex`, or `codex` after you have reviewed the hooks once per project |
+| Start | `claude` | `cfork codex`, or `codex` after `cfork trust` |
 | Notes during a turn | After each group of tool calls | After each shell command, patch or MCP call. A refused patch brings none; they come with the next call. |
 | An edit made from an old version | Merged after Claude Code has refused it | The patch is rewritten before it is applied. If you approve patches yourself, you see the rewritten one. One that fits no version the agent can have seen is refused by Codex as usual. |
 | What the agent has read | Known from its Read tool | Only guessed from what its shell commands printed. In doubt it counts as not read, so it may be told about a change it has seen, or asked to settle a clash that is none. |
@@ -287,10 +313,10 @@ With the hooks running, Codex agents get the same notes, branches and commands a
 | `cfork` commands | `status`, `why`, `tell`, `log`, `diff` and `yield` run without asking | The same six, by a rule, outside the sandbox. Others, such as `land`, `check` and `dev`, can't reach Clusterfork from inside the sandbox, so Codex has to ask you, unless it runs with `--yolo`. Where nobody can be asked, as in `codex exec`, they fail and say why. |
 | An agent whose branch is hidden | Goes on in a private copy | The same, but the copy is outside of what the sandbox lets it write to, so Codex asks you |
 | Waking an idle agent in a terminal | Not possible; it reads the message with your next prompt | Yes, through `codex queue`, after about ten seconds, while the session is open |
-| Waking an idle agent in T3 Code | Yes | Yes, once the agent has run any `cfork` command. Before that, nobody knows which thread it is. |
+| Waking an idle agent in T3 Code | Yes | Yes, a few seconds after its first prompt. Codex doesn't say which thread it is in, so Clusterfork asks T3 Code for the one where that prompt was typed. If two have the same, it takes the agent's first `cfork` command to tell. |
 | A long note at the end of a turn | No limit met so far | Codex shows at most 2500 tokens of it |
 
-Tried with codex-cli 0.177.4: `codex exec`, a terminal session, Claude Code and Codex in the same files, and Codex's app server started as T3 Code does it. T3 Code itself with Codex has not been tried.
+Tried with codex-cli 0.177.4: `codex exec`, a terminal session, Claude Code and Codex in the same files, and Codex's app server started as T3 Code does it. With saved trust, a thread's hooks run there, too. T3 Code itself with Codex has not been tried.
 
 ## Known limits
 
@@ -327,6 +353,7 @@ Found out with codex-cli 0.177.4:
 
 - `session_id` is the thread. Tool calls of subagents have the session of their parent, plus `agent_id` and `agent_type`.
 - The environment of hooks has no ID. That of shell commands has `CODEX_SESSION_ID`, the main session, and `CODEX_THREAD_ID`, which in a subagent is its own. In T3 Code all threads share one Codex process, so only commands have `T3CODE_THREAD_ID`.
+- `thread/start` trusts the folder for good if the thread may write from its start. A sandbox that comes with `turn/start`, as from T3 Code, does not have that effect.
 - `apply_patch` has the whole patch in `tool_input.command`, and the result is a text without the old contents. If the patch doesn't fit, nothing is written and there is no PostToolUse.
 - A patch written as a heredoc in the shell arrives as an `apply_patch` call of its own, and the shell command around it gets no PostToolUse.
 - `updatedInput` from PreToolUse needs `permissionDecision: "allow"`. That doesn't answer for the user: Codex still asks, with the new input.

@@ -1,10 +1,14 @@
 //! Names a branch after its thread in T3 Code. Asking for a title takes seconds and may get no
 //! answer, so it never happens while a hook waits.
+//!
+//! For Codex the thread has to be found first. T3 Code runs all its Codex threads in one process,
+//! whose hooks don't say which one they are from. But T3 Code knows the prompt.
 
-use crate::agents::Item;
+use crate::agents::{Harness, Item};
 use crate::core::Core;
 use crate::daemon;
 use crate::util;
+use serde_json::Value;
 use std::collections::BTreeSet;
 use std::io::Read;
 use std::process::{Command, Stdio};
@@ -31,6 +35,17 @@ impl Core {
         if a.sub.is_none() && !a.titled && a.thread.is_some() && a.t3.is_some() {
             let (key, prompt) = (key.into(), prompt.into());
             self.titles.push(Ask { key, prompt, since: util::now_ms(), tries: 0 });
+        }
+    }
+
+    /// To be called with every prompt, until the thread is known.
+    pub fn want_thread(&mut self, key: &str, prompt: &str) {
+        let Some(a) = self.agents.get(key) else { return };
+        let codex = a.harness == Harness::Codex && a.sub.is_none();
+        if codex && a.thread.is_none() && a.t3.is_some() && !prompt.trim().is_empty() {
+            let (key, prompt) = (key.into(), prompt.into());
+            self.threads.retain(|t| t.key != key);
+            self.threads.push(Ask { key, prompt, since: util::now_ms(), tries: 0 });
         }
     }
 
@@ -117,9 +132,74 @@ pub fn ask(core: &Arc<Mutex<Core>>) {
     }
 }
 
+/// Starts looking for the threads of agents that don't know theirs. Returns at once.
+pub fn find(core: &Arc<Mutex<Core>>) {
+    let mut guard = daemon::lock(core);
+    let now = util::now_ms();
+    let due = guard.threads.extract_if(.., |a| now >= a.since + TIMES[a.tries]).collect::<Vec<_>>();
+    for mut ask in due {
+        let Some(agent) = guard.agents.get(&ask.key).filter(|a| a.thread.is_none()) else {
+            continue;
+        };
+        let Some(t3) = agent.t3.clone() else { continue };
+        let root = guard.repo.root.display().to_string();
+        let others = guard.agents.values().filter_map(|a| a.thread.clone()).collect();
+        let core = core.clone();
+        std::thread::spawn(move || {
+            let found = thread_with(&t3, &root, &ask.prompt, &others);
+            let mut core = daemon::lock(&core);
+            let taken = |t: &String| core.agents.values().any(|a| a.thread.as_ref() == Some(t));
+            match found.filter(|t| !taken(t)) {
+                Some(thread) => {
+                    let Some(agent) = core.agents.get_mut(&ask.key) else { return };
+                    // One of its commands may have said it meanwhile.
+                    agent.thread.get_or_insert(thread);
+                    core.touch(&ask.key);
+                    core.want_title(&ask.key, &ask.prompt);
+                }
+                None => {
+                    ask.tries += 1;
+                    if ask.tries < TIMES.len() {
+                        core.threads.push(ask);
+                    }
+                }
+            }
+            core.save();
+        });
+    }
+}
+
+/// The one thread at work here whose user has just written this. If there are two, neither.
+fn thread_with(t3: &str, root: &str, prompt: &str, others: &BTreeSet<String>) -> Option<String> {
+    let list = ask_t3(t3, &["list", "--project", root, "--json"])?;
+    let list = list.as_array().or_else(|| list["threads"].as_array())?;
+    let at_work = list.iter().filter(|t| t["status"] != "completed" && t["archived"] != true);
+    let ids = at_work.filter_map(|t| t["threadId"].as_str()).filter(|t| !others.contains(*t));
+    let words = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ");
+    let prompt = words(prompt);
+    let mut same = ids.take(12).filter(|id| {
+        let shown = ask_t3(t3, &["show", id, "--messages", "20", "--json"]);
+        let Some(Value::Array(messages)) = shown.map(|mut s| s["messages"].take()) else {
+            return false;
+        };
+        // T3 Code may put something around what was typed.
+        let last = messages.iter().rfind(|m| m["role"] == "user").and_then(|m| m["text"].as_str());
+        last.map(words).is_some_and(|text| !text.is_empty() && prompt.contains(&text))
+    });
+    let first = same.next()?;
+    same.next().is_none().then(|| first.into())
+}
+
 fn title(t3: &str, thread: &str) -> Option<String> {
+    let answer = ask_t3(t3, &["show", thread, "--messages", "0", "--json"])?;
+    Some(answer["thread"]["title"].as_str()?.trim().to_string())
+}
+
+/// `t3 thread …`, with patience.
+fn ask_t3(t3: &str, args: &[&str]) -> Option<Value> {
     let mut child = Command::new(t3)
-        .args(["thread", "show", thread, "--messages", "0", "--json"])
+        .arg("thread")
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -140,8 +220,7 @@ fn title(t3: &str, thread: &str) -> Option<String> {
         std::thread::sleep(Duration::from_millis(20));
     }
     let text = reader.join().ok()?.ok()?;
-    let answer: serde_json::Value = serde_json::from_str(&text).ok()?;
-    Some(answer["thread"]["title"].as_str()?.trim().to_string())
+    serde_json::from_str(&text).ok()
 }
 
 /// What a thread is called before it has a title: nothing much, or the beginning of the prompt,

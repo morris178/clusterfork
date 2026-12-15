@@ -1,4 +1,4 @@
-"""Answers about hooks as `codex app-server` does (codex-cli 0.177.4), as far as launch.rs asks."""
+"""Answers about hooks as `codex app-server` does (codex-cli 0.177.4), as far as cfork asks."""
 
 import hashlib
 import json
@@ -16,10 +16,41 @@ def merge(a, b):
             a[k] = v
 
 
-home = os.path.expanduser("~/.codex")
-config = {}
-if os.path.exists(f"{home}/config.toml"):
-    config = tomllib.load(open(f"{home}/config.toml", "rb"))
+def toml(table, at=()):
+    """Enough for what the tests keep there."""
+    name = lambda k: k if re.fullmatch(r"[\w-]+", k) else json.dumps(k)
+    plain = {k: v for k, v in table.items() if not isinstance(v, dict)}
+    text = "".join(f"{name(k)} = {json.dumps(v)}\n" for k, v in plain.items())
+    if at and (plain or not table):
+        text = f"[{'.'.join(map(name, at))}]\n{text}"
+    tables = [(k, v) for k, v in table.items() if isinstance(v, dict)]
+    return text + "".join(toml(v, (*at, k)) for k, v in tables)
+
+
+def saved():
+    if not os.path.exists(file):
+        return {}
+    return tomllib.load(open(file, "rb"))
+
+
+def write(edit):
+    """One edit of `config/batchWrite`."""
+    config = saved()
+    path = [json.loads(p) if p[0] == '"' else p for p in re.findall(r'"(?:[^"\\]|\\.)*"|[^.]+', edit["keyPath"])]
+    at = config
+    for part in path[:-1]:
+        at = at.setdefault(part, {})
+    if edit["value"] is None:
+        at.pop(path[-1], None)
+    elif edit["mergeStrategy"] == "upsert" and isinstance(at.get(path[-1]), dict):
+        merge(at[path[-1]], edit["value"])
+    else:
+        at[path[-1]] = edit["value"]
+    open(file, "w").write(toml(config))
+
+
+home = os.environ.get("CODEX_HOME") or os.path.expanduser("~/.codex")
+file = f"{home}/config.toml"
 args = sys.argv[1:]
 flags = {}
 for i, arg in enumerate(args):
@@ -29,11 +60,16 @@ for i, arg in enumerate(args):
         for part in key.split(".")[:-1]:
             at = at.setdefault(part, {})
         at[key.split(".")[-1]] = tomllib.loads(f"x = {value}")["x"]
-merge(config, flags)
-state = config.get("hooks", {}).get("state", {})
+
+
+def settings():
+    config = saved()
+    merge(config, flags)
+    return config
 
 
 def listed(file, source):
+    state = settings().get("hooks", {}).get("state", {})
     if not os.path.exists(file):
         return
     for event, groups in json.load(open(file))["hooks"].items():
@@ -59,7 +95,7 @@ def listed(file, source):
 
 
 def trusted(cwd):
-    return config.get("projects", {}).get(cwd, {}).get("trust_level") == "trusted"
+    return settings().get("projects", {}).get(cwd, {}).get("trust_level") == "trusted"
 
 
 for line in sys.stdin:
@@ -74,7 +110,14 @@ for line in sys.stdin:
             hooks += listed(f"{cwd}/.codex/hooks.json", "project")
         result = {"data": [{"cwd": cwd, "hooks": hooks, "errors": [], "warnings": []}]}
     if ask["method"] == "config/read":
-        why = None if trusted(ask["params"]["cwd"]) else "not a trusted project"
-        result = {"layers": [{"name": {"type": "project"}, "disabledReason": why}]}
+        layers = [{"name": {"type": "user", "file": file}}]
+        if cwd := ask["params"].get("cwd"):
+            why = None if trusted(cwd) else "not a trusted project"
+            layers.insert(0, {"name": {"type": "project"}, "disabledReason": why})
+        result = {"config": settings(), "layers": layers}
+    if ask["method"] == "config/batchWrite":
+        for edit in ask["params"]["edits"]:
+            write(edit)
+        result = {"status": "ok", "filePath": file}
     print(json.dumps({"method": "some/notification", "params": {}}))
     print(json.dumps({"id": ask["id"], "result": result}), flush=True)

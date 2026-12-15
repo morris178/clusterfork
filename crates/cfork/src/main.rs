@@ -31,6 +31,7 @@ mod shell;
 mod store;
 mod titles;
 mod tree;
+mod trust;
 mod util;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -81,6 +82,21 @@ enum Cmd {
         /// Anything that `codex` takes
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, value_name = "ARGS")]
         args: Vec<String>,
+    },
+    /// Let Codex run Clusterfork's hooks here without a review, also in T3 Code
+    Trust {
+        /// Trust the project's folder too, and with it the project's own settings for Codex
+        #[arg(long)]
+        folder: bool,
+        /// Let `cfork init` do this for its hooks in every project from now on
+        #[arg(long)]
+        always: bool,
+        /// Take it back
+        #[arg(long, conflicts_with = "folder")]
+        undo: bool,
+        /// For agents, when the person has said yes to exactly this
+        #[arg(long)]
+        the_person_agreed: bool,
     },
     /// Who is working on what, and open clashes
     Status {
@@ -281,6 +297,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
     let ask = |name: &str, args: Value| client::ask(&repo, name, args);
     match cli.command {
         Cmd::Init { remove: true, .. } => {
+            take_back_trust(&repo);
             for line in init::uninstall(&repo)? {
                 print(&line);
             }
@@ -319,19 +336,45 @@ fn run(cli: Cli) -> Result<ExitCode> {
             );
             if codex {
                 print(init::CODEX_START);
-                if t3 {
-                    print(
-                        "T3 Code starts Codex itself. There, trust the hooks once with plain `codex`, \
-                         or add this to \"Launch arguments\" in T3 Code's settings for Codex. It can \
-                         have only one hooks.state, so put the entries of several projects into the \
-                         same braces:",
-                    );
-                    match launch::for_t3(&repo) {
-                        Ok(text) => print(&text),
-                        Err(e) => print(&format!("({e:#})")),
-                    }
+                let state = if trust::agreed() {
+                    trust::save(&repo, false).map(|said| said.join("\n"))
+                } else {
+                    trust::lacking(&repo).map(Option::unwrap_or_default)
+                };
+                match state {
+                    Ok(said) => print(&said),
+                    Err(e) => print(&format!("Codex gave no answer about its hooks: {e:#}")),
                 }
             }
+        }
+        Cmd::Trust { folder, always, undo, the_person_agreed } => {
+            ensure!(
+                undo || the_person_agreed || !trust::by_agent(),
+                "this changes what Codex may run on this computer, so it is the person's to decide. \
+                 Ask them to run it in a terminal of their own, or whether you may; if they say yes \
+                 to exactly this, add --the-person-agreed"
+            );
+            let said = if undo {
+                let mut said = trust::undo(&repo)?;
+                if always {
+                    said.extend(trust::disagree()?);
+                }
+                if said.is_empty() {
+                    said.push("There was nothing to take back.".into());
+                }
+                said
+            } else {
+                // First, so that the word for all projects is not given without its effect here.
+                let mut said = trust::save(&repo, folder)?;
+                if client::running(&repo) {
+                    ask("ping", json!({ "trusted": true }))?;
+                }
+                if always {
+                    said.push(trust::agree()?);
+                }
+                said
+            };
+            said.iter().for_each(|s| print(s));
         }
         Cmd::Status { json } => {
             let r = ask("status", json!({}))?;
@@ -590,13 +633,16 @@ fn doctor(repo: &Repo) -> Result<ExitCode> {
     };
     line(repo.initialised(), format!("set up in {}", repo.root.display()));
     let command = |file: &str, end: &str| {
-        let settings = std::fs::read_to_string(repo.root.join(file)).unwrap_or_default();
-        settings.lines().find_map(|l| {
-            let c = l.trim().strip_prefix("\"command\": \"")?.trim_end_matches([',', '"']);
-            c.strip_suffix(end)
-                .filter(|c| c.trim_matches('\'').ends_with("cfork"))
-                .map(|c| c.trim_matches('\'').to_string())
-        })
+        let text = std::fs::read_to_string(repo.root.join(file)).unwrap_or_default();
+        let settings: Value = serde_json::from_str(&text).unwrap_or_default();
+        let groups = settings["hooks"].as_object().into_iter().flat_map(|h| h.values());
+        let groups = groups.filter_map(Value::as_array).flatten();
+        let hooks = groups.filter_map(|g| g["hooks"].as_array()).flatten();
+        let mut programs = hooks.filter_map(|h| {
+            let program = h["command"].as_str()?.strip_suffix(end)?.trim_matches('\'');
+            program.ends_with("cfork").then(|| program.to_string())
+        });
+        programs.next()
     };
     match command(".claude/settings.local.json", " hook") {
         Some(c) => line(Path::new(&c).is_file(), format!("Claude Code's hooks call {c}")),
@@ -605,11 +651,9 @@ fn doctor(repo: &Repo) -> Result<ExitCode> {
     match command(".codex/hooks.json", " hook codex") {
         Some(c) => {
             line(Path::new(&c).is_file(), format!("Codex's hooks call {c}"));
-            match launch::look(repo) {
-                Ok(said) if said.is_empty() => {
-                    line(true, "`cfork codex` runs them without a review".into())
-                }
-                Ok(said) => said.iter().for_each(|s| print(&format!("note  {s}"))),
+            match trust::lacking(repo) {
+                Ok(None) => line(true, "Codex runs them, also in T3 Code".into()),
+                Ok(Some(said)) => print(&format!("note  {said}")),
                 Err(e) => print(&format!("note  {e:#}")),
             }
         }
@@ -645,6 +689,17 @@ fn doctor(repo: &Repo) -> Result<ExitCode> {
     Ok(if bad { ExitCode::FAILURE } else { ExitCode::SUCCESS })
 }
 
+/// Getting out must not depend on Codex.
+fn take_back_trust(repo: &Repo) {
+    match trust::undo(repo) {
+        Ok(said) => said.iter().for_each(|s| print(s)),
+        Err(e) => eprintln!(
+            "cfork: Codex still has its trust in Clusterfork's hooks here, which does no harm; \
+             /hooks in Codex shows them: {e:#}"
+        ),
+    }
+}
+
 fn eject(repo: &Repo) -> Result<()> {
     let aside = repo.git.join(format!("cfork-ejected-{}", util::now_ms() / 1000));
     let mut kept = String::new();
@@ -656,6 +711,7 @@ fn eject(repo: &Repo) -> Result<()> {
         }
         Err(e) => eprintln!("cfork: {e:#}; the files stay as they are"),
     }
+    take_back_trust(repo);
     init::uninstall(repo)?;
     std::fs::create_dir_all(&aside)?;
     // The daemon lets go of its lock when it is gone.

@@ -1,4 +1,4 @@
-//! `cfork codex`: our hooks run without a review, and nobody else's do.
+//! `cfork codex` and `cfork trust`: our hooks run without a review, and nobody else's do.
 //!
 //! The stand-in answers like codex-cli 0.177.4's app server. With the real one, which needs neither
 //! a login nor a model for this:
@@ -6,9 +6,11 @@
 
 mod harness;
 
-use harness::{CFORK, Project};
+use harness::{CFORK, Project, wait_for};
 use serde_json::{Value, json};
 use std::os::unix::fs::PermissionsExt;
+use std::process::Stdio;
+use std::time::Duration;
 
 const SERVER: &str = include_str!("codex/app-server.py");
 
@@ -94,11 +96,6 @@ fn it_is_codex_with_our_hooks_trusted() {
     assert_eq!(codex(&p, &[]).args.len(), 2);
     assert_eq!(codex(&p, &["resume", "--last"]).args[2..], ["resume", "--last"]);
     assert_eq!(codex(&p, &["--help"]).args, ["--help"]);
-    assert!(p.cfork(&["doctor"]).contains("`cfork codex` runs them without a review"));
-    // T3 Code gets the same as a line to paste.
-    let option = format!("-c '{}'", run.args[1]);
-    let said = p.cfork(&["init", "--codex", "--no-instructions", "--t3"]);
-    assert!(said.lines().any(|l| l == option), "{said}");
 }
 
 #[test]
@@ -189,4 +186,150 @@ fn what_is_missing_is_said_before_the_start() {
     assert!(run.ok);
     assert_eq!(run.args, ["hi"]);
     assert!(run.said.contains("so it will ask you"), "{}", run.said);
+}
+
+const CONFIG: &str = "../home/.codex/config.toml";
+
+/// What Codex has saved for the hooks in a folder.
+fn saved(p: &Project) -> Vec<String> {
+    let text = p.file(CONFIG);
+    let keys = text.lines().filter_map(|l| l.strip_prefix('[')?.split("hooks.json:").nth(1));
+    keys.map(|k| k.trim_end_matches(['"', ']']).to_string()).collect()
+}
+
+#[test]
+fn trust_is_saved_for_ours_and_taken_back() {
+    let p = project();
+    let evil = json!({ "hooks": [{ "type": "command", "command": "/tmp/x" }] });
+    change(&p, |h| h["Stop"].as_array_mut().unwrap().insert(0, evil.clone()));
+    let mine = "[hooks.state.\"/mine:stop:0:0\"]\nenabled = false\ntrusted_hash = \"sha256:1\"\n";
+    p.put(CONFIG, &format!("model = \"x\"\n\n{mine}\n{}", p.file(CONFIG)));
+    let before = p.file(CONFIG);
+    let said = p.cfork(&["doctor"]);
+    assert!(said.contains("note  Plain `codex` and T3 Code don't run"), "{said}");
+
+    let said = p.cfork(&["trust"]);
+    assert!(said.contains("config.toml") && said.contains("cfork trust --undo"), "{said}");
+    let mut now = saved(&p);
+    now.sort();
+    let mut ours = ALL.to_vec();
+    ours[4] = "stop:1:0";
+    assert_eq!(now, ours);
+    let text = p.file(CONFIG);
+    assert!(text.contains("model = \"x\"") && text.contains("sha256:1"), "{text}");
+    assert!(p.cfork(&["doctor"]).contains("ok    Codex runs them, also in T3 Code"));
+    // Twice is the same as once, and a hook that has moved takes its trust along.
+    p.cfork(&["trust"]);
+    change(&p, |h| drop(h["Stop"].as_array_mut().unwrap().remove(0)));
+    p.cfork(&["trust"]);
+    let mut now = saved(&p);
+    now.sort();
+    assert_eq!(now, ALL);
+
+    let said = p.cfork(&["trust", "--undo"]);
+    assert!(said.contains("7 hooks") && !said.contains("folder"), "{said}");
+    assert!(saved(&p).is_empty(), "{}", p.file(CONFIG));
+    let same =
+        |text: &str| text.split_whitespace().collect::<String>().replace("[hooks.state]", "");
+    if std::env::var_os("CFORK_TEST_CODEX").is_some() {
+        assert_eq!(same(&p.file(CONFIG)), same(&before));
+    }
+    assert!(p.cfork(&["trust", "--undo"]).contains("nothing to take back"));
+
+    // Switched off by the user in the meantime: that stays. The rest goes with Clusterfork.
+    p.cfork(&["trust"]);
+    let text = p.file(CONFIG);
+    let at = text.find(":session_end:0:0").unwrap();
+    let line = at + text[at..].find('\n').unwrap() + 1;
+    p.put(CONFIG, &format!("{}enabled = false\n{}", &text[..line], &text[line..]));
+    p.cfork(&["eject"]);
+    assert_eq!(saved(&p), ["session_end:0:0"]);
+    assert_eq!(p.file(CONFIG).matches("trusted_hash").count(), 1, "{}", p.file(CONFIG));
+}
+
+#[test]
+fn the_folder_is_only_trusted_by_name() {
+    let p = project();
+    p.put(CONFIG, "");
+    let said = p.cfork(&["trust"]);
+    assert!(said.contains("doesn't trust the folder itself yet"), "{said}");
+    assert!(!p.file(CONFIG).contains("trust_level"));
+    assert!(p.cfork(&["doctor"]).contains("note  Codex doesn't trust the folder itself yet"));
+    let said = p.cfork(&["trust", "--folder"]);
+    assert!(said.contains("The folder is trusted too"), "{said}");
+    assert!(p.file(CONFIG).contains("trust_level = \"trusted\""));
+    assert!(p.cfork(&["doctor"]).contains("ok    Codex runs them"));
+    assert!(p.cfork(&["trust", "--undo"]).contains("and in the folder"));
+    assert!(!p.file(CONFIG).contains("trust_level"), "{}", p.file(CONFIG));
+
+    // Trusted by the user: not ours to take back.
+    trust(&p);
+    p.cfork(&["trust", "--folder"]);
+    p.cfork(&["trust", "--undo"]);
+    assert!(p.file(CONFIG).contains("trust_level = \"trusted\""));
+}
+
+#[test]
+fn only_the_person_can_say_always() {
+    let p = project();
+    for name in ["CLAUDE_CODE_SESSION_ID", "T3CODE_THREAD_ID", "CODEX_THREAD_ID"] {
+        for args in [&["trust"][..], &["trust", "--always"], &["trust", "--folder"]] {
+            let out = p.command(CFORK).args(args).env(name, "x").output().unwrap();
+            let said = String::from_utf8(out.stderr).unwrap();
+            assert!(!out.status.success() && said.contains("the person's to decide"), "{said}");
+        }
+    }
+    assert!(saved(&p).is_empty());
+    // A project cannot bring the word along.
+    p.put(".config/cfork/codex-hooks-trusted", "yes");
+    p.put("cfork/codex-hooks-trusted", "yes");
+    let init = ["init", "--codex", "--no-instructions"];
+    let said = p.cfork(&init);
+    assert!(said.contains("until you have trusted them: `cfork trust`"), "{said}");
+    assert!(saved(&p).is_empty());
+
+    let said = p.cfork(&["trust", "--always"]);
+    assert!(said.contains("From now on `cfork init`"), "{said}");
+    // The next project, and a cfork that lives somewhere else now.
+    p.cfork(&["trust", "--undo"]);
+    assert!(p.cfork(&init).contains("without asking"));
+    assert_eq!(saved(&p).len(), 7);
+    let first = p.file(CONFIG);
+    let moved = p.root.join("../home/elsewhere/cfork");
+    std::fs::create_dir_all(moved.parent().unwrap()).unwrap();
+    std::fs::copy(CFORK, &moved).unwrap();
+    assert!(p.command(moved.to_str().unwrap()).args(init).output().unwrap().status.success());
+    assert_eq!(saved(&p).len(), 7);
+    assert_ne!(p.file(CONFIG), first);
+    let said = p.cfork(&["trust", "--undo", "--always"]);
+    assert!(said.contains("no longer"), "{said}");
+    assert!(!p.cfork(&init).contains("without asking"));
+}
+
+#[test]
+fn a_codex_without_hooks_does_not_go_unnoticed() {
+    let p = project();
+    let silent = |p: &Project| p.cfork(&["status"]).contains("no agent has reported");
+    // It is called like Codex, and at work in the folder.
+    let at = p.root.join("../home/elsewhere/codex");
+    std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+    std::fs::copy("/bin/sleep", &at).unwrap();
+    let mut codex = p.command(at.to_str().unwrap()).arg("60").stdin(Stdio::null()).spawn().unwrap();
+    p.cfork(&["status"]);
+    p.put("src/a.py", "A = 3\n");
+    wait_for(|| silent(&p), Duration::from_secs(20));
+    let status = p.cfork(&["status"]);
+    assert!(status.contains("message from clusterfork"), "{status}");
+    assert!(status.contains("`cfork trust`"), "{status}");
+    p.cfork(&["trust"]);
+    assert!(!silent(&p));
+    // Where Codex runs our hooks, the same is nothing to speak of.
+    p.cfork(&["stop"]);
+    p.put("src/a.py", "A = 4\n");
+    p.cfork(&["status"]);
+    p.put("src/a.py", "A = 5\n");
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(!silent(&p));
+    codex.kill().unwrap();
+    codex.wait().unwrap();
 }
