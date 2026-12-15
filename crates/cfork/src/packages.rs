@@ -306,7 +306,9 @@ fn prepare(
         cp.arg("--reflink=auto");
         #[cfg(target_os = "macos")]
         cp.arg("-c");
-        check_unless(cp.arg(from).arg(new.path().join("node_modules")), limit, off)?;
+        let to = new.path().join("node_modules");
+        check_unless(cp.arg(from).arg(&to), limit, off)?;
+        crate::core::drop_link_back(&to)?;
     }
     Ok(new)
 }

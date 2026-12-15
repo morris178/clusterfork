@@ -382,7 +382,10 @@ fn a_tree_to_test_has_its_own_modules() {
     let mut a = p.agent("First");
     a.write("src/new.py", "new = 1\n");
     // As Turbopack wants it: nothing in there leads out of the folder.
-    let real = "test ! -L node_modules && realpath node_modules/lib/index.js | grep -q \"^$PWD/\"";
+    // Somebody ran `ln -s` once too often. In the copy that would lead back to the original.
+    let link = p.root.join("node_modules");
+    std::os::unix::fs::symlink(&link, link.join("node_modules")).unwrap();
+    let real = "test ! -L node_modules && test ! -e node_modules/node_modules && realpath node_modules/lib/index.js | grep -q \"^$PWD/\"";
     let grep = |what: &str| format!("{real} && grep -q {what} node_modules/lib/index.js");
     p.cfork(&["check", "--", &format!("{} && echo 2 > node_modules/lib/index.js", grep("1"))]);
     assert_eq!(p.file("node_modules/lib/index.js"), "1\n", "nobody else's business");

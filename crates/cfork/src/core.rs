@@ -1969,6 +1969,16 @@ pub fn share_dependencies(repo: &Repo, dir: &std::path::Path) {
     }
 }
 
+/// `ln -s` run twice leaves a link to a `node_modules` in itself. There it is harmless, but in a
+/// copy it leads back to the original, and Node loads the same package twice.
+pub fn drop_link_back(modules: &std::path::Path) -> std::io::Result<()> {
+    let link = modules.join("node_modules");
+    if link.read_link().is_ok_and(|to| to.is_absolute()) {
+        std::fs::remove_file(link)?;
+    }
+    Ok(())
+}
+
 /// Gives a view's directory a `node_modules` of its own in place of the link. For Node the link
 /// is enough, but Turbopack refuses links that lead out of a project, and what a build or an
 /// install writes there is nobody else's business. Takes seconds, so not for a daemon to wait for.
@@ -1991,7 +2001,7 @@ pub fn own_modules(root: &std::path::Path, dir: &std::path::Path) -> Result<()> 
     let state = format!("{:?}", marks.iter().map(time).collect::<Vec<_>>());
     let is_copy = std::fs::symlink_metadata(&to).is_ok_and(|m| m.is_dir());
     if is_copy && std::fs::read_to_string(beside(".modules")).is_ok_and(|s| s == state) {
-        return Ok(());
+        return Ok(drop_link_back(&to)?);
     }
     let new = beside(".modules-new");
     let _ = std::fs::remove_dir_all(&new);
@@ -2002,6 +2012,7 @@ pub fn own_modules(root: &std::path::Path, dir: &std::path::Path) -> Result<()> 
         let _ = std::fs::remove_dir_all(&new);
         anyhow::bail!("{}", String::from_utf8_lossy(&copied.stderr).trim());
     }
+    drop_link_back(&new)?;
     if is_copy {
         std::fs::remove_dir_all(&to)?;
     } else if std::fs::symlink_metadata(&to).is_ok() {
