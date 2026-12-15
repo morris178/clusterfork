@@ -455,7 +455,12 @@ fn first_error(text: &str) -> &str {
         (line.starts_with("error") || line.contains(": error") || line.contains(": fatal error"))
             .then_some(from)
     });
-    let text = text[found.unwrap_or(0)..].trim();
+    let mut text = text[found.unwrap_or(0)..].trim();
+    // Go names the package first.
+    while let Some((_, rest)) = text.split_once('\n').filter(|_| text.starts_with("# ")) {
+        text = rest.trim();
+    }
+    let text = text.split("\nFor more information about this error").next().unwrap_or(text).trim();
     &text[..text.floor_char_boundary(1024)]
 }
 
@@ -1014,6 +1019,8 @@ struct LastGood {
     installing: Names,
     /// Branches whose agents were told that their work is held.
     told: Names,
+    /// Why a branch is held, as it was printed. It is tried again with every change of others.
+    said: BTreeMap<String, String>,
     gate: Gate,
     // Used for blame when the accepted set is different from merged.
     projected: Option<Engine>,
@@ -1061,7 +1068,8 @@ impl LastGood {
         let pos = history.log.len() as Id;
         history.log.extend(tail.into_iter().rev());
         let (waiting, installing, told) = (Names::new(), Names::new(), Names::new());
-        let mut good = Self { gate, history, accepted, projected, waiting, installing, told };
+        let said = BTreeMap::new();
+        let mut good = Self { gate, history, accepted, projected, waiting, installing, told, said };
         good.advance(repo, &strict, pos)?;
         Ok((good, strict))
     }
@@ -1129,7 +1137,9 @@ impl LastGood {
                     w.trim_start_matches(|c: char| c.is_ascii_digit()).trim()
                 });
                 let why = if why.is_empty() { "the check fails" } else { why };
-                eprintln!("cfork dev: last-good held {b}: {why}");
+                if self.said.insert(b.clone(), why.into()).is_none_or(|said| said != why) {
+                    eprintln!("cfork dev: last-good held {b}: {why}");
+                }
                 if fine {
                     self.withdraw(repo, &b, &format!("last-good holds {b} only for {others} now"));
                 } else {
@@ -1187,6 +1197,7 @@ impl LastGood {
                 self.waiting.insert(b.clone());
                 history.held.insert(b.clone(), delayed);
             }
+            self.said.remove(&b);
             self.withdraw(repo, &b, "last-good has your work again");
             if !paths.is_empty() {
                 passed.extend(authors);
@@ -1207,6 +1218,7 @@ impl LastGood {
                     self.withdraw(repo, &b, "last-good has your work again");
                 }
                 self.waiting.clear();
+                self.said.clear();
                 self.accepted = strict.clone();
                 self.projected = None;
             }

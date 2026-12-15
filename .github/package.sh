@@ -9,7 +9,9 @@ target=$1 name=$2 to=$3
 cd "$(dirname "$0")/.."
 export CARGO_PROFILE_RELEASE_STRIP=symbols
 
-cargo test --release --locked --target "$target"
+# As a release build the engine's tests try far more cases, which takes too long here.
+cargo test --locked --target "$target" -p cfork-core
+cargo test --release --locked --target "$target" -p cfork
 cargo build --release --locked --target "$target" -p cfork
 cfork=$PWD/target/$target/release/cfork
 

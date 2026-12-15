@@ -193,8 +193,11 @@ fn one_breaks_it(p: &Project, good: &Good, file: &str, old: &str, bad: &str, sig
     let told = a.read("notes.txt");
     assert!(told.contains("last-good held first") && told.contains(&place), "{told}");
     assert!(told.contains(sign) && !told.contains("candidate"), "{told}");
+    assert!(!told.contains("held first: #") && !told.contains("For more information"), "{told}");
     assert!(!told.contains("held first: 01") && !told.contains("exit status"), "{told}");
     assert!(!b.read("notes.txt").contains("held"));
+    // Tried again with the other one's change, but said once.
+    assert_eq!(good.said().matches("held first").count(), 1, "{}", good.said());
     let mut told = a.edit(file, bad, &format!("{old} "));
     good.expect(file, &format!("{old} "));
     told.push_str(&a.read("notes.txt"));
