@@ -104,12 +104,20 @@ fn definition(line: &[u8]) -> Option<&str> {
     if text.starts_with(['#', '/', '*']) && !text.starts_with("#define") {
         return None;
     }
+    // A method in Go: "func (c *Cart) Total() int".
+    let method = text.strip_prefix("func (").and_then(|t| t.split_once(')'));
+    if let Some((_, rest)) = method {
+        return words(rest).next().filter(|w| w.len() > 2);
+    }
+    let exported = text.starts_with("export ");
     let mut words = words(text);
     for _ in 0..5 {
         let word = words.next()?;
         // "let" and "const" count only at the top level; inside a function they are nobody
         // else's business.
-        let local = matches!(word, "let" | "var" | "val" | "const") && line.starts_with(b" ");
+        let local = matches!(word, "let" | "var" | "val" | "const")
+            && line.first().is_some_and(|c| matches!(c, b' ' | b'\t'))
+            && !exported;
         if BEFORE.contains(&word) && !local {
             return words.find(|w| *w != "mut").filter(|w| w.len() > 2);
         }
@@ -153,6 +161,11 @@ mod tests {
         assert_eq!(d("export const PRICES = {").as_deref(), Some("PRICES"));
         assert_eq!(d("export default function Cart() {").as_deref(), Some("Cart"));
         assert_eq!(d("    let total = 1;"), None);
+        assert_eq!(d("\tconst total = 1;"), None);
+        assert_eq!(d("\tvar total int"), None);
+        assert_eq!(d("\texport let total = 1;").as_deref(), Some("total"));
+        assert_eq!(d("func (cart *Cart) Total() int {").as_deref(), Some("Total"));
+        assert_eq!(d("func Total(cart *Cart) int {").as_deref(), Some("Total"));
         assert_eq!(d("    return total(items)"), None);
         assert_eq!(d("// function of time"), None);
     }
