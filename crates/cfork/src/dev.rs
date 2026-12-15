@@ -364,7 +364,7 @@ pub fn note(core: &mut Core, args: &Value) -> Result<()> {
 
 // ---- directories and child lifetimes ----
 
-static STOP: AtomicBool = AtomicBool::new(false);
+pub static STOP: AtomicBool = AtomicBool::new(false);
 
 /// A command and what it started. Known by number only, as it can come from an earlier program.
 struct Group {
@@ -2132,6 +2132,7 @@ pub fn run(repo: &Repo, here: &Path, args: Args) -> Result<ExitCode> {
             (root, running, live, h.troubles, h.native)
         }
         None => {
+            builds::sweep(repo);
             let (root, mut lock) = Root::new(repo, &home, &format!("{view}@{me}"), own, builds)?;
             let live = Live::start(repo, &root, &args, first, None, builds)?;
             let socket = TcpListener::bind(("127.0.0.1", args.port.unwrap_or(0)))?;

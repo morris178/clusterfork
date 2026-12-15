@@ -231,6 +231,24 @@ fn servers(repo: &Repo) -> Result<(Vec<PathBuf>, bool)> {
     Ok((left, runs))
 }
 
+/// Takes away what servers left that were killed, so that it does not pile up. Nobody waits for that.
+pub fn sweep(repo: &Repo) {
+    // One that starts at this moment may not hold its lock yet.
+    let old = |dir: &PathBuf| {
+        let time = dir.join("server").metadata().and_then(|m| m.modified());
+        time.is_ok_and(|t| t.elapsed().is_ok_and(|t| t > Duration::from_secs(60)))
+    };
+    let left = servers(repo).map(|s| s.0).unwrap_or_default();
+    let left: Vec<_> = left.into_iter().filter(old).collect();
+    std::thread::spawn(move || {
+        for dir in left {
+            if let Err(e) = remove(&dir) {
+                eprintln!("cfork dev: removing {}, left by an earlier run: {e:#}", dir.display());
+            }
+        }
+    });
+}
+
 /// A line for `cfork doctor`.
 pub fn describe(repo: &Repo) -> Result<String> {
     let slots: Vec<u64> = all(repo)?.iter().map(|s| size(s)).filter(|s| *s > 64 << 10).collect();

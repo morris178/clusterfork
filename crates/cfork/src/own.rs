@@ -1,14 +1,17 @@
 //! Ignored files in a served directory, such as `.env` and a database: always copies, so that a
 //! server never writes to the project's. With `--own` a copy is kept for the next run.
 
+use crate::dev::STOP;
 use crate::ignores::Ignores;
 use crate::repo::Repo;
+use crate::util;
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OpenFlags, backup::Backup, config::DbConfig};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{ErrorKind, Read};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 /// Dependencies and build caches, which every server makes for itself.
@@ -139,13 +142,41 @@ pub fn clear(repo: &Repo, app: &Path, own: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// Copies the project's ignored files to a new served directory, but for the server's own.
+/// How much of that a server gets unasked. More would keep it from starting for minutes and fill
+/// the disk: one project had 70 GB of recorded data.
+const MOST_FILES: usize = 20_000;
+const MOST_BYTES: u64 = 2 << 30;
+
+/// Which directories are too much, if the small ones go first. Where files can be cloned their
+/// size does not matter.
+fn too_much(dirs: &BTreeMap<String, (usize, u64)>, clones: bool) -> BTreeSet<String> {
+    let mut sorted: Vec<_> = dirs.iter().collect();
+    sorted.sort_by_key(|(_, (files, bytes))| (if clones { 0 } else { *bytes }, *files));
+    let (mut all_files, mut all_bytes) = (0, 0);
+    let mut left = BTreeSet::new();
+    for (dir, (files, bytes)) in sorted {
+        let much = all_files + files > MOST_FILES || !clones && all_bytes + bytes > MOST_BYTES;
+        // What lies at the top is settings, mostly.
+        if much && !dir.is_empty() {
+            left.insert(dir.clone());
+        } else {
+            (all_files, all_bytes) = (all_files + files, all_bytes + bytes);
+        }
+    }
+    left
+}
+
+/// Copies the project's ignored files to a new served directory, but for the server's own. What is
+/// too much is left out and named.
 /// Returns the `.env` files among them. Where programs are built, what the person has built stays out,
 /// and a file that is there already keeps its time, or `make` would go by the wrong ones.
 pub fn ignored(repo: &Repo, app: &Path, own: &[String], builds: bool) -> Result<Vec<String>> {
     let mut settings = vec![];
     let mut rules = Ignores::new(&repo.root, &repo.git);
     let tracked = repo.tracked()?;
+    let mut found = vec![];
+    let mut dirs = BTreeMap::<String, (usize, u64)>::new();
+    let group = |parent: &Path| parent.iter().take(2).collect::<PathBuf>().display().to_string();
     let mut todo = vec![PathBuf::new()];
     while let Some(parent) = todo.pop() {
         for entry in fs::read_dir(repo.root.join(&parent))? {
@@ -170,15 +201,52 @@ pub fn ignored(repo: &Repo, app: &Path, own: &[String], builds: bool) -> Result<
                 if builds && is_built(&entry.path()) {
                     continue;
                 }
-                let (from, to) = (entry.path(), app.join(&path));
-                fs::create_dir_all(app.join(&parent))?;
-                if !builds || !same(&from, &to) {
-                    copy(&from, &to)?;
-                }
-                if name.to_string_lossy().starts_with(".env") {
-                    settings.push(s.into());
-                }
+                let sum = dirs.entry(group(&parent)).or_default();
+                // Gone since it was listed, or it has a size.
+                let Ok(size) = entry.metadata().map(|m| m.len()) else { continue };
+                *sum = (sum.0 + 1, sum.1 + size);
+                found.push(path);
             }
+        }
+    }
+    let sample = found.iter().map(|p| repo.root.join(p));
+    let sample = sample.take(1000).find(|p| p.metadata().is_ok_and(|m| m.len() >= 4096));
+    let clones = cfg!(target_os = "macos")
+        || sample.is_some_and(|from| {
+            let to = app.join(".cfork-clone");
+            let done = clone(&from, &to);
+            let _ = fs::remove_file(to);
+            done
+        });
+    let left = too_much(&dirs, clones);
+    if !left.is_empty() {
+        let name = |d: &String| {
+            let (files, bytes) = dirs[d];
+            format!("{d} ({}, {})", util::plural(files, "file"), util::bytes(bytes))
+        };
+        let names: Vec<_> = left.iter().take(12).map(name).collect();
+        let more = left.len() - names.len();
+        let more = if more > 0 { format!(" and {more} more") } else { String::new() };
+        eprintln!(
+            "cfork dev: the server gets no copy of these ignored directories, as they are too \
+             big for that: {}{more}. If it needs one: --own {}",
+            names.join(", "),
+            left.first().expect("not empty")
+        );
+    }
+    for path in found {
+        let parent = path.parent().unwrap_or(Path::new(""));
+        if left.contains(&group(parent)) {
+            continue;
+        }
+        ensure!(!STOP.load(Ordering::Relaxed), "interrupted");
+        let (from, to) = (repo.root.join(&path), app.join(&path));
+        fs::create_dir_all(app.join(parent))?;
+        if !builds || !same(&from, &to) {
+            copy(&from, &to)?;
+        }
+        if path.file_name().is_some_and(|n| n.to_string_lossy().starts_with(".env")) {
+            settings.extend(path.to_str().map(String::from));
         }
     }
     Ok(settings)
@@ -219,6 +287,7 @@ pub fn give(repo: &Repo, app: &Path, own: &[String], fresh: bool) -> Result<()> 
         if from.is_dir() {
             fs::create_dir(&new)?;
             walk(&from, &mut |p, kind| {
+                ensure!(!STOP.load(Ordering::Relaxed), "interrupted");
                 let (a, b) = (from.join(p), new.join(p));
                 let name = format!("{path}/{}", p.display());
                 if kind.is_dir() {
@@ -291,11 +360,32 @@ fn copy(from: &Path, to: &Path) -> Result<()> {
             }
         }
     }
+    if clone(from, to) {
+        return Ok(());
+    }
     match fs::copy(from, to) {
         // Gone since it was listed.
         Err(e) if e.kind() == ErrorKind::NotFound && !from.exists() => Ok(()),
         done => done.map(|_| ()).with_context(|| format!("copying {name}")),
     }
+}
+
+/// A copy that shares its blocks with the original until one of them changes: no time, no space.
+#[cfg(target_os = "linux")]
+fn clone(from: &Path, to: &Path) -> bool {
+    let done = || -> Result<()> {
+        let source = fs::File::open(from)?;
+        let new = fs::File::create(to)?;
+        rustix::fs::ioctl_ficlone(&new, &source)?;
+        Ok(new.set_permissions(source.metadata()?.permissions())?)
+    };
+    done().is_ok()
+}
+
+/// `fs::copy` does that by itself.
+#[cfg(not(target_os = "linux"))]
+fn clone(_: &Path, _: &Path) -> bool {
+    false
 }
 
 fn is_sqlite(path: &Path) -> bool {
@@ -324,6 +414,17 @@ fn copy_database(from: &Path, to: &Path) -> Result<()> {
     let source = Connection::open_with_flags(from, flags)?;
     source.busy_timeout(Duration::from_secs(5))?;
     source.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
+    // While this reads, nobody writes to the file itself, or with a log all that is written to it
+    // stays in the log, too. So both can be cloned one after the other, however big they are.
+    source.execute_batch("BEGIN")?;
+    source.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(()))?;
+    let with = |p: &Path| PathBuf::from(format!("{}-wal", p.display()));
+    if clone(from, to) && (!wal || clone(&with(from), &with(to))) {
+        return Ok(());
+    }
+    source.execute_batch("COMMIT")?;
+    remove(to)?;
+    remove(&with(to))?;
     let mut copy = Connection::open(to)?;
     Backup::new(&source, &mut copy)?.run_to_completion(1000, Duration::from_millis(1), None)?;
     copy.close().map_err(|(_, e)| e)?;
@@ -401,6 +502,75 @@ fn names(repo: &Repo, rules: &mut Ignores, text: &str) -> BTreeSet<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct End<'a>(&'a std::sync::atomic::AtomicBool);
+
+    impl Drop for End<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// On a file system with clones this tries those, elsewhere SQLite's own copy.
+    #[test]
+    fn a_database_comes_out_whole_while_somebody_writes() {
+        for mode in ["WAL", "DELETE"] {
+            // Not in /tmp, which is often in memory and has no clones.
+            let dir = std::env::current_exe().unwrap();
+            let dir = tempfile::tempdir_in(dir.parent().unwrap()).unwrap();
+            let from = dir.path().join("a.db");
+            let mut db = Connection::open(&from).unwrap();
+            db.query_row(&format!("PRAGMA journal_mode={mode}"), [], |_| Ok(())).unwrap();
+            db.busy_timeout(Duration::from_secs(5)).unwrap();
+            db.execute_batch("CREATE TABLE a(x, pad); CREATE TABLE b(x, pad);").unwrap();
+            db.pragma_update(None, "wal_autocheckpoint", 20).unwrap();
+            let stop = std::sync::atomic::AtomicBool::new(false);
+            std::thread::scope(|s| {
+                let stop = &stop;
+                s.spawn(move || {
+                    let mut n = 0;
+                    while !stop.load(Ordering::Relaxed) {
+                        n += 1;
+                        let t = db.transaction().unwrap();
+                        for table in ["a", "b"] {
+                            let sql = format!("INSERT INTO {table} VALUES(?, zeroblob(3000))");
+                            t.execute(&sql, [n]).unwrap();
+                        }
+                        t.commit().unwrap();
+                        std::thread::sleep(Duration::from_millis(4));
+                    }
+                });
+                // Also if something fails here, or the thread goes on for ever.
+                let _end = End(stop);
+                for i in 0..40 {
+                    let to = dir.path().join(format!("copy{i}.db"));
+                    copy_database(&from, &to).unwrap();
+                    let copy = Connection::open(&to).unwrap();
+                    let text =
+                        |sql: &str| copy.query_row(sql, [], |r| r.get::<_, String>(0)).unwrap();
+                    assert_eq!(text("PRAGMA integrity_check"), "ok", "{mode} {i}");
+                    let of = |t: &str| {
+                        text(&format!("SELECT count(*) || ' ' || ifnull(max(x), 0) FROM {t}"))
+                    };
+                    assert_eq!(of("a"), of("b"), "{mode} {i}: half a transaction");
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn what_is_too_much_to_copy() {
+        let dirs = |all: &[(&str, usize, u64)]| {
+            all.iter().map(|(d, files, bytes)| (d.to_string(), (*files, *bytes))).collect()
+        };
+        let names = |left: BTreeSet<String>| left.into_iter().collect::<Vec<_>>().join(" ");
+        let all = dirs(&[("", 3, 900), ("data/db", 2, 1 << 30), ("data/rec", 9, 30 << 30)]);
+        assert_eq!(names(too_much(&all, false)), "data/rec");
+        assert_eq!(names(too_much(&all, true)), "");
+        let all = dirs(&[("", 3, 900), ("a/b", 15_000, 900), ("a/c", 90_000, 800), ("d", 9, 1)]);
+        assert_eq!(names(too_much(&all, true)), "a/c");
+        assert_eq!(names(too_much(&dirs(&[("", 3, 9 << 30)]), false)), "");
+    }
 
     #[test]
     fn only_the_own_path_is_redirected() {
