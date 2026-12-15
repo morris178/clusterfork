@@ -448,12 +448,20 @@ pub fn check_unless(cmd: &mut Command, limit: Duration, off: &AtomicBool) -> Res
 
 /// The beginning of what a check said, or of its first error: compilers may say a lot before.
 fn first_error(text: &str) -> &str {
+    // A linker names what is missing before it says that this is an error.
+    const SIGNS: [&str; 6] = [
+        ": error",
+        ": fatal error",
+        "undefined reference to",
+        "multiple definition of",
+        "Undefined symbols",
+        "duplicate symbol",
+    ];
     let mut at = 0;
     let found = text.split_inclusive('\n').find_map(|line| {
         let from = at;
         at += line.len();
-        (line.starts_with("error") || line.contains(": error") || line.contains(": fatal error"))
-            .then_some(from)
+        (line.starts_with("error") || SIGNS.iter().any(|s| line.contains(s))).then_some(from)
     });
     let mut text = text[found.unwrap_or(0)..].trim();
     // Go names the package first.
@@ -2179,5 +2187,26 @@ pub fn run(repo: &Repo, here: &Path, args: Args) -> Result<ExitCode> {
                 Message::End(e) => bail!("{e}"),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::first_error;
+
+    #[test]
+    fn the_first_error_is_what_counts() {
+        let linker = "main.c: In function 'main':\nmain.c:2:9: warning: implicit declaration of \
+                      function 'utile'\n/usr/bin/ld: /tmp/a.o: in function `main':\nmain.c:(.text\
+                      +0xe): undefined reference to `utile'\ncollect2: error: ld returned 1\n";
+        assert!(first_error(linker).starts_with("main.c:(.text+0xe): undefined reference"));
+        let rust = "warning: unused\n --> a.rs:1:1\n\nerror[E0308]: mismatched types\n --> a.rs:2:2\n\n\
+                    For more information about this error, try `rustc --explain E0308`.\n";
+        assert_eq!(first_error(rust), "error[E0308]: mismatched types\n --> a.rs:2:2");
+        assert_eq!(
+            first_error("# example.com/app\n./a.go:1:2: undefined: x\n"),
+            "./a.go:1:2: undefined: x"
+        );
+        assert_eq!(first_error("no sign of anything\n"), "no sign of anything");
     }
 }

@@ -213,7 +213,7 @@ Measured with Clusterfork's own tests, `cargo test --no-run` on a 6-core desktop
 
 ### What goes into the directory
 
-Clusterfork creates temporary directories under the project's cache in `$XDG_CACHE_HOME/cfork` (normally `~/.cache/cfork`). Edit the original project. Tracked files in the preview are read-only. Clusterfork also watches for tools replacing them by rename and restores them with a warning. This protects against accidental writes by development tools. Run only trusted commands. Ctrl-C or a normal exit stops the command group and removes the directories. The command's output goes to the terminal.
+Clusterfork creates its directories under the project's cache in `$XDG_CACHE_HOME/cfork` (normally `~/.cache/cfork`). Edit the original project. Tracked files in the preview are read-only, except where programs are built. Clusterfork also watches for tools replacing them by rename and restores them with a warning. This protects against accidental writes by development tools. Run only trusted commands. Ctrl-C or a normal exit stops the command group and removes the directories, but for [kept builds](#kept-builds) and `--own` data. The command's output goes to the terminal.
 
 Ignored regular files such as `.env` and a local database are copied at startup so the server and checks can write privately. Changes to these copies are discarded, except for `--own` paths. Restart to pick up changed inputs. Symlinks, nested repositories, `.claude`, virtual environments and common build caches are skipped.
 
