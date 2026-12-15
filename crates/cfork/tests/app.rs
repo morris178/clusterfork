@@ -285,12 +285,13 @@ fn the_daemon_outlives_the_scope_of_whoever_started_it() {
         ("DBUS_SESSION_BUS_ADDRESS", var("DBUS_SESSION_BUS_ADDRESS")),
         ("XDG_RUNTIME_DIR", var("XDG_RUNTIME_DIR")),
     ];
-    let systemctl = |args: &[&str]| {
-        let out = Command::new("systemctl").arg("--user").args(args).output();
+    let works = |program: &str, args: &[&str]| {
+        let out = Command::new(program).arg("--user").args(args).output();
         out.is_ok_and(|o| o.status.success())
     };
-    if !systemctl(&["list-units"]) {
-        return eprintln!("no systemd for this user; not tested");
+    // A CI job runs in a system service, and from there nothing can move into a user's scope.
+    if !works("systemd-run", &["--scope", "--quiet", "--collect", "true"]) {
+        return eprintln!("no systemd scopes for this user; not tested");
     }
     let p = Project::new(&[("a", "base")]);
     p.cfork(&["stop"]);
@@ -307,7 +308,7 @@ fn the_daemon_outlives_the_scope_of_whoever_started_it() {
     let pid = p.pid();
     let cgroup = || std::fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap_or_default();
     wait_for(|| cgroup().contains(&format!("cfork-{pid}.scope")), LONG);
-    assert!(systemctl(&["stop", &scope]));
+    assert!(works("systemctl", &["stop", &scope]));
     session.wait().unwrap();
     assert!(cgroup().contains("cfork-"), "still running");
     let stop = p.command(env!("CARGO_BIN_EXE_cfork")).envs(bus).arg("stop").status();

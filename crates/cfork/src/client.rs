@@ -116,11 +116,21 @@ pub fn follow(repo: &Repo, args: Value, mut each: impl FnMut(&str) -> Result<()>
 
 // Even connect can block when a stopped daemon has a full listen queue.
 fn dial(repo: &Repo) -> std::io::Result<UnixStream> {
-    use rustix::net::{
-        AddressFamily, SocketAddrUnix, SocketFlags, SocketType, connect, socket_with,
+    use rustix::net::{AddressFamily, SocketAddrUnix, SocketType, connect};
+    #[cfg(not(target_vendor = "apple"))]
+    let fd = {
+        use rustix::net::{SocketFlags, socket_with};
+        let flags = SocketFlags::CLOEXEC | SocketFlags::NONBLOCK;
+        socket_with(AddressFamily::UNIX, SocketType::STREAM, flags, None)?
     };
-    let flags = SocketFlags::CLOEXEC | SocketFlags::NONBLOCK;
-    let fd = socket_with(AddressFamily::UNIX, SocketType::STREAM, flags, None)?;
+    // There, a socket gets its flags one by one.
+    #[cfg(target_vendor = "apple")]
+    let fd = {
+        let fd = rustix::net::socket(AddressFamily::UNIX, SocketType::STREAM, None)?;
+        rustix::io::fcntl_setfd(&fd, rustix::io::FdFlags::CLOEXEC)?;
+        rustix::io::ioctl_fionbio(&fd, true)?;
+        fd
+    };
     connect(&fd, &SocketAddrUnix::new(repo.socket())?)?;
     let stream = UnixStream::from(fd);
     stream.set_nonblocking(false)?;
