@@ -29,7 +29,7 @@ install -D cfork-linux-*/cfork ~/.local/bin/cfork    # or wherever your PATH lea
 Or build it yourself, with a recent stable Rust and a C compiler:
 
 ```sh
-cargo install --git https://github.com/morris178/clusterfork cfork
+cargo install cfork
 ```
 
 Then set the table:

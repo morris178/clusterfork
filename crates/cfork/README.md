@@ -7,7 +7,7 @@ Why it is built this way is in [`docs/spec.md`](../../docs/spec.md).
 ## Getting started
 
 ```sh
-cargo install --path crates/cfork   # in a clone; without one, see the README in the root
+cargo install cfork   # or a ready-made download, see the README in the root
 
 cd my-project        # a Git repository, with or without commits
 cfork init           # add --t3 if you use T3 Code
