@@ -81,8 +81,8 @@ impl Core {
                 self.log(args["count"].as_u64().unwrap_or(30) as usize, args["what"].as_str(), &me)
             }
             "diff" => {
-                let branch = self.branch_named(text("branch"), &me)?;
-                say(self.diff(&self.model.landed_at(), &self.model.branch_at(&branch)))
+                let part = self.part_named(text("branch"), &me, &author)?;
+                say(self.diff(&self.model.landed_at(), &self.part_at(&part)))
             }
             "hide" | "unhide" => {
                 self.hide(&author, &me, text("what"), name == "hide", args["yes"] == true)
@@ -90,10 +90,10 @@ impl Core {
             "yield" => self.yield_(&author, &me, text("clash")),
             "try" => self.try_hidden(caller.as_deref(), &author, args["name"].as_str()),
             "copy" => self.copy_named(args, &me, &author),
-            "land_prepare" => self.land_prepare(args, &me),
+            "land_prepare" => self.land_prepare(args, &me, &author),
             "land_finish" => self.land_finish(args, &author),
             "land_after" => self.land_after(args, &me, caller, &author),
-            "land_cancel" => self.land_cancel(args, &me),
+            "land_cancel" => self.land_cancel(args, &me, &author),
             "land_waited" => self.land_waited(text("waited")),
             "land_failed" => self.land_failed(args),
             "check_prepare" => self.check_prepare(args, &me),
@@ -250,8 +250,16 @@ impl Core {
             if edits.is_empty() && matches!(state, "ended" | "") && !hidden {
                 continue;
             }
+            let mut helpers: BTreeMap<String, usize> = BTreeMap::new();
+            for &e in &edits {
+                let by = self.model.edit(e).map(|(e, _)| e.by.author.clone()).unwrap_or_default();
+                if by.strip_prefix(&branch[..]).is_some_and(|rest| rest.starts_with('/')) {
+                    *helpers.entry(by).or_default() += 1;
+                }
+            }
             rows.push(json!({
                 "branch": branch,
+                "helpers": helpers,
                 "human": branch == self.human,
                 "mine": branch == me,
                 "hidden": hidden,
@@ -306,6 +314,20 @@ impl Core {
                 notes.push(format!("\"{doing}\""));
             }
             out.push_str(&format!("  ({})\n", notes.join("; ")));
+            let helpers: Vec<String> = r["helpers"]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .map(|(name, n)| format!("{} {n}", name.rsplit('/').next().unwrap_or(name)))
+                .collect();
+            let first = r["helpers"].as_object().and_then(|h| h.iter().next());
+            // One who did it all needs no line of its own.
+            if let Some((name, _)) = first.filter(|(_, n)| **n != r["edits"]) {
+                out.push_str(&format!(
+                    "    of these by {}; `cfork land {name}` commits one's part only\n",
+                    helpers.join(", ")
+                ));
+            }
         }
         let clashes = self.model.clashes();
         let mut open = Vec::new();
@@ -445,7 +467,7 @@ impl Core {
         // A branch, or a file.
         let path = what.filter(|w| self.model.files(&self.model.merged()).contains_key(*w));
         let branch =
-            what.filter(|_| path.is_none()).map(|w| self.branch_named(w, me)).transpose()?;
+            what.filter(|_| path.is_none()).map(|w| self.part_named(w, me, me)).transpose()?;
         let mut out = Vec::new();
         for pos in (1..=self.model.pos()).rev() {
             if out.len() >= count {
@@ -457,7 +479,7 @@ impl Core {
                 Event::Edit(e) => {
                     let at = self.model.path_of_edit(pos);
                     if path.is_some_and(|p| p != at)
-                        || branch.as_ref().is_some_and(|b| *b != e.by.branch)
+                        || branch.as_ref().is_some_and(|b| *b != e.by.branch && *b != e.by.author)
                     {
                         continue;
                     }

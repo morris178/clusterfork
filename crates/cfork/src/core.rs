@@ -765,8 +765,20 @@ impl Core {
         let formatted = small.is_some_and(|b| kinds::only_formatted(&text(&old()), &text(b)));
         let change = shell::Change { path, bytes, formatted };
         let root = &self.repo.root;
-        let may = shells.filter_map(|s| Some((s.evidence(root, &change)?, s)));
-        let may: Vec<(Evidence, &Shell)> = may.collect();
+        // New lines that stand in one command's own text say more than any word does.
+        let (before, after) = (text(&old()), small.map(text).unwrap_or_default());
+        let fresh: Vec<&str> = after
+            .lines()
+            .map(str::trim)
+            .filter(|l| l.len() >= 12 && !before.contains(l))
+            .take(400)
+            .collect();
+        let mut may: Vec<(Evidence, &Shell)> =
+            shells.clone().filter_map(|s| Some((s.evidence(root, &change)?, s))).collect();
+        if may.is_empty() {
+            // The path is put together in a way that nobody can read.
+            may = shells.filter(|s| s.has_lines(&fresh)).map(|s| (Evidence::Names, s)).collect();
+        }
         let Some(best) = may.iter().map(|m| m.0).max() else { return human() };
         let may: Vec<&Shell> = may.into_iter().filter(|m| m.0 == best).map(|m| m.1).collect();
         // The person rarely saves a file in the few seconds an unknown command takes, but often
@@ -779,15 +791,8 @@ impl Core {
         }
         // `pnpm add zod` and `pnpm add jose` at once: whose word is in the new lines? What both
         // have, such as `add`, decides nothing.
-        if let Some(bytes) = small.filter(|_| !late) {
-            let (old, new) = (text(&old()), text(bytes));
-            // New lines that stand in one command's own text say more than any word does.
-            let fresh: Vec<&str> = new
-                .lines()
-                .map(str::trim)
-                .filter(|l| l.len() >= 12 && !old.contains(l))
-                .take(400)
-                .collect();
+        if small.is_some() && !late {
+            let (old, new) = (&before, &after);
             let score = |s: &&Shell| {
                 let lines = fresh.iter().filter(|l| s.command.contains(**l)).count();
                 let others = may.iter().filter(|o| o.agent != s.agent);
@@ -805,9 +810,15 @@ impl Core {
             }
         }
         let commands: Vec<String> = may.iter().map(|s| s.detail()).collect();
-        let names = may.iter().filter_map(|s| Some(self.agents.get(&s.agent)?.name.clone()));
+        let agents: Vec<_> = may.iter().filter_map(|s| self.agents.get(&s.agent)).collect();
+        let names = agents.iter().map(|a| a.name.clone());
+        // Subagents of one session share a branch. Whichever it was, the edit belongs there.
+        let branch = agents
+            .first()
+            .map(|a| &a.branch[..])
+            .filter(|b| !late && agents.iter().all(|a| a.branch == *b));
         Source {
-            actor: model::agent(UNATTRIBUTED, UNATTRIBUTED),
+            actor: model::agent(UNATTRIBUTED, branch.unwrap_or(UNATTRIBUTED)),
             key: None,
             how: "shell",
             detail: Some(commands.join("\n")),

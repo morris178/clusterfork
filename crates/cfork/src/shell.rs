@@ -109,6 +109,16 @@ impl Shell {
         found
     }
 
+    /// Whether the new lines of a change stand in a script that it runs.
+    pub fn has_lines(&self, lines: &[&str]) -> bool {
+        let scripts = self.steps.iter().filter(|s| {
+            FILE_TOOLS.contains(&s.program().0)
+                || kinds::reach(&s.words.join(" ")) == Reach::Unclear
+        });
+        let mut code = scripts.flat_map(|s| s.words.iter().chain(s.body.iter().map(|b| &b.0)));
+        !self.background && code.any(|c| lines.iter().any(|l| c.contains(l)))
+    }
+
     /// Whether the file has the beginning of a text that the command puts there.
     pub fn is_writing(&self, root: &Path, path: &str, bytes: &[u8]) -> bool {
         self.steps.iter().any(|s| {
@@ -181,6 +191,40 @@ fn mentions(script: &str, change: &Change) -> bool {
             })
     };
     named || change.bytes.is_some_and(contains)
+}
+
+/// Whether a script puts paths together: `A + 'ui/menu.ts'`, `f"src/{name}.ts"`, `os.walk`.
+fn assembles(script: &str) -> bool {
+    const CALLS: &[&str] = &[
+        "glob",
+        "path.join",
+        "path.resolve",
+        "os.walk",
+        "readdir",
+        "listdir",
+        "iterdir",
+        "Path(",
+        "File::Find",
+        "ls-files",
+    ];
+    let cut = |c: char| c.is_whitespace() || "\"'`;|&<>(),=".contains(c);
+    let word = |w: &str| w.len() > 1 && w.contains('/') && !w.contains("//") && !w.starts_with('<');
+    CALLS.iter().any(|c| script.contains(c))
+        || script
+            .split(cut)
+            .filter(|w| word(w))
+            .any(|w| w.ends_with('/') && !w.ends_with("\\/") || w.contains(['{', '%']))
+}
+
+/// Whether a script has the end of the path, at least a folder and the name: the rest can be in
+/// a variable.
+fn has_end_of(script: &str, path: &str) -> bool {
+    let cut = |c: char| c.is_whitespace() || "\"'`;|&<>(),=:+}".contains(c);
+    script.contains(name(path))
+        && script.split(cut).any(|w| {
+            let w = w.trim_start_matches(['.', '/']);
+            w.contains('/') && Path::new(path).ends_with(w)
+        })
 }
 
 impl Step {
@@ -265,15 +309,17 @@ impl Step {
     }
 
     /// A supplied program with literal file paths gives us a narrower
-    /// scope than an opaque invocation like `python fix.py`.
+    /// scope than an opaque invocation like `python fix.py`, unless it
+    /// also puts paths together.
     fn has_file_literals(&self, root: &Path) -> bool {
         let Some((text, _)) = &self.body else { return false };
-        text.split(['\'', '"', '`']).skip(1).step_by(2).any(|w| {
-            w.contains('/')
-                && !w.contains(['*', '?', '$', '{', '\n', ' '])
-                && Path::new(w).extension().is_some()
-                && self.resolve(root, w).is_some()
-        })
+        !assembles(text)
+            && text.split(['\'', '"', '`']).skip(1).step_by(2).any(|w| {
+                w.contains('/')
+                    && !w.contains(['*', '?', '$', '{', '\n', ' '])
+                    && Path::new(w).extension().is_some()
+                    && self.resolve(root, w).is_some()
+            })
     }
 
     fn evidence(&self, root: &Path, change: &Change) -> Option<Evidence> {
@@ -339,7 +385,13 @@ impl Step {
                 w.contains(['*', '?', '{', '['])
                     && globset::Glob::new(&w).is_ok_and(|g| g.compile_matcher().is_match(path))
             };
-            (inside || fits()).then_some(Evidence::Sweep)
+            // `ui/{menu,bar}.ts` spells the files out.
+            let spelled = w.contains('{') && !w.contains(['*', '?', '[']);
+            match inside {
+                true => Some(Evidence::Sweep),
+                false if fits() => Some(if spelled { Evidence::Writes } else { Evidence::Sweep }),
+                false => None,
+            }
         };
         let line = self.words.join(" ");
         // Perl with a script is an interpreter, unlike perl -pi on files.
@@ -368,7 +420,9 @@ impl Step {
                 // `python - <<E`, `node -e '...'`, `./port.sh lib/a.ts`
                 let mut code = args.iter().chain(self.body.iter().map(|b| &b.0));
                 let cut = |c: char| c.is_whitespace() || "\"'`;|&<>()[]=,:".contains(c);
-                if code.any(|c| c.split(cut).any(is_it) || mentions(c, change)) {
+                if code
+                    .any(|c| c.split(cut).any(is_it) || mentions(c, change) || has_end_of(c, path))
+                {
                     Some(Evidence::Names)
                 } else if self.node_helper(root) || self.has_file_literals(root) {
                     None
@@ -1197,6 +1251,33 @@ mod tests {
         }
         let recursive = "cat > x <<'E'\n./x\nE\n./x";
         assert_eq!(look(recursive, "some/file", "value\n"), Some(Unclear));
+    }
+
+    /// Thirty-one edits of one script once counted as the person's: it named some files in full,
+    /// and the others with a variable in front.
+    #[test]
+    fn a_script_that_puts_paths_together() {
+        use Evidence::*;
+        let script = |body: &str| format!("python3 - <<'E'\n{body}\nE");
+        let mixed = script("C='src/ui/'\nsub('lib/a.ts', [])\nsub(C+'shell/menu.tsx', [])");
+        assert_eq!(look(&mixed, "lib/a.ts", "x"), Some(Names));
+        assert_eq!(look(&mixed, "src/ui/shell/menu.tsx", "x"), Some(Names));
+        assert_eq!(look(&mixed, "src/ui/hell/menu.tsx", "x"), Some(Unclear));
+        let route = script("sub('lib/a.ts')\nsub(A+'boards/[id]/page.tsx')");
+        assert_eq!(look(&route, "src/app/boards/[id]/page.tsx", "x"), Some(Names));
+        for body in [
+            "sub('lib/a.ts')\nfor n in ['menu', 'bar']: sub(f'src/{n}.tsx')",
+            "sub('lib/a.ts')\nfor n in ['menu', 'bar']: sub('src/' + n + '.tsx')",
+            "sub('lib/a.ts')\nfor p in glob.glob('src/*.tsx'): sub(p)",
+        ] {
+            assert_eq!(look(&script(body), "src/menu.tsx", "x"), Some(Unclear), "{body}");
+        }
+        // Only text with a slash in it.
+        let plain = script("sub('lib/a.ts', [('<b>a</b>', '// 50% of a and/or b')])");
+        assert_eq!(look(&plain, "src/menu.tsx", "by hand"), None);
+        let sed = "sed -i 's/a/b/' src/ui/{menu,bar}.tsx";
+        assert_eq!(look(sed, "src/ui/bar.tsx", "x"), Some(Writes));
+        assert_eq!(look(sed, "src/ui/else.tsx", "x"), None);
     }
 
     /// Both stood beside other agents' edits for minutes and took away their author.

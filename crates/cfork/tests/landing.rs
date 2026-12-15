@@ -394,3 +394,54 @@ fn a_waiting_landing_outlives_the_daemon() {
     wait_for(|| p.git(&["log", "--format=%b", "-1"]).contains("Branch: second"), LONG);
     assert!(b.bash("true").contains("Landed second as"));
 }
+
+/// Seven subagents of one session shared a branch, and none could commit its own part.
+#[test]
+fn a_subagent_lands_its_own_part() {
+    let p = shop();
+    let mut main = p.agent("First");
+    let (mut one, mut two) = (main.subagent("Worker"), main.subagent("Worker"));
+    main.write("src/main.py", "main = 1\n");
+    one.write("src/one.py", "one = 1\n");
+    one.write("src/both.py", "a = 1\nb = 1\nc = 1\nd = 1\ne = 1\nf = 1\n");
+    two.read("src/both.py");
+    two.edit("src/both.py", "f = 1\n", "f = 2\n");
+    two.write("src/two.py", "two = 1\n");
+    let status = p.cfork(&["status"]);
+    assert!(status.contains("of these by worker 2, worker-2 2"), "{status}");
+
+    let said = two.bash_as_agent(&["land", "--dry-run"]);
+    assert!(said.contains("would commit 2 files"), "{said}");
+    assert!(said.contains("first/worker  src/both.py  +5 -0"), "{said}");
+    assert!(!said.contains("one.py") && !said.contains("main.py"), "{said}");
+    let diff = p.cfork(&["diff", "first/worker"]);
+    assert!(diff.contains("one.py") && !diff.contains("two.py"), "{diff}");
+
+    let said = one.bash_as_agent(&["land", "-m", "One"]);
+    assert!(said.contains("Landed first/worker as") && said.contains("2 files"), "{said}");
+    assert_eq!(p.git(&["show", "HEAD:src/both.py"]), "a = 1\nb = 1\nc = 1\nd = 1\ne = 1\nf = 1\n");
+    assert!(p.git(&["status", "--short"]).contains("src/two.py"));
+    let said = p.cfork(&["land", "worker-2", "-m", "Two"]);
+    assert!(said.contains("Landed first/worker-2 as") && !said.contains("including"), "{said}");
+    assert!(p.git(&["show", "HEAD:src/both.py"]).contains("f = 2"));
+    let said = main.bash_as_agent(&["land", "-m", "Rest"]);
+    assert!(said.contains("Landed first as") && said.contains("1 file"), "{said}");
+    assert!(p.git(&["status", "--short"]).trim().is_empty());
+    p.sound();
+}
+
+#[test]
+fn a_landing_after_a_subagent() {
+    let p = shop();
+    let main = p.agent("First");
+    let (mut one, mut two) = (main.subagent("Worker"), main.subagent("Worker"));
+    one.write("src/one.py", "a = 1\n");
+    two.read("src/one.py");
+    two.edit("src/one.py", "a = 1\n", "a = 1\nb = 1\n");
+    let said = two.bash_as_agent(&["land", "-m", "Two", "--after", "first/worker"]);
+    assert!(said.contains("as soon as first/worker has"), "{said}");
+    one.bash_as_agent(&["land", "-m", "One"]);
+    wait_for(|| head(&p) == "Two", LONG);
+    assert_eq!(p.git(&["log", "-3", "--format=%s"]), "Two\nOne\nbase\n");
+    p.sound();
+}

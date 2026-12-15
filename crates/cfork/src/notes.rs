@@ -815,7 +815,7 @@ impl Core {
             "[clusterfork] You share this folder with other agents. Your edits are recorded as \
              branch `{}`; to commit them run `cfork land {} -m \"...\"`, because `git commit` \
              would take everybody's.",
-            me.branch, me.branch
+            me.name, me.name
         );
         let others = self.agents.values().filter(|a| {
             let there = a.busy() && a.counts() && a.sub.is_none();

@@ -323,8 +323,9 @@ pub fn note(core: &mut Core, args: &Value) -> Result<()> {
     if let Some(key) = args["raise"].as_str() {
         if authors.remove(UNATTRIBUTED) {
             // Nobody by that name can fix anything. Those whose commands it may have been can.
-            let edits = core.model.unlanded(UNATTRIBUTED);
-            let metas = edits.iter().filter_map(|&e| core.model.edit(e));
+            let edits = (1..=core.model.pos()).filter(|e| !core.model.landed.contains(e));
+            let metas = edits.filter_map(|e| core.model.edit(e));
+            let metas = metas.filter(|(e, _)| e.by.author == UNATTRIBUTED);
             authors.extend(metas.flat_map(|(_, meta)| meta.may.iter().cloned()));
         }
         core.raise(key, &authors, text);

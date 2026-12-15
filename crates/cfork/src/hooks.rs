@@ -363,7 +363,12 @@ impl Core {
         }
         if tool == "Bash"
             && let Some(command) = args["command"].as_str()
-            && let Some(reason) = git_guard(command, &self.dir_of(input), &self.repo.root, &branch)
+            && let Some(reason) = git_guard(
+                command,
+                &self.dir_of(input),
+                &self.repo.root,
+                (&branch, &self.agents[key].name),
+            )
         {
             return json!({ "hookSpecificOutput": {
                 "hookEventName": "PreToolUse",
@@ -941,7 +946,18 @@ fn context(event: &str, parts: Vec<String>) -> Value {
 
 /// Git commands that act on the whole folder would take everybody's work along. People run them
 /// themselves; an agent is told what to do instead.
-fn git_guard(command: &str, dir: &Path, root: &Path, branch: &str) -> Option<String> {
+fn git_guard(
+    command: &str,
+    dir: &Path,
+    root: &Path,
+    (branch, name): (&str, &str),
+) -> Option<String> {
+    // A subagent shares the branch with others, whose work it is not to take away.
+    let hide = if name == branch {
+        format!("cfork hide {branch}")
+    } else {
+        format!("`cfork log {name}` lists your edits, and `cfork hide e12` takes one out")
+    };
     if command.contains("CFORK_ALLOW_GIT=1") {
         return None;
     }
@@ -961,7 +977,7 @@ fn git_guard(command: &str, dir: &Path, root: &Path, branch: &str) -> Option<Str
         let instead = match words.first().copied() {
             Some("commit") => format!(
                 "git commit would commit every agent's work. Commit yours with: \
-                 cfork land {branch} -m \"message\""
+                 cfork land {name} -m \"message\""
             ),
             Some("stash") if !has("list") && !has("show") => format!(
                 "git stash would take away every agent's work. To test without yours, run the \
@@ -969,13 +985,13 @@ fn git_guard(command: &str, dir: &Path, root: &Path, branch: &str) -> Option<Str
             ),
             Some("reset") if has("--hard") || has("--merge") || has("--keep") => format!(
                 "git reset --hard would discard every agent's work. To withdraw yours: \
-                 cfork hide {branch}"
+                 {hide}"
             ),
             Some("clean") if words.iter().any(|w| w.starts_with('-') && w.contains('f')) => {
                 "git clean would delete other agents' new files. Delete your own with rm.".into()
             }
             Some("checkout" | "restore") if has(".") || has("*") || has(":/") => format!(
-                "That would revert every agent's work. To withdraw yours: cfork hide {branch}"
+                "That would revert every agent's work. To withdraw yours: {hide}"
             ),
             Some("checkout" | "switch") if !has("--") && words.len() > 1 && !words[1].contains(['/', '.']) => {
                 "Switching branches would change the folder for every agent. Clusterfork keeps your \
@@ -1014,7 +1030,7 @@ mod tests {
     #[test]
     fn guarded_git() {
         let root = Path::new("/work/shop");
-        let hit = |c: &str| git_guard(c, root, root, "mine").is_some();
+        let hit = |c: &str| git_guard(c, root, root, ("mine", "mine")).is_some();
         assert!(hit("git add -A && git commit -m x"));
         assert!(hit("cd src; git stash; npm test; git stash pop"));
         assert!(hit("git reset --hard HEAD~1"));

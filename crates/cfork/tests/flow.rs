@@ -1295,3 +1295,47 @@ fn a_line_an_agent_wrote_and_took_out_again_stays_out() {
     a.write("u", "other");
     assert_eq!(p.file("u"), "other");
 }
+
+/// A script that named some files in full and put the paths of others together: those counted as
+/// the person's.
+#[test]
+fn every_file_of_one_script_is_its_agents() {
+    let p = Project::new(&[
+        ("lib/a.ts", "a\n"),
+        ("src/ui/shell/menu.tsx", "menu\n"),
+        ("src/ui/bar.tsx", "bar\n"),
+        ("src/ui/page.tsx", "page\n"),
+    ]);
+    let (a, b) = (p.agent("First"), p.agent("Second"));
+    let other = b.start("sleep 1; cat lib/a.ts");
+    a.bash(
+        "python3 - <<'E'\ndef put(p, t): open(p, 'w').write(t)\nC = 'src/ui/'\n\
+         put('lib/a.ts', 'A\\n')\nput(C + 'shell/menu.tsx', 'MENU\\n')\n\
+         for n in ['bar', 'page']: put(C + n + '.tsx', n * 2 + '\\n')\nE",
+    );
+    b.finish(other);
+    let log = p.cfork(&["log", "first"]);
+    for file in ["lib/a.ts", "shell/menu.tsx", "ui/bar.tsx", "ui/page.tsx"] {
+        assert!(log.contains(file), "{file} in {}", p.cfork(&["log"]));
+    }
+    p.sound();
+}
+
+/// Whichever subagent it was, the edit belongs to the branch they share.
+#[test]
+fn what_one_of_two_subagents_made() {
+    let p = shop();
+    let main = p.agent("First");
+    let (a, b) = (main.subagent("Worker"), main.subagent("Worker"));
+    let (x, y) = (a.start("./make.sh things"), b.start("./make.sh more"));
+    p.put("src/made.py", "made = 1\n");
+    a.finish(x);
+    b.finish(y);
+    assert!(p.cfork(&["log", "first"]).contains("unattributed  src/made.py created"));
+    assert!(!p.cfork(&["status"]).contains("  unattributed"), "{}", p.cfork(&["status"]));
+    let said = p.fails(&["land", "first/worker"]);
+    assert!(said.contains("nothing that is not committed"), "{said}");
+    let said = p.cfork(&["land", "first/worker", "--with", "src/made.py"]);
+    assert!(said.contains("1 file"), "{said}");
+    p.sound();
+}
