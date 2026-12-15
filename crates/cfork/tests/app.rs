@@ -280,11 +280,10 @@ fn a_server_goes_on_as_the_new_program() {
 #[cfg(target_os = "linux")]
 #[test]
 fn the_daemon_outlives_the_scope_of_whoever_started_it() {
-    let var = |name: &str| std::env::var(name).unwrap_or_default();
-    let bus = [
-        ("DBUS_SESSION_BUS_ADDRESS", var("DBUS_SESSION_BUS_ADDRESS")),
-        ("XDG_RUNTIME_DIR", var("XDG_RUNTIME_DIR")),
-    ];
+    // Only what is set: an empty address is not the same as none.
+    let var = |name| std::env::var(name).ok().map(|value| (name, value));
+    let bus: Vec<_> =
+        ["DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR"].into_iter().filter_map(var).collect();
     let works = |program: &str, args: &[&str]| {
         let out = Command::new(program).arg("--user").args(args).output();
         out.is_ok_and(|o| o.status.success())

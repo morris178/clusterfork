@@ -57,6 +57,9 @@ jobs:
       - run: rustup toolchain install stable --profile minimal --target aarch64-apple-darwin
       - run: rustup default stable
       - run: .github/package.sh aarch64-apple-darwin cfork-macos-aarch64 dist
+        env:
+          # A Mac's own temporary folders are too long for the path of a socket.
+          TMPDIR: /tmp
       - uses: actions/upload-artifact@v7
         with:
           name: cfork-macos-aarch64
