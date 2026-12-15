@@ -14,7 +14,7 @@ Notes starting with `[clusterfork]` tell you what others changed. Trust them and
 
 **While you work**
 - Something broke that you didn't touch: `cfork why <file>:<line>` first. Its author may be halfway through.
-- Is it me or them? `cfork check --mine -- <command>` runs on your work and what it builds on. Without `--mine`: on everybody's.
+- Somebody's half-finished work stops your build or tests? Don't wait: `cfork check --mine -- <command>` runs on your work and what it builds on, without theirs. Also good for "is it me or them?". Without `--mine`: on everybody's.
 - A clash: settle it before anything else. Edit the lines so that both intentions hold, or `cfork yield <id>` if theirs is enough.
 - Format only files you changed. Never run a formatter or codemod over the whole project unannounced.
 - No `git stash`, `reset --hard`, `checkout .` or `commit`: they would hit everybody's work.

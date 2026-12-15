@@ -228,7 +228,7 @@ Notes arrive with the agent's next tool call **[P]**. A file system cannot deliv
 **Agent instructions [D].** `cfork init` adds this to `AGENTS.md` / `CLAUDE.md`, and keeps it short:
 
 > You share this worktree with other agents. Clusterfork tells you when their changes affect your work, so don't re-read files just to check.
-> - If something breaks that you didn't touch, run `cfork why <file:line>` before fixing it. Someone may be halfway through a change.
+> - If something breaks that you didn't touch, run `cfork why <file:line>` before fixing it. Someone may be halfway through a change. `cfork check --mine -- <command>` builds or tests your work without theirs.
 > - If you change something others use, tell them with `cfork tell`.
 > - If you get a clash note, fix it before moving on.
 > - Format only files you changed. A formatter over the whole project rewrites other agents' work.

@@ -640,6 +640,24 @@ pub fn location<'a>(line: &'a str, has: &dyn Fn(&str) -> bool) -> Option<(&'a st
     None
 }
 
+/// Where a compiler says something is wrong: "a.go:3:14: undefined", "a.ts(3,14): error". Unlike
+/// `grep -n` they name the column, too.
+pub fn complaint(line: &str, has: &dyn Fn(&str) -> bool) -> Option<(String, usize)> {
+    let digits = |s: &str| s.chars().take_while(char::is_ascii_digit).count();
+    if let Some((path, rest)) = line.split_once('(')
+        && let n = digits(rest)
+        && n > 0
+        && let Some(more) = rest[n..].strip_prefix(',')
+        && more[digits(more)..].starts_with("): error")
+    {
+        return has(path.trim()).then_some((path.trim().into(), rest[..n].parse().ok()?));
+    }
+    let (path, n) = location(line, has)?;
+    let place = format!("{path}:{n}:");
+    let rest = line.split_once(&place)?.1;
+    (digits(rest) > 0).then(|| (path.into(), n))
+}
+
 // ---- asking for pages ----
 
 fn requests(

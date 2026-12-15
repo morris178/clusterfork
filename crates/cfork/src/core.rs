@@ -63,6 +63,8 @@ pub struct Core {
     pub silence: crate::trust::Silence,
     /// Sessions that have done nothing so far and leave no trace, with their prompts.
     pub aside: Vec<(String, String)>,
+    /// Whom we told when that somebody else's unfinished work stops their build.
+    pub hinted: BTreeMap<(String, String), i64>,
     /// Landings that start when somebody else has landed.
     pub waiting: Vec<Waiting>,
     dirty_agents: BTreeSet<String>,
@@ -242,6 +244,7 @@ impl Core {
             threads: vec![],
             silence: Default::default(),
             aside: vec![],
+            hinted: BTreeMap::new(),
             waiting: vec![],
             dirty_agents: BTreeSet::new(),
             dirty_knows: BTreeSet::new(),

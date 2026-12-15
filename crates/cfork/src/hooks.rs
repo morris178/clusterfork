@@ -602,6 +602,9 @@ impl Core {
             }
             let shell = self.shells.remove(i);
             let output = response.as_str().or(response["stdout"].as_str()).unwrap_or_default();
+            if self.is_codex(key) {
+                self.stopped_by_others(key, args, output);
+            }
             self.read_by_shell(key, &shell, from, output);
             // `pnpm dev &` goes on, and writes files now and then.
             if let Some(mut left) = shell.detached() {
@@ -700,6 +703,48 @@ impl Core {
         }
     }
 
+    /// A build in the folder everybody shares can fail at what somebody else is in the middle of.
+    /// Agents then waited or worked around it, because nothing told them that they need not.
+    fn stopped_by_others(&mut self, key: &str, args: &Value, output: &str) {
+        let command = args["command"].as_str().unwrap_or_default();
+        let branch = self.agents[key].branch.clone();
+        // In a copy already, or a search that prints columns.
+        let other = ["cfork check", "cfork land", "--column", "--vimgrep"];
+        if self.private.contains_key(&branch) || other.iter().any(|o| command.contains(o)) {
+            return;
+        }
+        let merged = self.model.merged();
+        let files = self.model.files(&merged);
+        let has = |p: &str| files.contains_key(p);
+        let places: BTreeSet<(String, usize)> = output
+            .lines()
+            .filter(|l| l.len() < 2000)
+            .filter_map(|l| crate::health::complaint(l, &has))
+            .take(20)
+            .collect();
+        for (path, line) in places {
+            let blame = self.model.blame(&merged, &path);
+            let Some(why) = line.checked_sub(1).and_then(|l| blame.get(l)) else { continue };
+            let Some((edit, _)) = self.model.edit(why.edit) else { continue };
+            let theirs = edit.by.branch.clone();
+            if theirs == branch || theirs == "git" || self.model.landed.contains(&why.edit) {
+                continue;
+            }
+            let (now, who) = (util::now_ms(), edit.by.author.clone());
+            let told = self.hinted.entry((key.into(), theirs)).or_insert(0);
+            if now - std::mem::replace(told, now) < 600_000 {
+                return;
+            }
+            let text = format!(
+                "{path}:{line}, where that command found an error, is unfinished work of {who}. You \
+                 need not wait for it or work around it: `cfork check --mine -- <command>` runs the \
+                 same on your work and what it builds on, without the others'."
+            );
+            self.agents.get_mut(key).expect("identified").push(Item::News(text));
+            return;
+        }
+    }
+
     pub fn take_pending(&mut self, call: &str) -> Option<Pending> {
         let mut taken = None;
         self.pending.retain(|_, calls| {
@@ -721,6 +766,9 @@ impl Core {
             self.take_pending(id);
             self.shells.retain(|s| s.call != id || s.background);
             let text = response.as_str().unwrap_or_default();
+            if tool == "Bash" {
+                self.stopped_by_others(key, args, text);
+            }
             let refused = text.starts_with("<tool_use_error>")
                 && ["modified since read", "String to replace not found", "content has changed"]
                     .iter()

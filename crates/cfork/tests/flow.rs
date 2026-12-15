@@ -159,6 +159,27 @@ fn presence_and_messages() {
     assert!(p.fails(&["tell", "nobody", "x"]).contains("there are:"));
 }
 
+/// Agents waited for a build that failed only at somebody else's half-finished lines.
+#[test]
+fn a_build_that_others_break_need_not_stop_anybody() {
+    let p = shop();
+    let (mut a, mut b) = (p.agent("First"), p.agent("Second"));
+    a.write("src/live.go", "package src\n\nvar x = missing\n");
+    b.write("src/mine.go", "package src\n\nvar y = 1\n");
+    b.bash("true");
+    assert!(!b.bash("grep -n missing src/live.go /dev/null").contains("--mine"), "no build");
+    let build = "echo 'src/live.go:3:9: undefined: missing'";
+    let said = b.bash(build);
+    assert!(said.contains("src/live.go:3") && said.contains("unfinished work of first"), "{said}");
+    assert!(said.contains("`cfork check --mine -- <command>`"), "{said}");
+    assert!(!b.bash(build).contains("--mine"), "once is enough");
+    assert!(!a.bash(build).contains("--mine"), "its own");
+    let c = p.agent("Third");
+    assert!(c.bash("echo 'src/live.go(3,9): error TS2304: no'").contains("--mine"));
+    p.cfork(&["land", "first", "-m", "Live"]);
+    assert!(!p.agent("Fourth").bash(build).contains("--mine"), "committed");
+}
+
 /// "All" left out the subagents, and for one of them it meant only whoever had started it.
 #[test]
 fn a_message_to_all() {
