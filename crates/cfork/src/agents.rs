@@ -171,6 +171,9 @@ pub struct Agent {
     pub leans: BTreeSet<(String, String)>,
     #[serde(default)]
     pub hooks: Hooks,
+    /// It has used a tool. Those that an older cfork knew all count.
+    #[serde(default = "yes")]
+    pub acted: bool,
     pub introduced: bool,
     /// Repeating the same request after a crash still needs its introduction.
     #[serde(default)]
@@ -182,7 +185,17 @@ pub struct Agent {
     pub knows: BTreeMap<String, Know>,
 }
 
+fn yes() -> bool {
+    true
+}
+
 impl Agent {
+    /// Whether to speak of it as an agent. Programs also start sessions only to have a text
+    /// written, and those never use a tool.
+    pub fn counts(&self) -> bool {
+        self.acted || self.thread.is_some() || self.sub.is_some()
+    }
+
     pub fn hook_warning(&self) -> Option<String> {
         (self.live() && self.sub.is_none() && matches!(self.hooks, Hooks::Missing)).then(|| format!(
             "Warning for {}: no hook events from this session. Shell edits may be credited to the person. {}",

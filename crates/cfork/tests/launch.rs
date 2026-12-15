@@ -297,7 +297,8 @@ fn only_the_person_can_say_always() {
     let first = p.file(CONFIG);
     let moved = p.root.join("../home/elsewhere/cfork");
     std::fs::create_dir_all(moved.parent().unwrap()).unwrap();
-    std::fs::copy(CFORK, &moved).unwrap();
+    // Copied here, a test that forks meanwhile could hold it open: "Text file busy".
+    assert!(p.command("cp").arg(CFORK).arg(&moved).status().unwrap().success());
     assert!(p.command(moved.to_str().unwrap()).args(init).output().unwrap().status.success());
     assert_eq!(saved(&p).len(), 7);
     assert_ne!(p.file(CONFIG), first);

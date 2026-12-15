@@ -818,7 +818,8 @@ impl Core {
             me.branch, me.branch
         );
         let others = self.agents.values().filter(|a| {
-            a.busy() && a.branch != me.branch && a.sub.is_none() && !a.doing.is_empty()
+            let there = a.busy() && a.counts() && a.sub.is_none();
+            there && a.branch != me.branch && !a.doing.is_empty()
         });
         let others: Vec<String> = others
             .map(|a| {

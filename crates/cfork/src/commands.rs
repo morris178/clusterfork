@@ -170,6 +170,7 @@ impl Core {
         }
         agent.last = util::now_ms();
         agent.ended = false;
+        agent.acted = true;
         self.learn_thread(&session, env);
         self.touch(&session);
         Some(session)
@@ -225,7 +226,8 @@ impl Core {
         let head = self.model.head.as_deref().map_or("no commit yet", |h| &h[..h.len().min(9)]);
         let mut out = format!("{} is the merged view, on {head}\n", self.repo.root.display());
         let mut branches: BTreeSet<String> = self.model.branches().cloned().collect();
-        branches.extend(self.agents.values().filter(|a| a.live()).map(|a| a.branch.clone()));
+        let agents = self.agents.values().filter(|a| a.live() && a.counts());
+        branches.extend(agents.map(|a| a.branch.clone()));
         let mut rows = Vec::new();
         for branch in branches {
             let edits = self.model.unlanded(&branch);
@@ -544,6 +546,15 @@ impl Core {
         let mut said = Vec::new();
         for key in keys {
             let agent = &self.agents[&key];
+            if to == "all" && !agent.counts() {
+                // If it is an agent after all, it finds this with its first step.
+                self.agents.get_mut(&key).expect("listed above").push(item.clone());
+                self.touch(&key);
+                continue;
+            }
+            // Whoever is written to by name is meant, and must hear it before their turn ends.
+            self.agents.get_mut(&key).expect("listed above").acted = true;
+            let agent = &self.agents[&key];
             let name = agent.name.clone();
             let entry = Entry::Tell { from: from.into(), to: name.clone(), text: text.into() };
             let idle = agent.idle;
@@ -561,6 +572,9 @@ impl Core {
             self.agents.get_mut(&key).expect("listed above").push(item.clone());
             self.touch(&key);
             self.model.store.note(self.model.pos(), &entry)?;
+        }
+        if said.is_empty() {
+            return say("Nobody else has done anything here yet. Whoever starts to will see it.");
         }
         say(said.join("\n"))
     }

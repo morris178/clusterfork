@@ -61,6 +61,8 @@ pub struct Core {
     /// T3 Code's threads to be found for agents that don't know theirs.
     pub threads: Vec<crate::titles::Ask>,
     pub silence: crate::trust::Silence,
+    /// Sessions that have done nothing so far and leave no trace, with their prompts.
+    pub aside: Vec<(String, String)>,
     /// Landings that start when somebody else has landed.
     pub waiting: Vec<Waiting>,
     dirty_agents: BTreeSet<String>,
@@ -239,6 +241,7 @@ impl Core {
             titles: vec![],
             threads: vec![],
             silence: Default::default(),
+            aside: vec![],
             waiting: vec![],
             dirty_agents: BTreeSet::new(),
             dirty_knows: BTreeSet::new(),

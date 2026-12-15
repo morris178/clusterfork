@@ -124,7 +124,7 @@ impl<'a> Codex<'a> {
     fn hook(&self, event: &str, more: Value) -> Value {
         let mut input = json!({
             "session_id": self.session, "cwd": self.p.root, "hook_event_name": event,
-            "permission_mode": "default", "transcript_path": null,
+            "permission_mode": "default", "transcript_path": "/home/hana/.codex/sessions/rollout.jsonl",
         });
         input.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
         if let Some(sub) = &self.sub {
@@ -233,11 +233,13 @@ const SRC: &[(&str, &str)] = &[
 fn a_recorded_session() {
     let p = Project::new(SRC);
     let notes = replay(&p, include_str!("codex/patch.jsonl"));
+    // It was `codex exec --ephemeral`, which is introduced with its first step.
+    let said: Vec<&String> = notes.iter().filter(|n| !n.is_empty()).collect();
+    assert_eq!(said.len(), 1, "nothing about its own work: {notes:?}");
     assert!(
-        notes[1].contains("Your edits are recorded as branch `change-numbers-src`"),
+        said[0].contains("Your edits are recorded as branch `change-numbers-src`"),
         "{notes:?}"
     );
-    assert!(notes[2..].iter().all(String::is_empty), "nothing about its own work: {notes:?}");
     assert_eq!(p.file("src/a.py"), "def one():\n    return 10\n\n\ndef two():\n    return 20\n");
     assert_eq!(p.file("src/bb.py"), "B = 2\n");
     assert!(!p.exists("src/b.py") && !p.exists("src/old.txt") && p.exists("src/c.py"));
@@ -500,6 +502,47 @@ fn its_thread_is_found_by_the_prompt() {
     std::thread::sleep(Duration::from_secs(1));
     hens.stop();
     assert!(p.cfork(&["tell", "count-hens", "hello"]).contains("is idle and will see it"));
+}
+
+/// `sample.jsonl` is what came from `thread/sample`, with which T3 Code has the user's next message
+/// drafted after a turn.
+#[test]
+fn who_only_writes_a_text_is_no_agent() {
+    let p = Project::new(SRC);
+    let codex = Codex::new(&p, "Count goats");
+    codex.sh("true");
+    let recorded = include_str!("codex/sample.jsonl");
+    let recorded = recorded.replace("{root}", p.root.to_str().unwrap());
+    let mut calls: Vec<Value> =
+        recorded.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    let end = calls.pop().unwrap();
+    let mut stop = calls[1].clone();
+    stop["hook_event_name"] = "Stop".into();
+    stop["stop_hook_active"] = false.into();
+    for c in &calls {
+        assert_eq!(call(&p, c), Value::Null, "{c}");
+        assert!(!p.cfork(&["status"]).contains("predict"), "{}", p.cfork(&["status"]));
+    }
+    let said = p.cfork(&["tell", "all", "Lunch"]);
+    assert!(said.contains("count-goats") && said.lines().count() == 1, "{said}");
+    assert_eq!(call(&p, &stop), Value::Null);
+    assert_eq!(call(&p, &end), Value::Null);
+    assert!(!p.cfork(&["status"]).contains("predict"));
+
+    // `codex exec --ephemeral` begins in the same way. With its first step it is somebody.
+    let other = Codex::bare(&p);
+    let start = |event: &str| {
+        json!({ "session_id": other.session, "cwd": p.root, "hook_event_name": event,
+            "transcript_path": null, "source": "startup" })
+    };
+    assert_eq!(call(&p, &start("SessionStart")), Value::Null);
+    let mut prompt = start("UserPromptSubmit");
+    prompt["prompt"] = "Count sheep".into();
+    assert_eq!(call(&p, &prompt), Value::Null);
+    let said = other.sh("true");
+    assert!(said.contains("recorded as branch `count-sheep`"), "{said}");
+    assert!(!other.sh("true").contains("recorded as branch"));
+    assert!(p.cfork(&["status"]).contains("count-sheep"));
 }
 
 #[test]

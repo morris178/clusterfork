@@ -30,6 +30,9 @@ impl Core {
         let event = input["hook_event_name"].as_str().unwrap_or_default().to_string();
         let Some(key) = self.identify(input, env, &event) else { return Value::Null };
         let tool = input["tool_name"].as_str().unwrap_or_default();
+        if !tool.is_empty() {
+            self.agents.get_mut(&key).expect("identified").acted = true;
+        }
         let output = match event.as_str() {
             "SessionStart" => {
                 // After a compaction the model no longer has the files it read in front of it.
@@ -69,8 +72,11 @@ impl Core {
                         BTreeSet::new()
                     }
                 };
+                let agent = self.agents.get_mut(&key).expect("identified");
+                let first = !std::mem::replace(&mut agent.introduced, true);
+                let hello = if first { self.introduction(&key) } else { None };
                 let news = self.deliver_after(&key, None, &old);
-                context(&event, news.into_iter().collect())
+                context(&event, [hello, news].into_iter().flatten().collect())
             }
             "PostToolUse" | "PostToolUseFailure" => {
                 let mut out = self.after_tool(&key, tool, input, event == "PostToolUseFailure");
@@ -154,16 +160,46 @@ impl Core {
         agent.map_or_else(String::new, |a| a.name.clone())
     }
 
+    /// Sets a session aside that keeps no transcript and has done nothing yet. After a turn T3
+    /// Code has such a one draft the user's next message (`thread/sample` of Codex, which is a
+    /// fork of the thread). It is no agent: it needs no name, and a note would end up in the
+    /// draft. `codex exec --ephemeral` looks the same until it uses a tool.
+    fn set_aside(&mut self, session: &str, input: &Value, env: &Value) -> bool {
+        let acts = input["tool_name"].is_string() || input["agent_id"].is_string();
+        let traceless = input.get("transcript_path").is_some_and(Value::is_null);
+        if env["CFORK_HARNESS"] != "codex"
+            || !traceless
+            || acts
+            || self.agents.contains_key(session)
+        {
+            return false;
+        }
+        if let Some(prompt) = input["prompt"].as_str() {
+            self.aside.retain(|(s, _)| s != session);
+            self.aside.push((session.into(), prompt.into()));
+            let more = self.aside.len().saturating_sub(64);
+            self.aside.drain(..more);
+        } else if input["hook_event_name"] == "SessionEnd" {
+            self.aside.retain(|(s, _)| s != session);
+        }
+        true
+    }
+
     /// The agent behind a hook or command, registered if new.
     fn identify(&mut self, input: &Value, env: &Value, event: &str) -> Option<String> {
         let session = input["session_id"].as_str()?;
         let sub = input["agent_id"].as_str();
         let now = util::now_ms();
+        if self.set_aside(session, input, env) {
+            return None;
+        }
+        let before = self.aside.iter().position(|(s, _)| s == session);
+        let before = before.map(|i| self.aside.remove(i).1);
         if event == "UserPromptSubmit"
             || event == "SessionStart"
             || !self.agents.contains_key(session)
         {
-            let prompt = input["prompt"].as_str();
+            let prompt = input["prompt"].as_str().or(before.as_deref());
             self.meet(session, env, prompt);
         }
         // Even a subagent hook proves that the session has hooks here.
@@ -268,6 +304,7 @@ impl Core {
                 shown: BTreeSet::new(),
                 leans: BTreeSet::new(),
                 hooks: Hooks::Unknown,
+                acted: false,
                 introduced: false,
                 first_prompt: None,
                 unbatched: 0,
@@ -841,7 +878,9 @@ impl Core {
             Item::Issue(key) => self.issues.contains_key(key),
             Item::News(_) | Item::Presence { .. } => false,
         });
+        // A text that somebody waits for must not become an answer to our notes.
         if urgent
+            && agent.counts()
             && input["stop_hook_active"] != true
             && let Some(news) = self.deliver(key)
         {

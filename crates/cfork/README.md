@@ -235,7 +235,7 @@ Errors that name a tracked `file:line` are reported as described above, after 2.
 
 | | Comes from |
 |---|---|
-| Agent | `session_id` in the hook input, plus `agent_id` for subagents |
+| Agent | `session_id` in the hook input, plus `agent_id` for subagents. A session counts once it has used a tool, is a known thread in T3 Code or was written to by name. Until then, `status` and `tell all` don't mention it, because programs also start sessions only to have a text written, as T3 Code does for its reply suggestions. If it becomes an agent after all, it gets what was told to all in the meantime. |
 | Thread in T3 Code | `T3CODE_THREAD_ID`. A new session in the same thread continues its branch. |
 | Branch name | `CFORK_BRANCH`, or the title of the thread in T3 Code, or the first words of the first prompt. T3 Code is asked in the background, so a branch starts with its prompt's name and gets the title a few seconds later, if it has no edits by then. The old name still works in commands. |
 | `cfork` in an agent's shell | `CLAUDE_CODE_SESSION_ID`, or Codex's `CODEX_SESSION_ID` and, for subagents, `CODEX_THREAD_ID` |
@@ -316,7 +316,7 @@ With the hooks running, Codex agents get the same notes, branches and commands a
 | Waking an idle agent in T3 Code | Yes | Yes, a few seconds after its first prompt. Codex doesn't say which thread it is in, so Clusterfork asks T3 Code for the one where that prompt was typed. If two have the same, it takes the agent's first `cfork` command to tell. |
 | A long note at the end of a turn | No limit met so far | Codex shows at most 2500 tokens of it |
 
-Tried with codex-cli 0.177.4: `codex exec`, a terminal session, Claude Code and Codex in the same files, and Codex's app server started as T3 Code does it. With saved trust, a thread's hooks run there, too. T3 Code itself with Codex has not been tried.
+Tried with codex-cli 0.177.4: `codex exec`, a terminal session, Claude Code and Codex in the same files, and Codex's app server started as T3 Code does it. In T3 Code itself, Codex was tried in full access: its thread was listed under its title, its patches were credited, it was woken while idle, and it changed the same function as a Claude Code thread, one after the other. Not tried there: the other modes, and a clash between two threads.
 
 ## Known limits
 
@@ -359,6 +359,7 @@ Found out with codex-cli 0.177.4:
 - `updatedInput` from PreToolUse needs `permissionDecision: "allow"`. That doesn't answer for the user: Codex still asks, with the new input.
 - `additionalContext` reaches the model from PostToolUse and UserPromptSubmit, as does the reason of a refused call or a blocked Stop.
 - SessionEnd has at most three seconds.
+- `thread/sample`, with which T3 Code drafts reply suggestions after a turn, runs hooks like a session of its own: a new `session_id`, SessionStart with the source `fork`, and `transcript_path` is null. `codex exec --ephemeral` has no transcript either, but uses tools. So a session without a transcript gets no name and no notes before its first tool call. T3 Code's other helpers, for titles and commit messages, turn hooks off themselves.
 - The sandbox `workspace-write` blocks connections to Unix sockets and writing to `.git` and `.codex`.
 
 ## For developers

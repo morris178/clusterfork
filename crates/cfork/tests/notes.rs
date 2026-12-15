@@ -260,3 +260,27 @@ fn t3_code_that_does_not_answer_holds_nobody_up() {
     let status = p.cfork(&["status"]);
     assert!(status.contains("round-totals") && status.contains("sort-names"), "{status}");
 }
+
+/// A script may start a session only to have a text written. It would be named, woken and told
+/// things for nothing.
+#[test]
+fn an_agent_counts_from_its_first_step() {
+    let p = Project::new(&[("a.py", "A = 1\n")]);
+    let goats = p.agent("Count goats");
+    goats.bash("true");
+    let sheep = p.agent("Count sheep");
+    assert!(!p.cfork(&["status"]).contains("count-sheep"));
+    let said = goats.bash("cfork tell all Lunch is ready");
+    assert!(said.contains("Nobody else"), "{said}");
+    // It is asked for a text, not for an answer to ours.
+    assert_eq!(sheep.stop(), "");
+    // It was an agent after all, and has missed nothing.
+    let said = sheep.bash("true");
+    assert!(said.contains("Lunch is ready"), "{said}");
+    assert!(p.cfork(&["status"]).contains("count-sheep"));
+    assert!(goats.bash("cfork tell all More").contains("count-sheep will see it"));
+    // Whoever is written to by name is meant.
+    let cows = p.agent("Count cows");
+    assert!(goats.bash("cfork tell count-cows Hello").contains("count-cows will see it"));
+    assert!(cows.stop().contains("Hello"));
+}
