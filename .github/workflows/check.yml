@@ -23,4 +23,7 @@ jobs:
       - run: rustup default stable
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # What Next.js brings along, for the test of modules that import each other.
+      - run: npm install --prefix "$RUNNER_TEMP/js" --ignore-scripts @babel/parser@7.29.9
+      - run: echo "NODE_PATH=$RUNNER_TEMP/js/node_modules" >> "$GITHUB_ENV"
       - run: cargo test --workspace --locked --no-fail-fast

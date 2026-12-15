@@ -825,7 +825,12 @@ impl Gate {
         let start = Instant::now();
         if !js.is_empty() {
             let mut list = tempfile::NamedTempFile::new()?;
-            serde_json::to_writer(&mut list, &js)?;
+            let all: Vec<_> = next.keys().filter(|p| javascript(p)).collect();
+            // With nothing to compare to, all there is counts as changed.
+            let first = paths.len() == next.len();
+            let known = root.with_file_name("loops");
+            let args = json!({"files": js, "all": all, "first": first, "known": known});
+            serde_json::to_writer(&mut list, &args)?;
             check(
                 Command::new("node")
                     .args(["--no-warnings", "--experimental-vm-modules", "-e", PARSE])

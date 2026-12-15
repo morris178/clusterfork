@@ -551,8 +551,12 @@ impl Core {
             return say("They will see it in `cfork status`.");
         }
         let keys: Vec<String> = if to == "all" {
-            let all =
-                self.agents.values().filter(|a| a.live() && a.sub.is_none() && a.name != from);
+            // Subagents at work, too. Whoever started the one that writes hears from it anyway.
+            let lead = from.split('/').next();
+            let all = self.agents.values().filter(|a| {
+                let there = if a.sub.is_some() { a.busy() } else { a.live() };
+                there && a.name != from && Some(&a.name[..]) != lead
+            });
             all.map(|a| a.key.clone()).collect()
         } else if let Some(a) = self.agents.values().find(|a| a.name == to && a.live()) {
             vec![a.key.clone()]

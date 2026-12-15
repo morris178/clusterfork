@@ -159,6 +159,25 @@ fn presence_and_messages() {
     assert!(p.fails(&["tell", "nobody", "x"]).contains("there are:"));
 }
 
+/// "All" left out the subagents, and for one of them it meant only whoever had started it.
+#[test]
+fn a_message_to_all() {
+    let p = shop();
+    let (mut a, mut b) = (p.agent("First"), p.agent("Second"));
+    let (mut one, mut two) = (a.subagent("Worker"), a.subagent("Worker"));
+    for agent in [&mut a, &mut b, &mut one, &mut two] {
+        agent.read("src/price.py");
+    }
+    one.bash_as_agent(&["tell", "all", "I rename total()"]);
+    assert!(two.bash("true").contains("I rename total()"));
+    assert!(b.bash("true").contains("I rename total()"));
+    assert!(!one.bash("true").contains("I rename total()"));
+    assert!(!a.bash("true").contains("I rename total()"));
+    a.bash_as_agent(&["tell", "all", "Lunch"]);
+    assert!(one.bash("true").contains("Lunch") && two.bash("true").contains("Lunch"));
+    assert!(b.bash("true").contains("Lunch") && !a.bash("true").contains("Lunch"));
+}
+
 #[test]
 fn shell_commands() {
     let p = shop();

@@ -3,21 +3,26 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { SourceTextModule } = require('node:vm');
-const files = JSON.parse(fs.readFileSync(process.argv[1]));
+// `all` are the scripts of the project, `known` the file with the loops that were there before.
+const { files, all, first, known } = JSON.parse(fs.readFileSync(process.argv[1]));
 function load(mod) { try { return require(mod); } catch { return null; } }
 const babel = load('@babel/parser') || load('next/dist/compiled/babel/parser');
 const es = !babel && load('esbuild');
 const ts = !babel && !es && load('typescript');
 
+function parse(file, src) {
+  const ext = path.extname(file);
+  const plugins = ['decorators-legacy'];
+  if (/tsx?$/.test(ext)) plugins.push('typescript');
+  if (!/ts$/.test(ext)) plugins.push('jsx');
+  return babel.parse(src, { sourceType: 'unambiguous', plugins }).program;
+}
+
 function imports(file) {
   let src = fs.readFileSync(file, 'utf8');
   const ext = path.extname(file);
   if (babel) {
-    const plugins = ['decorators-legacy'];
-    if (/tsx?$/.test(ext)) plugins.push('typescript');
-    if (!/ts$/.test(ext)) plugins.push('jsx');
-    const { program } = babel.parse(src, { sourceType: 'unambiguous', plugins });
-    return program.body.filter(s => s.source).map(s => s.source.value);
+    return parse(file, src).body.filter(s => s.source).map(s => s.source.value);
   }
   if (ts) {
     const tree = ts.createSourceFile(file, src, ts.ScriptTarget.Latest);
@@ -79,11 +84,11 @@ const source = { '.js': ['.ts', '.tsx'], '.jsx': ['.tsx'], '.cjs': ['.cts'], '.m
 function exists(p) {
   return fs.statSync(p, { throwIfNoEntry: false })?.isFile();
 }
-function resolves(p) {
-  if (exists(p)) return true;
+function resolve(p) {
   const ext = path.extname(p);
-  if (source[ext]?.some(e => exists(p.slice(0, -ext.length) + e))) return true;
-  return extensions.some(e => exists(p + e) || exists(path.join(p, 'index' + e)));
+  const bare = p.slice(0, p.length - ext.length);
+  return [p, ...(source[ext] || []).map(e => bare + e), ...extensions.map(e => p + e),
+    ...extensions.map(e => path.join(p, 'index' + e))].find(exists);
 }
 
 for (const file of files) {
@@ -93,10 +98,254 @@ for (const file of files) {
     if (/\.d\.[cm]?ts$/.test(file)) continue;
     for (const spec of specs) {
       const options = candidates(path.dirname(file), spec.split('?')[0]);
-      if (options && !options.some(resolves)) throw Error('missing import ' + spec);
+      if (options && !options.some(resolve)) throw Error('missing import ' + spec);
     }
   } catch (e) {
     console.error(file + ': ' + e.message);
     process.exit(1);
+  }
+}
+
+// ---- modules that import each other ----
+//
+// Every file is fine and every import is there, and still the app dies while it loads: "Cannot
+// access 'x' before initialization". So load the modules in the order a server would, without
+// running them, and see whether one uses at once what another has not got to yet. Everything
+// unclear counts as fine, since work that is held for nothing is worse.
+
+const modules = new Map();
+
+/// Imports, exports and what is used while the module loads.
+function module_(file) {
+  if (modules.has(file)) return modules.get(file);
+  const m = { imports: new Map(), edges: [], exports: new Map(), stars: [], eager: [], side: '' };
+  modules.set(file, m);
+  if (file.endsWith('.json')) return m;
+  const src = fs.readFileSync(file, 'utf8');
+  const program = parse(file, src);
+  const side = program.directives.map(d => d.value.value);
+  m.side = side.includes('use client') ? 'client' : side.includes('use server') ? 'server' : '';
+  const target = spec => {
+    const options = candidates(path.dirname(file), spec.split('?')[0]);
+    const found = options && options.map(resolve).find(Boolean);
+    return found && path.relative('', found);
+  };
+  const name = n => n.name ?? n.value;
+  const kinds = new Map();
+  const declared = d => {
+    if (!d || d.declare) return [];
+    if (d.type === 'VariableDeclaration') {
+      const names = d.declarations.flatMap(v => v.id.type === 'Identifier' ? [v.id.name] : []);
+      names.forEach(n => kinds.set(n, d.kind === 'var' ? 'early' : 'late'));
+      return names;
+    }
+    if (!d.id?.name) return [];
+    kinds.set(d.id.name, d.type === 'ClassDeclaration' ? 'late' : 'early');
+    return [d.id.name];
+  };
+  const used = new Set(), eager = new Map();
+  const use = (n, now) => {
+    used.add(n.name);
+    if (now && !eager.has(n.name)) eager.set(n.name, n.loc.start.line);
+  };
+  // `now`: whether this runs while the module loads.
+  const walk = (n, now) => {
+    if (!n || typeof n.type !== 'string') return;
+    const all = (list, when = now) => (list || []).forEach(c => walk(c, when));
+    switch (n.type) {
+      case 'Identifier': case 'JSXIdentifier': return use(n, now);
+      case 'TSAsExpression': case 'TSSatisfiesExpression': case 'TSNonNullExpression':
+      case 'TSTypeAssertion': case 'TSInstantiationExpression': return walk(n.expression, now);
+      case 'MemberExpression': case 'OptionalMemberExpression':
+        walk(n.object, now);
+        return n.computed && walk(n.property, now);
+      case 'JSXMemberExpression': return walk(n.object, now);
+      case 'JSXAttribute': return walk(n.value, now);
+      case 'ObjectProperty':
+        if (n.computed) walk(n.key, now);
+        return walk(n.value, now);
+      case 'ClassProperty': case 'ClassPrivateProperty': case 'ClassAccessorProperty':
+        all(n.decorators);
+        if (n.computed) walk(n.key, now);
+        return walk(n.value, now && n.static);
+      case 'FunctionDeclaration': case 'FunctionExpression': case 'ArrowFunctionExpression':
+      case 'ObjectMethod': case 'ClassMethod': case 'ClassPrivateMethod':
+        all(n.decorators);
+        if (n.computed) walk(n.key, now);
+        all(n.params, false);
+        return walk(n.body, false);
+      case 'CallExpression': {
+        // A function that is called on the spot.
+        const f = n.callee;
+        if (/^(Arrow)?FunctionExpression$/.test(f.type)) {
+          all(f.params);
+          walk(f.body, now);
+        } else walk(f, now);
+        return all(n.arguments);
+      }
+      case 'LabeledStatement': return walk(n.body, now);
+      case 'BreakStatement': case 'ContinueStatement': return;
+      // Fine with anything, mostly.
+      case 'UnaryExpression': if (n.operator === 'typeof') return walk(n.argument, false);
+    }
+    if (n.type.startsWith('TS') && !/^TS(Enum|Module|Export)/.test(n.type)) return;
+    if (n.declare) return;
+    for (const key in n) {
+      if (key === 'loc' || /Comments$/.test(key)) continue;
+      const c = n[key];
+      Array.isArray(c) ? c.forEach(c => walk(c, now)) : c && typeof c === 'object' && walk(c, now);
+    }
+  };
+  const found = [];
+  for (const n of program.body) {
+    if (n.type === 'ImportDeclaration') {
+      if (n.importKind === 'type' || n.importKind === 'typeof') continue;
+      const names = n.specifiers.filter(s => s.importKind !== 'type');
+      found.push({ to: target(n.source.value), names: names.map(s => s.local.name),
+        bare: !n.specifiers.length });
+      for (const s of names) {
+        const of = s.type === 'ImportDefaultSpecifier' ? 'default'
+          : s.type === 'ImportSpecifier' ? name(s.imported) : '*';
+        m.imports.set(s.local.name, { to: target(n.source.value), of, spec: n.source.value });
+      }
+    } else if (n.type === 'ExportAllDeclaration') {
+      if (n.exportKind === 'type') continue;
+      found.push({ to: target(n.source.value), bare: true });
+      if (!n.exported) m.stars.push(target(n.source.value));
+    } else if (n.type === 'ExportNamedDeclaration') {
+      if (n.exportKind === 'type') continue;
+      const names = n.specifiers.filter(s => s.exportKind !== 'type');
+      if (n.source) {
+        const to = target(n.source.value);
+        if (names.length || !n.specifiers.length) found.push({ to, bare: true });
+        for (const s of names) {
+          if (s.type === 'ExportSpecifier') m.exports.set(name(s.exported), { to, of: name(s.local) });
+        }
+        continue;
+      }
+      for (const local of declared(n.declaration)) m.exports.set(local, { local });
+      for (const s of names) {
+        m.exports.set(name(s.exported), { local: name(s.local) });
+        used.add(name(s.local));
+      }
+      walk(n.declaration, true);
+    } else if (n.type === 'ExportDefaultDeclaration') {
+      const d = n.declaration;
+      const early = d.type === 'FunctionDeclaration' || d.type.startsWith('TS');
+      m.exports.set('default', { kind: early ? 'early' : 'late' });
+      walk(d, true);
+    } else {
+      declared(n);
+      walk(n, true);
+    }
+  }
+  for (const e of m.exports.values()) {
+    const from = e.local && !kinds.has(e.local) && m.imports.get(e.local);
+    if (from) Object.assign(e, from);
+    else if (e.local) e.kind = kinds.get(e.local);
+  }
+  // Compilers drop imports of which only types are used.
+  m.edges = found.filter(f => f.to && (f.bare || f.names.some(n => used.has(n)))).map(f => f.to);
+  m.eager = [...eager].filter(([n]) => m.imports.get(n)?.to && !kinds.has(n));
+  return m;
+}
+
+/// Which module makes this export, if it is one that cannot be used before its line has run.
+function maker(file, of, seen = new Set()) {
+  if (!file || of === '*' || seen.has(file + ' ' + of)) return null;
+  seen.add(file + ' ' + of);
+  const m = module_(file);
+  const e = m.exports.get(of);
+  if (e) return e.to ? maker(e.to, e.of, seen) : e.kind === 'late' ? file : null;
+  for (const to of m.stars) {
+    const found = maker(to, of, seen);
+    if (found) return found;
+  }
+  return null;
+}
+
+/// Everything that can be reached from there, and that too.
+function reach(start, next) {
+  const seen = new Set(start), todo = [...start];
+  while (todo.length) {
+    for (const f of next(todo.pop()) || []) if (!seen.has(f)) seen.add(f), todo.push(f);
+  }
+  return seen;
+}
+
+function loops() {
+  const until = Date.now() + 2000;
+  const script = f => !/\.d\.[cm]?ts$/.test(f);
+  // Roughly first. That is quick, and mostly there is no loop with one of these files.
+  const rough = new Map(), back = new Map();
+  for (const file of all.filter(script)) {
+    const to = new Set();
+    const src = fs.readFileSync(file, 'utf8');
+    for (const [, type, spec] of src.matchAll(
+      /^\s*(?:(?:import|export)\s+(type\s)?[^'"`;]*?from|import)\s*['"]([^'"\n]+)['"]/gm)) {
+      if (type) continue;
+      const options = candidates(path.dirname(file), spec.split('?')[0]);
+      const found = options && options.map(resolve).find(Boolean);
+      if (found) to.add(path.relative('', found));
+    }
+    rough.set(file, to);
+    for (const t of to) back.has(t) ? back.get(t).add(file) : back.set(t, new Set([file]));
+    if (Date.now() > until) return [];
+  }
+  const out = [], told = new Set(), done = new Set();
+  for (const file of files.filter(script)) {
+    if (done.has(file)) continue;
+    const down = reach([file], f => rough.get(f));
+    const up = reach([file], f => back.get(f));
+    const loop = new Set([...down].filter(f => up.has(f)));
+    loop.forEach(f => done.add(f));
+    if (loop.size < 2) continue;
+    // What is loaded first: pages and the like, which nobody imports. Tests are not the app.
+    const test = f => /\.(test|spec|stories|cy)\.|(^|\/)(__tests__|tests?|e2e)\//.test(f);
+    const roots = [...up].filter(f => !back.has(f) && !test(f)).map(f => [f, module_(f).side]);
+    const begun = new Set(roots.map(r => r.join(' ')));
+    for (const [root, side] of roots) {
+      const state = new Map();
+      const load = (f, from) => {
+        if (Date.now() > until) throw Error('too slow');
+        if (state.has(f) || !up.has(f)) return;
+        const m = module_(f);
+        if (from !== undefined && m.side && m.side !== side) {
+          // The other side loads it by itself. Here is only a reference to it.
+          const start = [f, m.side];
+          if (!begun.has(start.join(' '))) begun.add(start.join(' ')), roots.push(start);
+          return;
+        }
+        state.set(f, 'loading');
+        for (const to of m.edges) load(to, f);
+        for (const [name, line] of m.eager) {
+          const { to, of, spec } = m.imports.get(name);
+          const by = maker(to, of);
+          const key = [f, name, by].join(' ');
+          if (by && by !== f && loop.has(f) && state.get(by) === 'loading' && !told.has(key)) {
+            told.add(key);
+            out.push({ key, text: `${f}:${line}: uses ${name} from ${spec} before that is ready: ` +
+              `${by} and this file import each other, and ${root} loads that one first` });
+          }
+        }
+        state.set(f, 'done');
+      };
+      load(root);
+    }
+  }
+  return out;
+}
+
+if (babel && known) {
+  let found = [];
+  try { found = loops(); } catch { /* Then nobody can tell. */ }
+  if (first) fs.writeFileSync(known, JSON.stringify(found.map(l => l.key)));
+  else {
+    const old = JSON.parse(fs.readFileSync(known, { encoding: 'utf8', flag: 'a+' }) || '[]');
+    const bad = found.find(l => !old.includes(l.key));
+    if (bad) {
+      console.error(bad.text);
+      process.exit(1);
+    }
   }
 }

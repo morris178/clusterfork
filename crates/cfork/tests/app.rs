@@ -582,3 +582,53 @@ fn what_is_missing_is_for_whoever_imports_it() {
     wait_for(|| main.read("src/a.ts").contains("missing import ./c"), LONG);
     assert!(!two.read("src/a.ts").contains("last-good"));
 }
+
+/// All files parse and all imports are there, and still the app died while it loaded. Finding that
+/// takes Babel's parser, as Next.js brings it along: here `NODE_PATH` says where it is.
+#[test]
+fn modules_that_import_each_other_are_held_if_that_cannot_load() {
+    let modules = std::env::var("NODE_PATH").unwrap_or_default();
+    if !PathBuf::from(&modules).join("@babel/parser").exists() {
+        eprintln!("skipped: no @babel/parser in NODE_PATH");
+        return;
+    }
+    let p = Project::new(&[
+        // Like this from the start, and nobody's fault.
+        ("old/page.ts", "import { x } from './x';\nexport const page = () => x;\n"),
+        ("old/x.ts", "import { y } from './y';\nexport const x = 1;\nexport const z = y;\n"),
+        ("old/y.ts", "import { x } from './x';\nexport const y = [x];\n"),
+        ("src/all.ts", "export class No extends Error {}\nexport const all = {};\n"),
+        ("src/page.ts", "import { play } from './play';\nexport const page = () => play();\n"),
+        ("src/play.ts", "export const play = () => 1;\n"),
+    ]);
+    let mut a = p.agent("First");
+    let mut cfork = p.command("cfork");
+    cfork.env("NODE_PATH", modules);
+    let s = Server::start(cfork, &["last-good"], WAIT);
+    let held = |text: &str| s.err.lock().unwrap().contains(text);
+    s.expect("old/y.ts", "import { x } from './x';\nexport const y = [x];\n");
+    a.write("old/y.ts", "import { x } from './x';\nexport const y = [x, 2];\n");
+    s.expect("old/y.ts", "import { x } from './x';\nexport const y = [x, 2];\n");
+    // Only a type, only later, or a function: that loads.
+    let fine = "import type { All } from './all';\nimport { No } from './all';\n\
+                export type My = All;\nexport const play = () => new No();\n";
+    let all = "import { play } from './play';\nexport class No extends Error {}\n\
+               export type All = typeof play;\nexport function all() {\n  return { play };\n}\n";
+    a.write("src/all.ts", all);
+    a.write("src/play.ts", fine);
+    s.expect("src/play.ts", fine);
+    s.expect("src/all.ts", all);
+    // The page loads play.ts first, that loads all.ts, and there is no `play` yet.
+    let bad = all
+        .replace("export function all() {\n  return { play };\n}", "export const all = { play };");
+    a.write("src/all.ts", &bad);
+    wait_for(|| held("src/all.ts:4: uses play from ./play before that is ready"), LONG);
+    s.expect("src/all.ts", all);
+    assert!(a.bash("true").contains("and src/page.ts loads that one first"));
+    // A file of its own for what both need.
+    a.write("src/no.ts", "export class No extends Error {}\n");
+    let fine = fine.replace("{ No } from './all'", "{ No } from './no'");
+    a.write("src/play.ts", &fine);
+    s.expect("src/play.ts", &fine);
+    s.expect("src/all.ts", &bad);
+}
