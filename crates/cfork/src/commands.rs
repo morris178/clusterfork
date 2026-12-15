@@ -536,8 +536,9 @@ impl Core {
             vec![a.key.clone()]
         } else {
             let branch = self.branch_named(to, "")?;
-            let of = |a: &&crate::agents::Agent| a.branch == branch && a.sub.is_none() && a.live();
-            let found = self.agents.values().filter(of).max_by_key(|a| a.last);
+            let of = |a: &&crate::agents::Agent| a.branch == branch && a.sub.is_none();
+            // A session that has ended may still be reached.
+            let found = self.agents.values().filter(of).max_by_key(|a| (a.live(), a.last));
             found.map(|a| a.key.clone()).into_iter().collect()
         };
         if keys.is_empty() {
@@ -557,14 +558,26 @@ impl Core {
             let agent = &self.agents[&key];
             let name = agent.name.clone();
             let entry = Entry::Tell { from: from.into(), to: name.clone(), text: text.into() };
-            let idle = agent.idle;
+            let (idle, live) = (agent.idle, agent.live());
+            let resume = match agent.harness {
+                Harness::Codex => format!("codex resume {}", agent.session),
+                _ => format!("claude --resume {}", agent.session),
+            };
             // Nothing would reach an idle agent before its next prompt. Where its host can do that, this is one.
             if self.wake(&key, &format!("[clusterfork] message from {from}: {text}")) {
-                said.push(format!("{name} was idle, so it gets this as a new turn."));
+                said.push(if live {
+                    format!("{name} was idle, so it gets this as a new turn.")
+                } else {
+                    format!(
+                        "{name} was no longer at work, so it gets this as a new turn in its thread."
+                    )
+                });
                 self.model.store.note(self.model.pos(), &entry)?;
                 continue;
             }
-            said.push(if idle {
+            said.push(if !live {
+                format!("{name} is no longer at work. It only sees this if somebody opens its session again: `{resume}`.")
+            } else if idle {
                 format!("{name} is idle and will see it with its next prompt.")
             } else {
                 format!("{name} will see it with its next step.")

@@ -67,7 +67,7 @@ Whole-folder Git commands by agents (`git stash`, `git reset --hard`, `git check
 | `cfork why <file>:<line>` | Who wrote a line and with which task, and what was there before |
 | `cfork log [branch\|file] [-n N]` | What was recorded, newest first |
 | `cfork diff <branch>` | A branch's uncommitted work as a patch |
-| `cfork tell <branch\|human\|all> <text>` | Message an agent. A working agent reads it with its next step, while a message typed into its chat may wait until its turn ends. An idle agent is woken up in T3 Code, and Codex also in a terminal. |
+| `cfork tell <branch\|human\|all> <text>` | Message an agent. A working agent reads it with its next step, while a message typed into its chat may wait until its turn ends. An idle agent is woken up in T3 Code, also after its session has ended, and Codex also in a terminal. |
 | `cfork hide <branch\|e12>`, `cfork unhide …` | Take a branch or a single edit out of the folder, with what was built on it, and put it back. An agent whose branch is hidden goes on in a private copy. |
 | `cfork yield <e12>` | Settle a clash by keeping what is in the file |
 | `cfork try --hidden <name>` | Start a private attempt that others don't see |
@@ -316,7 +316,7 @@ With the hooks running, Codex agents get the same notes, branches and commands a
 | Waking an idle agent in T3 Code | Yes | Yes, a few seconds after its first prompt. Codex doesn't say which thread it is in, so Clusterfork asks T3 Code for the one where that prompt was typed. If two have the same, it takes the agent's first `cfork` command to tell. |
 | A long note at the end of a turn | No limit met so far | Codex shows at most 2500 tokens of it |
 
-Tried with codex-cli 0.177.4: `codex exec`, a terminal session, Claude Code and Codex in the same files, and Codex's app server started as T3 Code does it. In T3 Code itself, Codex was tried in full access: its thread was listed under its title, its patches were credited, it was woken while idle, and it changed the same function as a Claude Code thread, one after the other. Not tried there: the other modes, and a clash between two threads.
+Tried with codex-cli 0.177.4: `codex exec`, a terminal session, Claude Code and Codex in the same files, and Codex's app server started as T3 Code does it. In T3 Code itself, Codex was tried in full access: its thread was listed under its title, its patches were credited, it was woken while idle, and it changed the same function as a Claude Code thread, one after the other. While both were working in steps of 2 seconds, it took 5.7 seconds from a message by Codex until Claude Code acted on it, and 4.1 seconds the other way round, measured once each. Not tried there: the other modes, and a clash between two threads.
 
 ## Known limits
 

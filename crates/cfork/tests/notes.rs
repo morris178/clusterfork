@@ -1,6 +1,7 @@
 //! What agents are told: to whom, how much, and whether there is something to do.
 mod harness;
 use harness::{Project, wait_for};
+use serde_json::json;
 use std::time::Duration;
 
 fn shop() -> Project {
@@ -283,4 +284,39 @@ fn an_agent_counts_from_its_first_step() {
     let cows = p.agent("Count cows");
     assert!(goats.bash("cfork tell count-cows Hello").contains("count-cows will see it"));
     assert!(cows.stop().contains("Hello"));
+}
+
+/// T3 Code ends the session of a thread that is done. The thread is still there.
+#[test]
+fn who_has_left_can_be_written_to() {
+    let p = Project::new(&[("a.py", "A = 1\n")]);
+    let cli =
+        t3(&p, r#"test "$2" = send && echo "$@" > "$HOME/new" && mv "$HOME/new" "$HOME/sent""#);
+    let sent = p.root.parent().unwrap().join("home/sent");
+    let goats = p.agent("Count goats");
+    let mut sheep = p.agent_in_t3("Count sheep", "thread-7", &cli);
+    sheep.read("a.py");
+    sheep.edit("a.py", "1", "2");
+    sheep.bash("cfork land -m Count");
+    sheep.hook("SessionEnd", json!({}));
+    let said = goats.bash("cfork tell all Lunch");
+    assert!(!said.contains("count-sheep"), "{said}");
+    let said = goats.bash("cfork tell count-sheep One more");
+    assert!(
+        said.contains("count-sheep was no longer at work, so it gets this as a new turn"),
+        "{said}"
+    );
+    wait_for(|| sent.exists(), Duration::from_secs(20));
+    let text = std::fs::read_to_string(&sent).unwrap();
+    assert!(text.starts_with("thread send thread-7 [clusterfork] message from"), "{text}");
+
+    // In a terminal somebody has to open it again, and then it is there.
+    let cows = p.agent("Count cows");
+    cows.bash("true");
+    cows.hook("SessionEnd", json!({}));
+    let said = goats.bash("cfork tell count-cows Hello");
+    assert!(said.contains("no longer at work") && said.contains("claude --resume"), "{said}");
+    cows.hook("SessionStart", json!({ "source": "resume" }));
+    let said = cows.hook("UserPromptSubmit", json!({ "prompt": "Go on" })).to_string();
+    assert!(said.contains("Hello"), "{said}");
 }
