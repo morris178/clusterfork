@@ -307,6 +307,7 @@ fn only_the_person_can_say_always() {
     assert!(!p.cfork(&init).contains("without asking"));
 }
 
+#[cfg(target_os = "linux")] // Elsewhere nobody looks for it.
 #[test]
 fn a_codex_without_hooks_does_not_go_unnoticed() {
     let p = project();
@@ -314,8 +315,10 @@ fn a_codex_without_hooks_does_not_go_unnoticed() {
     // It is called like Codex, and at work in the folder.
     let at = p.root.join("../home/elsewhere/codex");
     std::fs::create_dir_all(at.parent().unwrap()).unwrap();
-    std::fs::copy("/bin/sleep", &at).unwrap();
-    let mut codex = p.command(at.to_str().unwrap()).arg("60").stdin(Stdio::null()).spawn().unwrap();
+    // Not `sleep`, which on some systems is one program with many others and goes by its name.
+    std::fs::copy("/bin/sh", &at).unwrap();
+    let mut codex = p.command(at.to_str().unwrap());
+    let mut codex = codex.args(["-c", "sleep 60; true"]).stdin(Stdio::null()).spawn().unwrap();
     p.cfork(&["status"]);
     p.put("src/a.py", "A = 3\n");
     wait_for(|| silent(&p), Duration::from_secs(20));
