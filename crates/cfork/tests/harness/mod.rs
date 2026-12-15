@@ -25,8 +25,13 @@ pub struct Project {
     replaced: Mutex<Vec<(PathBuf, Option<String>)>>,
 }
 
-pub fn kill(pid: String) {
-    let _ = Command::new("kill").args(["-9", &pid]).stderr(Stdio::null()).status();
+/// Never with the program `kill` and a group: Ubuntu 24.04 has one that takes `-123` for `-1`, and
+/// that is every process of whoever runs these tests.
+pub fn kill(pid: impl AsRef<str>) {
+    use rustix::process::{Pid, Signal, kill_process};
+    if let Some(pid) = pid.as_ref().trim().parse().ok().and_then(Pid::from_raw) {
+        let _ = kill_process(pid, Signal::KILL);
+    }
 }
 
 pub fn wait_for(mut done: impl FnMut() -> bool, time: Duration) {
@@ -321,7 +326,8 @@ pub struct Background {
 impl Background {
     /// As Claude Code does it at the time limit: the shell and its process group.
     pub fn kill(&mut self) {
-        kill(format!("-{}", self.child.id()));
+        let group = rustix::process::Pid::from_child(&self.child);
+        let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
         self.child.wait().unwrap();
     }
 

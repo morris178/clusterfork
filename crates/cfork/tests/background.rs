@@ -128,7 +128,7 @@ fn kill_all(p: &Project) {
         let line = std::fs::read(at.join("cmdline")).unwrap_or_default();
         let here = std::fs::read_link(at.join("cwd")).is_ok_and(|d| d == p.root);
         if here && String::from_utf8_lossy(&line).contains("made.txt") {
-            harness::kill(entry.file_name().into_string().unwrap());
+            harness::kill(entry.file_name().to_string_lossy());
         }
     }
 }
