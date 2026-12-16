@@ -9,7 +9,6 @@
 //!   it, with the full input. There the edit is applied to the copy the model had read.
 
 use crate::agents::{Agent, Codex, Copy, Harness, Hooks, Item, Pending};
-use crate::core::UNATTRIBUTED;
 use crate::core::{Core, apply_tool, same_text};
 use crate::kinds;
 use crate::measure::Measure;
@@ -80,9 +79,7 @@ impl Core {
                         BTreeSet::new()
                     }
                 };
-                let agent = self.agents.get_mut(&key).expect("identified");
-                let first = !std::mem::replace(&mut agent.introduced, true);
-                let hello = if first { self.introduction(&key) } else { None };
+                let hello = self.hello(&key);
                 let news = self.deliver_after(&key, None, &old);
                 context(&event, [hello, news].into_iter().flatten().collect())
             }
@@ -92,8 +89,12 @@ impl Core {
                 agent.unbatched += 1;
                 if agent.unbatched > 20 {
                     // No batch events here, so this is the place for notes.
-                    if let Some(news) = self.deliver(&key) {
-                        out["additionalContext"] = news.into();
+                    let sub = self.agents[&key].sub.is_some();
+                    let hello = if sub { self.hello(&key) } else { None };
+                    let news: Vec<String> =
+                        [hello, self.deliver(&key)].into_iter().flatten().collect();
+                    if !news.is_empty() {
+                        out["additionalContext"] = news.join("\n").into();
                     }
                 }
                 if out.is_null() {
@@ -106,8 +107,10 @@ impl Core {
             "PostToolBatch" => {
                 self.agents.get_mut(&key).expect("identified").unbatched = 0;
                 let (first, whole) = self.recover_refused(&key, &input["tool_calls"]);
+                let sub = self.agents[&key].sub.is_some();
+                let hello = if sub { self.hello(&key) } else { None };
                 let news = self.deliver_after(&key, first, &whole);
-                context(&event, news.into_iter().collect())
+                context(&event, [hello, news].into_iter().flatten().collect())
             }
             "Stop" | "SubagentStop" => self.before_stop(&key, input),
             "SessionEnd" => {
@@ -214,22 +217,33 @@ impl Core {
             Some(sub) => {
                 let key = format!("{session}/{sub}");
                 if !self.agents.contains_key(&key) {
-                    let parent = self.agents.get(session)?.clone();
+                    let lead = self.agents.get(session)?.clone();
                     let kind = input["agent_type"].as_str().unwrap_or("helper");
                     let plain = matches!(kind, "general-purpose" | "default");
                     let kind = if plain { "helper" } else { kind };
                     let kind = util::slug(kind).unwrap_or_else(|| "helper".into());
-                    let taken = self.agents.values().map(|a| a.name.clone()).collect();
-                    let name = util::unique(&format!("{}/{kind}", parent.branch), &taken);
+                    let mut taken = self.taken();
+                    taken.extend(self.agents.values().map(|a| a.name.clone()));
+                    let name = util::unique(&format!("{}/{kind}", lead.branch), &taken);
+                    // In a private copy there is one branch. There it works with whoever started
+                    // it, or it would not see what it is to go on with.
+                    let hidden = self.model.is_hidden(&lead.branch);
                     let agent = Agent {
                         key: key.clone(),
                         sub: Some(sub.into()),
+                        branch: if hidden { lead.branch.clone() } else { name.clone() },
                         name,
-                        introduced: true,
+                        introduced: false,
+                        idle: false,
+                        // What the other one is at may be any part of it.
+                        doing: String::new(),
+                        was: BTreeSet::new(),
                         inbox: vec![],
                         watch: BTreeSet::new(),
+                        shown: BTreeSet::new(),
+                        leans: BTreeSet::new(),
                         knows: Default::default(),
-                        ..parent
+                        ..lead
                     };
                     self.agents.insert(key.clone(), agent);
                 }
@@ -317,6 +331,7 @@ impl Core {
                 introduced: false,
                 first_prompt: None,
                 unbatched: 0,
+                left: 0,
                 knows: Default::default(),
             };
             self.agents.insert(session.into(), agent);
@@ -329,12 +344,17 @@ impl Core {
                 agent.said = said();
             }
             if !agent.named
-                && self.model.edits_of(&agent.branch).next().is_none()
+                && !self
+                    .model
+                    .branches()
+                    .any(|b| *b == agent.branch || model::is_below(b, &agent.branch))
                 && let Some((name, _)) = task
             {
-                agent.branch = name;
+                let old = std::mem::replace(&mut agent.branch, name);
                 agent.name = agent.branch.clone();
                 agent.named = true;
+                let new = agent.branch.clone();
+                self.rename_below(session, &old, &new);
             }
         }
         if let Some(program) = text("CFORK_CODEX") {
@@ -732,8 +752,7 @@ impl Core {
     fn stopped_by_others(&mut self, key: &str, args: &Value, output: &str) {
         let command = args["command"].as_str().unwrap_or_default();
         let agent = &self.agents[key];
-        let (branch, name, is_sub) =
-            (agent.branch.clone(), agent.name.clone(), agent.sub.is_some());
+        let (branch, name) = (agent.branch.clone(), agent.name.clone());
         // In a copy already, or a search that prints columns.
         let other = ["cfork check", "cfork land", "--column", "--vimgrep"];
         if self.private.contains_key(&branch) || other.iter().any(|o| command.contains(o)) {
@@ -751,14 +770,12 @@ impl Core {
         for (path, line) in places {
             let blame = self.model.blame(&merged, &path);
             let Some(why) = line.checked_sub(1).and_then(|l| blame.get(l)) else { continue };
-            let Some((edit, _)) = self.model.edit(why.edit) else { continue };
-            // Subagents share a branch, but each can have its own part alone.
-            let near = edit.by.branch == branch;
-            let own = near && (!is_sub || edit.by.author == name || edit.by.author == UNATTRIBUTED);
+            let Some((edit, meta)) = self.model.edit(why.edit) else { continue };
+            let own = edit.by.branch == branch || meta.may.contains(&name);
             if own || edit.by.branch == "git" || self.model.landed.contains(&why.edit) {
                 continue;
             }
-            let theirs = if near { &edit.by.author } else { &edit.by.branch }.clone();
+            let theirs = edit.by.branch.clone();
             let (now, who) = (util::now_ms(), edit.by.author.clone());
             let told = self.hinted.entry((key.into(), theirs)).or_insert(0);
             if now - std::mem::replace(told, now) < 600_000 {
@@ -958,7 +975,7 @@ impl Core {
             Item::Clash { loser, lost } => *lost && open.contains(loser),
             Item::Tell { .. } | Item::Todo(_) => true,
             Item::Issue(key) => self.issues.contains_key(key),
-            Item::News(_) | Item::Presence { .. } => false,
+            Item::News(_) | Item::Presence { .. } | Item::Left(_) => false,
         });
         // A text that somebody waits for must not become an answer to our notes.
         if urgent
@@ -988,6 +1005,9 @@ impl Core {
         agent.ended = true;
         agent.watch.clear();
         let (inbox, name) = (std::mem::take(&mut agent.inbox), agent.name.clone());
+        // Work on its own branch that nobody has committed must not be overlooked.
+        let last = self.model.unlanded(&name).last().copied();
+        let left = last.filter(|e| *e > std::mem::replace(&mut agent.left, *e));
         let lead = self.reach(key);
         for item in inbox {
             let item = match item {
@@ -1000,6 +1020,11 @@ impl Core {
             if let Some(agent) = self.agents.get_mut(&lead).filter(|_| lead != key) {
                 agent.push(item);
             }
+        }
+        if left.is_some()
+            && let Some(agent) = self.agents.get_mut(&lead).filter(|_| lead != key)
+        {
+            agent.push(Item::Left(name));
         }
         self.touch(&lead);
     }

@@ -617,6 +617,14 @@ impl<'a> Agent<'a> {
         self.bash(&format!("cfork {}", quoted.join(" ")))
     }
 
+    /// A command of cfork that does not go well, and what it says.
+    pub fn fails(&self, args: &[&str]) -> String {
+        let quoted: Vec<String> = args.iter().map(|a| format!("'{a}'")).collect();
+        let said = self.bash(&format!("cfork {} || echo FAILED", quoted.join(" ")));
+        assert!(said.contains("FAILED"), "cfork {args:?} should have failed: {said}");
+        said
+    }
+
     pub fn stop(&self) -> String {
         note(&self.hook("Stop", json!({ "stop_hook_active": false })))
     }

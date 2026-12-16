@@ -10,6 +10,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use cfork_core::{
     Actor, At, AuditIssue, Clash, Edit, Engine, Event, FileId, Id, Kind, Role, Target, View, Why,
 };
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
@@ -115,7 +116,7 @@ impl Model {
         }
         let rows = store.events()?;
         let (events, meta): (Vec<Event>, Vec<Meta>) = rows.into_iter().unzip();
-        let engine = Engine::replay(base, events).map_err(|e| anyhow!("replaying the log: {e}"))?;
+        let engine = replay(&store, epoch.first, base, events)?;
         let mut model = Model {
             store,
             meta,
@@ -685,6 +686,94 @@ impl Model {
         }
         Ok(())
     }
+}
+
+/// What a log of 0.1.3 becomes: how many of its events had subagents on the branch of the agent
+/// that started them, in which log.
+#[derive(Serialize, Deserialize)]
+struct Split {
+    first: Id,
+    through: Id,
+}
+
+/// Until 0.1.3 a subagent's edits were on the branch of the agent that started it. They move to
+/// one of their own here, unless any file or clash would be another one then: if the whole branch
+/// was hidden, for instance. The log itself stays as it is.
+fn replay(
+    store: &Store,
+    first: Id,
+    base: Vec<(String, Vec<u8>)>,
+    events: Vec<Event>,
+) -> Result<Engine> {
+    let replay =
+        |base, events| Engine::replay(base, events).map_err(|e| anyhow!("replaying the log: {e}"));
+    let split = |events: &[Event], through: usize| {
+        let mut events = events.to_vec();
+        for event in events.iter_mut().take(through) {
+            if let Event::Edit(e) = event
+                && is_below(&e.by.author, &e.by.branch)
+            {
+                e.by.branch.clone_from(&e.by.author);
+            }
+        }
+        events
+    };
+    let known = store.load::<Split>("split")?.pop().filter(|s| s.first == first);
+    if let Some(known) = known {
+        let events = split(&events, known.through as usize);
+        return replay(base, events);
+    }
+    let all = events.len();
+    let new = split(&events, all);
+    let decided = |through| store.save("split", &Split { first, through });
+    if new == events {
+        decided(0)?;
+        return replay(base, events);
+    }
+    let old = replay(base.clone(), events)?;
+    // It may not get through at all.
+    let new = catch_unwind(AssertUnwindSafe(|| replay(base, new)));
+    if let Ok(Ok(new)) = new
+        && same(&old, &new)
+    {
+        decided(all as Id)?;
+        return Ok(new);
+    }
+    eprintln!("what subagents did before this version stays with the agents that started them");
+    decided(0)?;
+    Ok(old)
+}
+
+/// Whether two ways to read a log show the same files, and the same still to be settled.
+fn same(a: &Engine, b: &Engine) -> bool {
+    let at = At::merged(a.head());
+    let files = a.files(&at);
+    let open = |e: &Engine| -> BTreeSet<(Id, Vec<Id>)> {
+        e.clashes(&at).into_iter().map(|c| (c.loser, c.winners)).collect()
+    };
+    // The others are as in the commit, and there may be thousands.
+    let edited: HashSet<FileId> = a
+        .log()
+        .iter()
+        .filter_map(|e| match e {
+            Event::Edit(e) => Some(e.file),
+            _ => None,
+        })
+        .collect();
+    let edited = files.iter().filter(|(_, f)| edited.contains(f));
+    files == b.files(&at)
+        && edited.map(|(path, _)| path).all(|p| a.render(&at, p) == b.render(&at, p))
+        && open(a) == open(b)
+}
+
+/// Whether a name is that of a subagent of another one, as "shop/helper" is of "shop".
+pub fn is_below(name: &str, lead: &str) -> bool {
+    name.strip_prefix(lead).is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// The agent that started all of a group, by name.
+pub fn lead_of(name: &str) -> &str {
+    name.split('/').next().unwrap_or(name)
 }
 
 pub(crate) fn encode(bytes: &[u8]) -> (Vec<u8>, Option<String>) {

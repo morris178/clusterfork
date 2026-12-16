@@ -7,6 +7,7 @@
 use crate::agents::{Harness, Item};
 use crate::core::Core;
 use crate::daemon;
+use crate::model;
 use crate::util;
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -52,7 +53,9 @@ impl Core {
     /// Edits carry the name of their branch for good, so it can only change before the first.
     fn can_rename(&self, key: &str) -> bool {
         self.agents.get(key).is_some_and(|a| {
-            let unused = self.model.edits_of(&a.branch).next().is_none();
+            // Its subagents' branches begin with its name.
+            let of = |b: &String| *b == a.branch || model::is_below(b, &a.branch);
+            let unused = !self.model.branches().any(of);
             unused && !a.ended && !a.titled && !self.private.contains_key(&a.branch)
         })
     }
@@ -64,24 +67,30 @@ impl Core {
         let mut taken = self.taken();
         taken.remove(&old);
         let new = util::unique(&name, &taken);
-        for a in self.agents.values_mut().filter(|a| a.session == session && a.branch == old) {
-            a.titled = true;
-            if new == old {
-                continue;
-            }
-            let rest = a.name.strip_prefix(&old[..]).unwrap_or_default().to_string();
-            (a.branch, a.name) = (new.clone(), format!("{new}{rest}"));
-            a.named = true;
-            a.was.insert(old.clone());
-            if a.sub.is_none() {
-                a.doing = util::short(title);
-                a.push(Item::News(format!(
-                    "your branch is called `{new}` now, after this thread: `cfork land {new} -m \
-                     \"...\"`"
-                )));
-            }
+        let agent = self.agents.get_mut(key).expect("found above");
+        agent.titled = true;
+        if new == old {
+            return self.touch_session(&session);
         }
+        (agent.branch, agent.name, agent.named) = (new.clone(), new.clone(), true);
+        agent.was.insert(old.clone());
+        agent.doing = util::short(title);
+        agent.push(Item::News(format!(
+            "your branch is called `{new}` now, after this thread: `cfork land {new} -m \"...\"`"
+        )));
+        self.rename_below(&session, &old, &new);
         self.touch_session(&session);
+    }
+
+    /// Its subagents go along with an agent that got another name.
+    pub fn rename_below(&mut self, session: &str, old: &str, new: &str) {
+        let subs = self.agents.values_mut().filter(|a| a.session == session && a.sub.is_some());
+        for a in subs.filter(|a| model::is_below(&a.name, old)) {
+            let name = format!("{new}{}", &a.name[old.len()..]);
+            let was = std::mem::replace(&mut a.name, name.clone());
+            a.branch = name;
+            a.was.insert(was);
+        }
     }
 
     /// Names a new branch cannot have.

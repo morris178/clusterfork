@@ -399,6 +399,43 @@ fn commands_know_who_calls_them() {
     assert!(codex.sh("git add -A && git commit -m x").contains("cfork land look-around"));
 }
 
+/// Each on its branch, also when they run the same command at the same moment.
+#[test]
+fn subagents_land_their_own_work() {
+    let p = Project::new(SRC);
+    let codex = Codex::new(&p, "Look around");
+    let (one, two) = (codex.subagent(), codex.subagent());
+    let said = one.change("src/b.py", "B = 1\n", "B = 4\n");
+    assert!(said.contains("branch `look-around/helper`") && said.contains("cfork land"), "{said}");
+    two.change("src/a.py", "    return 2\n", "    return 3\n");
+    let go = p.root.join("../go");
+    std::thread::scope(|s| {
+        let land = "until [ -e ../go ]; do sleep 0.02; done; cfork land -m Mine";
+        let runs = [&one, &two].map(|agent| s.spawn(move || agent.sh(land)));
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        std::fs::write(go, "").unwrap();
+        for (run, name) in
+            runs.into_iter().zip(["look-around/helper as", "look-around/helper-2 as"])
+        {
+            let said = run.join().unwrap();
+            assert!(said.contains(name) && said.contains("1 file"), "{said}");
+        }
+    });
+    assert!(p.git(&["status", "--short"]).is_empty());
+    // It hears a message before it ends, and whoever started it what comes later.
+    one.change("src/b.py", "B = 4\n", "B = 5\n");
+    codex.sh("cfork tell look-around/helper 'five is fine'");
+    let said = note(&one.hook("SubagentStop", json!({ "stop_hook_active": false })));
+    assert!(said.contains("five is fine"), "{said}");
+    assert!(one.hook("SubagentStop", json!({ "stop_hook_active": true })).is_null());
+    let said = codex.sh("true");
+    assert!(
+        said.contains("look-around/helper finished with uncommitted edits in src/b.py"),
+        "{said}"
+    );
+    p.sound();
+}
+
 #[test]
 fn an_idle_one_is_woken() {
     let p = Project::new(SRC);

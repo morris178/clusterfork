@@ -6,6 +6,7 @@ use crate::builds::{self, Kept};
 use crate::commands::{Reply, say};
 use crate::core::{Core, UNATTRIBUTED};
 use crate::git_out::{FileNow, commit_tree, export, land_files, sync_index, write_tree};
+use crate::model::{is_below, lead_of};
 use crate::notes::ranges;
 use crate::repo::Repo;
 use crate::store::Entry;
@@ -60,6 +61,8 @@ struct Along {
 
 struct Plan {
     branch: String,
+    /// That and its subagents', if they were asked for.
+    group: BTreeSet<String>,
     all: bool,
     /// The branch's edits, and what was claimed with `--with`.
     own: BTreeSet<Id>,
@@ -72,6 +75,8 @@ struct Plan {
     hidden: Vec<String>,
     /// Left out with `--without`.
     asked: Vec<String>,
+    /// Its subagents' branches with work that stays uncommitted.
+    below: Vec<String>,
     /// Why it cannot land as it is.
     stops: Vec<String>,
 }
@@ -83,81 +88,17 @@ impl Waiting {
 }
 
 impl Core {
-    // ---- whose work ----
-    //
-    // A main agent and its subagents share a branch. Each of them can be named like a branch, and
-    // then it is about their own edits only.
-
-    /// A branch, or a subagent. To a subagent `me` is itself, not all who share its branch.
-    pub fn part_named(&self, text: &str, me: &str, author: &str) -> Result<String> {
-        if matches!(text, "" | "me" | "mine") {
-            return Ok(if self.is_subagent(author) { author } else { me }.into());
-        }
-        if self.is_subagent(text) {
-            return Ok(text.into());
-        }
-        // "helper-2" among those who share the caller's branch, or the only one of that name.
-        let ends = |a: &&Agent| a.sub.is_some() && a.name.ends_with(&format!("/{text}"));
-        let found: Vec<&Agent> = self.agents.values().filter(ends).collect();
-        let near: Vec<&&Agent> = found.iter().filter(|a| a.branch == me).collect();
-        match (&near[..], &found[..]) {
-            ([one], _) => Ok(one.name.clone()),
-            ([], [one]) => Ok(one.name.clone()),
-            _ => self.branch_named(text, me),
-        }
-    }
-
-    fn is_subagent(&self, name: &str) -> bool {
-        self.agents.values().any(|a| a.sub.is_some() && a.name == name)
-            || name.rsplit_once('/').is_some_and(|(branch, _)| {
-                let by = |e: Id| self.model.edit(e).is_some_and(|(e, _)| e.by.author == name);
-                self.model.branches().any(|b| b == branch)
-                    && !self.model.branches().any(|b| b == name)
-                    && self.model.edits_of(branch).any(by)
-            })
-    }
-
-    /// The branch that a part's edits are on.
-    fn branch_of<'a>(&'a self, part: &'a str) -> &'a str {
-        let agent = self.agents.values().find(|a| a.sub.is_some() && a.name == part);
-        match agent {
-            Some(a) => &a.branch,
-            None if self.is_subagent(part) => part.rsplit_once('/').map_or(part, |p| p.0),
-            None => part,
-        }
-    }
-
-    /// Its edits that no commit contains yet.
-    pub fn unlanded_of(&self, part: &str) -> BTreeSet<Id> {
-        let mut edits = self.model.unlanded(self.branch_of(part));
-        if self.is_subagent(part) {
-            edits.retain(|&e| self.model.edit(e).is_some_and(|(e, _)| e.by.author == part));
-        }
-        edits
-    }
-
-    /// What the files look like with a part's work and nothing else that is uncommitted.
-    pub fn part_at(&self, part: &str) -> At {
-        if !self.is_subagent(part) {
-            return self.model.branch_at(part);
-        }
-        let set = self.model.land_set_of(self.unlanded_of(part));
-        At::set(self.model.landed.iter().copied().chain(set), self.model.pos())
-    }
-
-    /// Whose edit it is, seen from a part: the subagent if it is on the same branch.
-    fn owner(&self, edit: &cfork_core::Edit, part: &str) -> String {
-        let near = self.is_subagent(part) && edit.by.branch == self.branch_of(part);
-        if near { &edit.by.author } else { &edit.by.branch }.clone()
-    }
-
-    /// Edits on the branch of a part by one of those who share it, and nobody knows whom.
-    fn unclear_near(&self, part: &str) -> BTreeSet<Id> {
-        let mut edits = self.model.unlanded(self.branch_of(part));
+    /// Edits by one of a group, and nobody knows which. They are on the branch of the agent that
+    /// started them all.
+    fn unclear_near(&self, branch: &str) -> BTreeSet<Id> {
+        let mut edits = match lead_of(branch) {
+            lead if lead != branch => self.model.unlanded(lead),
+            _ => BTreeSet::new(),
+        };
         edits.retain(|&e| {
             let edit = self.model.edit(e);
             edit.is_some_and(|(e, meta)| {
-                e.by.author == UNATTRIBUTED && meta.may.iter().any(|m| m == part)
+                e.by.author == UNATTRIBUTED && meta.may.iter().any(|m| m == branch)
             })
         });
         edits
@@ -165,29 +106,41 @@ impl Core {
 
     // ---- what a landing contains ----
 
-    fn plan_landing(&self, args: &Value, me: &str, author: &str) -> Result<Plan> {
+    fn plan_landing(&self, args: &Value, me: &str) -> Result<Plan> {
         let waited = args["waited"].as_str().map(|b| self.waited(b)).transpose()?;
         let all = args["all"] == true;
-        let (branch, own): (String, BTreeSet<Id>) = if all {
+        let named = args["branch"].as_str().unwrap_or_default();
+        let (branch, mut group, own): (String, BTreeSet<String>, BTreeSet<Id>) = if all {
             let shown = self.model.branches().filter(|b| !self.model.is_hidden(b));
             let edits = shown.flat_map(|b| self.model.unlanded(b)).collect();
-            (EVERYBODY.into(), edits)
+            (EVERYBODY.into(), BTreeSet::new(), edits)
         } else if let Some(w) = waited {
             let open = |e: &Id| !self.model.landed.contains(e);
-            (w.branch.clone(), w.edits.iter().copied().filter(open).collect())
+            let own: BTreeSet<Id> = w.edits.iter().copied().filter(open).collect();
+            let branches = own.iter().filter_map(|&e| Some(&self.model.edit(e)?.0.by.branch));
+            let group = branches.filter(|b| is_below(b, &w.branch)).cloned().collect();
+            (w.branch.clone(), group, own)
         } else {
-            let branch =
-                self.part_named(args["branch"].as_str().unwrap_or_default(), me, author)?;
-            let mut own = self.unlanded_of(&branch);
+            let branch = self.branch_named(named, me)?;
+            let mut group = self.group_named(named, me, args)?;
+            group.retain(|b| *b == branch || !self.model.is_hidden(b));
+            let mut own: BTreeSet<Id> = group.iter().flat_map(|b| self.model.unlanded(b)).collect();
             for what in args["with"].as_array().into_iter().flatten().filter_map(Value::as_str) {
                 own.extend(self.claimed(what, &branch)?);
             }
-            (branch, own)
+            (branch, group, own)
         };
-        let on = self.branch_of(&branch);
-        if self.model.is_hidden(on) {
-            bail!("{on} is hidden; `cfork unhide {on}` first");
+        group.insert(branch.clone());
+        if self.model.is_hidden(&branch) {
+            bail!("{branch} is hidden; `cfork unhide {branch}` first");
         }
+        let below = |b: &&String| {
+            !all && is_below(b, &branch) && !group.contains(*b) && {
+                let edits = self.model.unlanded(b);
+                !self.model.is_hidden(b) && edits != self.passing(&edits)
+            }
+        };
+        let below: Vec<String> = self.model.branches().filter(below).cloned().collect();
         // What somebody took out of the folder is not to turn up in a commit.
         let gone = self.hidden_edits();
         let hidden = self.files_of(own.intersection(&gone), None);
@@ -205,11 +158,20 @@ impl Core {
                 (false, _) => " but hidden edits",
                 _ => "",
             };
-            bail!("{branch} has nothing{but} that is not committed yet");
+            let theirs = match below.first() {
+                Some(_) => format!(
+                    ". Its subagents have: {}. `cfork land {branch} --with-subagents` commits that",
+                    below.join(", ")
+                ),
+                None => String::new(),
+            };
+            bail!("{branch} has nothing{but} that is not committed yet{theirs}");
         }
         // A commit that silently lacks some of the agent's files looks finished and is not.
         let (mut left, mut stops) = (Vec::new(), Vec::new());
-        let busy = if all && args["unfinished"] != true { self.at_work(&set, me) } else { vec![] };
+        let several = all || group.len() > 1 && waited.is_none();
+        let busy =
+            if several && args["unfinished"] != true { self.at_work(&own, me) } else { vec![] };
         if !busy.is_empty() {
             stops.push(format!(
                 "not landed: some are in the middle of a turn, and their files may be half done:\n  \
@@ -221,10 +183,8 @@ impl Core {
         if !all && branch != self.human && branch != UNATTRIBUTED {
             left = self.left_out(&self.human, &set);
             let mut unclear = self.left_out(UNATTRIBUTED, &set);
-            if self.is_subagent(&branch) {
-                let near = self.unclear_near(&branch);
-                unclear.extend(self.files_of(near.difference(&set), Some(UNATTRIBUTED)));
-            }
+            let near = self.unclear_near(&branch);
+            unclear.extend(self.files_of(near.difference(&set), Some(UNATTRIBUTED)));
             // Nobody has to say whose it is if it is not to be in there anyway.
             unclear.retain(|line| {
                 let path = line.rsplit_once(" (").map_or(&line[..], |l| l.0);
@@ -254,8 +214,8 @@ impl Core {
             stops.push(format!("{branch} has unsettled clashes:\n{}", blocking.join("\n")));
         }
         let files = land_files(&self.model, &self.repo, &self.model.landed_at(), &at)?;
-        let along = if all { vec![] } else { self.along(&branch, &own, &set, &at) };
-        Ok(Plan { branch, all, own, set, files, along, left, hidden, asked, stops })
+        let along = if all { vec![] } else { self.along(&group, &own, &set, &at) };
+        Ok(Plan { branch, group, all, own, set, files, along, left, hidden, asked, below, stops })
     }
 
     /// Others who have not finished their turn, with their files in a landing.
@@ -301,17 +261,23 @@ impl Core {
     }
 
     /// Which lines of others a landing takes with it, per branch and file.
-    fn along(&self, branch: &str, own: &BTreeSet<Id>, set: &BTreeSet<Id>, at: &At) -> Vec<Along> {
+    fn along(
+        &self,
+        group: &BTreeSet<String>,
+        own: &BTreeSet<Id>,
+        set: &BTreeSet<Id>,
+        at: &At,
+    ) -> Vec<Along> {
         let names: BTreeMap<_, _> =
             self.model.files(at).into_iter().map(|(path, file)| (file, path)).collect();
         let mut groups: BTreeMap<(String, String), BTreeSet<Id>> = BTreeMap::new();
         for &e in set.difference(own) {
             if let Some((edit, _)) =
-                self.model.edit(e).filter(|(e, _)| self.owner(e, branch) != branch)
+                self.model.edit(e).filter(|(e, _)| !group.contains(&e.by.branch))
             {
                 let path = names.get(&edit.file).cloned();
                 let path = path.unwrap_or_else(|| self.model.path_of_edit(e));
-                groups.entry((self.owner(edit, branch), path)).or_default().insert(e);
+                groups.entry((edit.by.branch.clone(), path)).or_default().insert(e);
             }
         }
         let describe = |((other, path), edits): ((String, String), BTreeSet<Id>)| {
@@ -361,9 +327,7 @@ impl Core {
         let mut behind: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for other in self.model.branches().filter(|b| !self.model.is_hidden(b)) {
             for &e in self.model.unlanded(other).difference(&plan.set) {
-                let who =
-                    self.model.edit(e).map_or(other.clone(), |e| self.owner(e.0, &plan.branch));
-                behind.entry(self.model.path_of_edit(e)).or_default().insert(who);
+                behind.entry(self.model.path_of_edit(e)).or_default().insert(other.clone());
             }
         }
         for (path, now) in plan.files.iter().take(40) {
@@ -429,6 +393,7 @@ impl Core {
         if !plan.hidden.is_empty() {
             out.push_str(&format!("\nLeft out, as hidden:\n  {}", some_lines(&plan.hidden)));
         }
+        out.push_str(&not_below(&plan.branch, &plan.below));
         for stop in &plan.stops {
             out.push_str(&format!("\nAs it is, it would not land. {stop}"));
         }
@@ -471,7 +436,7 @@ impl Core {
         let found: Vec<Id> =
             loose.into_iter().filter(|&e| self.model.path_of_edit(e) == path).collect();
         if found.is_empty()
-            && !self.unlanded_of(branch).iter().any(|&e| self.model.path_of_edit(e) == path)
+            && !self.model.unlanded(branch).iter().any(|&e| self.model.path_of_edit(e) == path)
         {
             bail!("{path} has no unlanded edit of {} or unattributed", self.human);
         }
@@ -520,22 +485,26 @@ impl Core {
 
     // ---- landing ----
 
-    pub fn land_prepare(&mut self, args: &Value, me: &str, author: &str) -> Result<Reply> {
-        let plan = self.plan_landing(args, me, author)?;
+    pub fn land_prepare(&mut self, args: &Value, me: &str) -> Result<Reply> {
+        let plan = self.plan_landing(args, me)?;
         if args["dry"] == true {
-            let mine = plan.branch == author;
-            return say(self.describe_plan(&plan, if mine { author } else { me }));
+            return say(self.describe_plan(&plan, me));
         }
         if let Some(stop) = plan.stops.first() {
             bail!("{stop}");
         }
-        let Plan { branch, all, set, files, .. } = &plan;
+        let Plan { branch, group, all, own, set, files, .. } = &plan;
         let tree = write_tree(&self.repo, self.model.head.as_deref(), files)?;
         let with: BTreeSet<&str> = if *all {
             set.iter().filter_map(|&e| Some(&self.model.edit(e)?.0.by.branch[..])).collect()
         } else {
             plan.along.iter().map(|a| &a.branch[..]).collect()
         };
+        // Of its subagents those that have something in it.
+        let of = |e: &Id| Some(self.model.edit(*e)?.0.by.branch.clone());
+        let from: BTreeSet<String> = own.iter().filter_map(of).collect();
+        let group: Vec<&String> =
+            group.iter().filter(|b| *b != branch && from.contains(*b)).collect();
         let agent = self.agents.values().find(|a| is_lander(a, branch));
         let title = agent.map(|a| a.doing.clone()).filter(|d| !d.is_empty());
         let title = title.unwrap_or_else(|| match all {
@@ -547,6 +516,9 @@ impl Core {
         message.push_str("\n\n");
         if !all {
             message.push_str(&format!("Clusterfork-Branch: {branch}\n"));
+        }
+        for one in &group {
+            message.push_str(&format!("Clusterfork-Branch: {one}\n"));
         }
         let trailer = if *all { "Branch" } else { "Includes" };
         for other in &with {
@@ -562,6 +534,7 @@ impl Core {
             data: json!({
                 "branch": branch, "commit": commit, "parent": self.model.head, "edits": set,
                 "files": paths, "with": with, "along": plan.along, "left": plan.left, "hidden": plan.hidden, "asked": plan.asked,
+                "group": group, "below": plan.below,
                 "waited": args["waited"], "untested": args["untested"],
             }),
         })
@@ -609,8 +582,19 @@ impl Core {
                 a.push(Item::News(format!("{by} committed {what}: {short}")));
             }
         }
+        // Whose work it was, if somebody else committed it.
+        let group: Vec<String> = serde_json::from_value(args["group"].clone()).unwrap_or_default();
+        for name in group.iter().map(|g| &g[..]).chain([branch]) {
+            let of = |a: &&mut Agent| is_lander(a, name) && a.name != by && a.live();
+            if let Some(a) = self.agents.values_mut().find(of) {
+                a.push(Item::News(format!("{by} committed your work so far: {short}")));
+            }
+        }
         let files = args["files"].as_array().map_or(0, Vec::len);
         let mut out = format!("Landed {branch} as {short}: {}", plural(files, "file"));
+        if !group.is_empty() {
+            out.push_str(&format!(", with {}", group.join(", ")));
+        }
         if !with.is_empty() {
             let name = |b: &String| {
                 let of = along.iter().filter(|a| a.branch == *b);
@@ -646,6 +630,8 @@ impl Core {
         if !hidden.is_empty() {
             out.push_str(&format!("\nLeft out, as hidden:\n  {}", some_lines(&hidden)));
         }
+        let below: Vec<String> = serde_json::from_value(args["below"].clone()).unwrap_or_default();
+        out.push_str(&not_below(branch, &below));
         if args["untested"] == true && self.model.store.load::<bool>("told:test")?.is_empty() {
             self.model.store.save("told:test", &true)?;
             out.push_str(
@@ -654,7 +640,7 @@ impl Core {
             );
         }
         if let Some(w) = waited {
-            let later = self.unlanded_of(&w.branch);
+            let later = self.model.unlanded(&w.branch);
             let mut text = format!("{} has landed, and then yours by itself. {out}", w.after);
             if !later.is_empty() {
                 text.push_str(&format!(
@@ -689,15 +675,15 @@ impl Core {
         key: Option<String>,
         by: &str,
     ) -> Result<Reply> {
-        let plan = self.plan_landing(args, me, by)?;
+        let plan = self.plan_landing(args, me)?;
         if let Some(stop) = plan.stops.first() {
             bail!("{stop}");
         }
-        let after = self.part_named(args["after"].as_str().unwrap_or_default(), me, by)?;
+        let after = self.branch_named(args["after"].as_str().unwrap_or_default(), me)?;
         if after == plan.branch {
             bail!("{after} cannot wait for itself");
         }
-        let theirs = self.unlanded_of(&after);
+        let theirs = self.model.unlanded(&after);
         if theirs.is_empty() {
             return Ok(Reply {
                 text: format!("{after} has nothing uncommitted, so there is nothing to wait for."),
@@ -715,8 +701,6 @@ impl Core {
                 );
             }
         }
-        // A subagent may be gone by then.
-        let key = key.and_then(|k| Some(self.agents.get(&k)?.session.clone()));
         let text = |name: &str| args[name].as_str().map(String::from);
         let wait = Waiting {
             branch: plan.branch.clone(),
@@ -753,8 +737,8 @@ impl Core {
         ))
     }
 
-    pub fn land_cancel(&mut self, args: &Value, me: &str, author: &str) -> Result<Reply> {
-        let branch = self.part_named(args["branch"].as_str().unwrap_or_default(), me, author)?;
+    pub fn land_cancel(&mut self, args: &Value, me: &str) -> Result<Reply> {
+        let branch = self.branch_named(args["branch"].as_str().unwrap_or_default(), me)?;
         self.waited(&branch)?;
         self.waiting.retain(|w| w.branch != branch);
         self.save_waiting();
@@ -789,7 +773,9 @@ impl Core {
     }
 
     fn tell_asker(&mut self, w: &Waiting, text: &str, todo: bool) {
-        if let Some(key) = &w.key
+        // A subagent may be gone by now.
+        let key = w.key.as_ref().map(|k| self.reach(k));
+        if let Some(key) = &key
             && self.agents.contains_key(key)
         {
             if self.wake(key, &format!("[clusterfork] {text}")) {
@@ -837,10 +823,9 @@ impl Core {
             // Landed in part only, it may still lack what this one builds on.
             let needed = self.model.land_set_of(w.edits.clone());
             (w.landed || !w.theirs.iter().any(open))
-                && !needed.iter().any(|&e| {
-                    let edit = self.model.edit(e);
-                    edit.is_some_and(|(e, _)| self.owner(e, &w.after) == w.after)
-                })
+                && !needed
+                    .iter()
+                    .any(|&e| self.model.edit(e).is_some_and(|(e, _)| e.by.branch == w.after))
         });
         let Some(i) = ready else {
             self.warn_of_the_gone();
@@ -919,17 +904,17 @@ impl Core {
     /// Tells an agent, once per branch and file, that its work can no longer be committed without
     /// somebody else's.
     pub fn note_dependence(&mut self, key: &str, path: &str, edits: &[Id]) {
-        let Some(agent) = self.agents.get(key) else { return };
-        // The main agent is the one who lands.
-        let (key, branch) = (agent.session.clone(), agent.branch.clone());
+        let Some(branch) = self.agents.get(key).map(|a| a.branch.clone()) else { return };
         let on = edits.iter().flat_map(|&e| self.model.builds_on(e));
         let on: BTreeSet<String> = on
             .filter(|e| !self.model.landed.contains(e))
             .filter_map(|e| Some(self.model.edit(e)?.0.by.branch.clone()))
             // Of unclear origin, it may be the agent's own.
             .filter(|b| *b != branch && b != UNATTRIBUTED)
+            // In a group that is nothing special, and the landing says it.
+            .filter(|b| lead_of(b) != lead_of(&branch))
             .collect();
-        let Some(agent) = self.agents.get_mut(&key) else { return };
+        let Some(agent) = self.agents.get_mut(key) else { return };
         let new: Vec<String> =
             on.into_iter().filter(|b| agent.leans.insert((b.clone(), path.into()))).collect();
         for other in new {
@@ -938,7 +923,7 @@ impl Core {
                  they come along; `cfork land {branch} --after {other}` waits for theirs"
             )));
         }
-        self.touch(&key);
+        self.touch(key);
     }
 
     // ---- copies to run something in ----
@@ -946,14 +931,11 @@ impl Core {
     /// What a check or a landing runs on, and who asks, so that two do not use one copy at once.
     pub fn copy_named(&self, args: &Value, me: &str, by: &str) -> Result<Reply> {
         let view = if args["land"] == true {
-            let name = match args["waited"].as_str() {
-                Some(branch) => branch.into(),
-                None if args["all"] == true => EVERYBODY.into(),
-                None => self.part_named(args["branch"].as_str().unwrap_or_default(), me, by)?,
-            };
-            format!("land-{}", name.replace('/', "-"))
+            // One for all: of two that test at the same time, the second would have to test again
+            // on top of the first one's commit.
+            "land".into()
         } else {
-            format!("check-{}", self.view_to_check(args, me, by)?.0.replace('/', "-"))
+            format!("check-{}", self.view_to_check(args, me)?.0.replace('/', "-"))
         };
         Ok(Reply { text: String::new(), data: json!({ "view": view, "by": by }) })
     }
@@ -965,38 +947,36 @@ impl Core {
         Ok(dir)
     }
 
-    fn view_to_check(&self, args: &Value, me: &str, by: &str) -> Result<(String, At)> {
+    fn view_to_check(&self, args: &Value, me: &str) -> Result<(String, At)> {
+        let and = if args["group"] == true { "+subagents" } else { "" };
         Ok(if let Some(b) = args["without"].as_str() {
-            let branch = self.part_named(b, me, by)?;
-            let one = self.is_subagent(&branch);
+            let branch = self.branch_named(b, me)?;
+            let group = self.group_named(b, me, args)?;
             let all = (1..=self.model.pos()).filter(|&e| {
                 self.model.edit(e).is_some_and(|(x, _)| {
-                    let whose = if one { &x.by.author } else { &x.by.branch };
-                    *whose != branch && !self.model.is_hidden(&x.by.branch)
+                    !group.contains(&x.by.branch) && !self.model.is_hidden(&x.by.branch)
                         || self.model.landed.contains(&e)
                 })
             });
-            (format!("without-{branch}"), At::set(all.collect::<Vec<_>>(), self.model.pos()))
+            let at = At::set(all.collect::<Vec<_>>(), self.model.pos());
+            (format!("without-{branch}{and}"), at)
         } else if let Some(b) = args["branch"].as_str() {
-            let part = self.part_named(b, me, by)?;
-            let at = if self.is_subagent(&part) {
-                // What may be its own belongs there too, or its work has holes.
-                let mut own = self.unlanded_of(&part);
-                own.extend(self.unclear_near(&part));
-                let set = self.model.land_set_of(own);
-                At::set(self.model.landed.iter().copied().chain(set), self.model.pos())
-            } else {
-                self.part_at(&part)
-            };
-            (part, at)
+            let branch = self.branch_named(b, me)?;
+            let group = self.group_named(b, me, args)?;
+            let mut own: BTreeSet<Id> = group.iter().flat_map(|b| self.model.unlanded(b)).collect();
+            // What may be its own belongs there too, or its work has holes.
+            own.extend(self.unclear_near(&branch));
+            let set = self.model.land_set_of(own);
+            let at = At::set(self.model.landed.iter().copied().chain(set), self.model.pos());
+            (format!("{branch}{and}"), at)
         } else {
             ("merged".into(), self.model.merged())
         })
     }
 
     /// A real directory with one view, to run something in.
-    pub fn check_prepare(&mut self, args: &Value, me: &str, by: &str) -> Result<Reply> {
-        let (name, at) = self.view_to_check(args, me, by)?;
+    pub fn check_prepare(&mut self, args: &Value, me: &str) -> Result<Reply> {
+        let (name, at) = self.view_to_check(args, me)?;
         let files = land_files(&self.model, &self.repo, &self.model.landed_at(), &at)?;
         let tree = write_tree(&self.repo, self.model.head.as_deref(), &files)?;
         export(&self.repo, &tree, &self.copy_given(args)?)?;
@@ -1010,9 +990,21 @@ fn is_in(path: &str, what: &str) -> bool {
     path.strip_prefix(what).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
-/// Whether this is who commits a branch, or the subagent of that name.
-fn is_lander(a: &Agent, part: &str) -> bool {
-    if a.sub.is_none() { a.branch == part } else { a.name == part }
+/// Whether this is who commits a branch.
+fn is_lander(a: &Agent, branch: &str) -> bool {
+    if a.sub.is_none() { a.branch == branch } else { a.name == branch }
+}
+
+/// What a commit of an agent's own work says of its subagents'.
+fn not_below(branch: &str, below: &[String]) -> String {
+    if below.is_empty() {
+        return String::new();
+    }
+    format!(
+        "\nStill uncommitted, as subagents have branches of their own: {}. `cfork land {branch} \
+         --with-subagents` takes them along",
+        below.join(", ")
+    )
 }
 
 /// Somebody else committed between the preparation of a landing and its end.

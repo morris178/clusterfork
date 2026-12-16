@@ -89,22 +89,20 @@ impl Core {
                 self.log(args["count"].as_u64().unwrap_or(30) as usize, args["what"].as_str(), &me)
             }
             "diff" => {
-                let part = self.part_named(text("branch"), &me, &author)?;
-                say(self.diff(&self.model.landed_at(), &self.part_at(&part)))
+                let branches = self.group_named(text("branch"), &me, args)?;
+                say(self.diff(&self.model.landed_at(), &self.group_at(&branches)))
             }
-            "hide" | "unhide" => {
-                self.hide(&author, &me, text("what"), name == "hide", args["yes"] == true)
-            }
+            "hide" | "unhide" => self.hide(&author, &me, args, name == "hide"),
             "yield" => self.yield_(&author, &me, text("clash")),
             "try" => self.try_hidden(caller.as_deref(), &author, args["name"].as_str()),
             "copy" => self.copy_named(args, &me, &author),
-            "land_prepare" => self.land_prepare(args, &me, &author),
+            "land_prepare" => self.land_prepare(args, &me),
             "land_finish" => self.land_finish(args, &author),
             "land_after" => self.land_after(args, &me, caller, &author),
-            "land_cancel" => self.land_cancel(args, &me, &author),
+            "land_cancel" => self.land_cancel(args, &me),
             "land_waited" => self.land_waited(text("waited")),
             "land_failed" => self.land_failed(args),
-            "check_prepare" => self.check_prepare(args, &me, &author),
+            "check_prepare" => self.check_prepare(args, &me),
             "eject" => self.eject(text("to")),
             "doctor" => self.doctor(),
             "report" => {
@@ -124,7 +122,9 @@ impl Core {
                     _ => self.write(&key, name, args)?,
                 };
                 // With hooks the notes come with the batch; without them this is the only way.
-                if !self.agents[&key].introduced
+                let agent = &self.agents[&key];
+                if !agent.introduced
+                    && agent.sub.is_none()
                     && let Some(news) = self.deliver(&key)
                 {
                     text = format!("{text}\n\n{news}");
@@ -249,14 +249,43 @@ impl Core {
         if let Some(a) = self.agents.values().find(|a| a.was.contains(text)) {
             return Ok(a.branch.clone());
         }
+        // "helper-2" in the caller's own group, or the only one of that name.
+        let ends = |b: &&&String| b.strip_suffix(text).is_some_and(|rest| rest.ends_with('/'));
+        let found: Vec<&&String> = all.iter().filter(ends).collect();
+        let near = found.iter().find(|b| model::lead_of(b) == model::lead_of(me));
+        if let Some(one) = near.or(found.first().filter(|_| found.len() == 1)) {
+            return Ok(one.to_string());
+        }
+        // Part of a name means the agent, not one of its subagents.
         let fits: Vec<&&String> = all.iter().filter(|b| b.contains(text)).collect();
-        match fits[..] {
-            [one] => Ok(one.to_string()),
+        let leads = || fits.iter().filter(|b| !b.contains('/')).collect::<Vec<_>>();
+        match (&fits[..], &leads()[..]) {
+            ([one], _) => Ok(one.to_string()),
+            (_, [one]) => Ok(one.to_string()),
             _ => {
                 let names = all.iter().map(|b| b.as_str()).collect::<Vec<_>>().join(", ");
                 bail!("no single branch fits \"{text}\"; there are: {names}")
             }
         }
+    }
+
+    /// The same, with the branches of all its subagents if that was asked for.
+    pub fn group_named(&self, text: &str, me: &str, args: &Value) -> Result<BTreeSet<String>> {
+        let one = self.branch_named(text, me)?;
+        let mut all = BTreeSet::new();
+        if args["group"] == true {
+            let names = self.model.branches().chain(self.agents.values().map(|a| &a.branch));
+            all.extend(names.filter(|b| model::is_below(b, &one)).cloned());
+        }
+        all.insert(one);
+        Ok(all)
+    }
+
+    /// The latest commit plus the work of these and what it builds on.
+    pub fn group_at(&self, branches: &BTreeSet<String>) -> At {
+        let own = branches.iter().flat_map(|b| self.model.unlanded(b)).collect();
+        let set = self.model.land_set_of(own);
+        At::set(self.model.landed.iter().copied().chain(set), self.model.pos())
     }
 
     // ---- looking ----
@@ -270,6 +299,9 @@ impl Core {
         let mut branches: BTreeSet<String> = self.model.branches().cloned().collect();
         let agents = self.agents.values().filter(|a| a.live() && a.counts());
         branches.extend(agents.map(|a| a.branch.clone()));
+        // Subagents right below whoever started them, not below "shop-2".
+        let mut branches: Vec<String> = branches.into_iter().collect();
+        branches.sort_by(|a, b| a.split('/').cmp(b.split('/')));
         let mut rows = Vec::new();
         for branch in branches {
             let edits = self.model.unlanded(&branch);
@@ -283,8 +315,8 @@ impl Core {
                     Some(names.get(&file).cloned().unwrap_or_else(|| self.model.path_of_edit(e)))
                 })
                 .collect();
-            let agent = self.agents.values().filter(|a| a.branch == branch && a.sub.is_none());
-            let agent = agent.max_by_key(|a| a.last);
+            let agent = self.agents.values().filter(|a| a.branch == branch);
+            let agent = agent.max_by_key(|a| (a.sub.is_none(), a.last));
             let state = match agent {
                 Some(a) if a.busy() => "working",
                 Some(a) if !a.ended => "idle",
@@ -294,16 +326,10 @@ impl Core {
             if edits.is_empty() && matches!(state, "ended" | "") && !hidden {
                 continue;
             }
-            let mut helpers: BTreeMap<String, usize> = BTreeMap::new();
-            for &e in &edits {
-                let by = self.model.edit(e).map(|(e, _)| e.by.author.clone()).unwrap_or_default();
-                if by.strip_prefix(&branch[..]).is_some_and(|rest| rest.starts_with('/')) {
-                    *helpers.entry(by).or_default() += 1;
-                }
-            }
+            let lead = model::lead_of(&branch);
             rows.push(json!({
                 "branch": branch,
-                "helpers": helpers,
+                "started_by": (lead != branch).then_some(lead),
                 "human": branch == self.human,
                 "mine": branch == me,
                 "hidden": hidden,
@@ -352,26 +378,16 @@ impl Core {
                 notes.push(format!("lands after {after}"));
             }
             if let Some(last) = r["last"].as_i64() {
-                notes.push(format!("{}, {}", r["state"].as_str().unwrap_or_default(), ago(last)));
+                let state = match r["state"].as_str().unwrap_or_default() {
+                    "ended" if r["started_by"].is_string() => "finished",
+                    state => state,
+                };
+                notes.push(format!("{state}, {}", ago(last)));
             }
             if let Some(doing) = r["doing"].as_str().filter(|d| !d.is_empty()) {
                 notes.push(format!("\"{doing}\""));
             }
             out.push_str(&format!("  ({})\n", notes.join("; ")));
-            let helpers: Vec<String> = r["helpers"]
-                .as_object()
-                .into_iter()
-                .flatten()
-                .map(|(name, n)| format!("{} {n}", name.rsplit('/').next().unwrap_or(name)))
-                .collect();
-            let first = r["helpers"].as_object().and_then(|h| h.iter().next());
-            // One who did it all needs no line of its own.
-            if let Some((name, _)) = first.filter(|(_, n)| **n != r["edits"]) {
-                out.push_str(&format!(
-                    "    of these by {}; `cfork land {name}` commits one's part only\n",
-                    helpers.join(", ")
-                ));
-            }
         }
         let clashes = self.model.clashes();
         let mut open = Vec::new();
@@ -511,7 +527,7 @@ impl Core {
         // A branch, or a file.
         let path = what.filter(|w| self.model.files(&self.model.merged()).contains_key(*w));
         let branch =
-            what.filter(|_| path.is_none()).map(|w| self.part_named(w, me, me)).transpose()?;
+            what.filter(|_| path.is_none()).map(|w| self.branch_named(w, me)).transpose()?;
         let mut out = Vec::new();
         for pos in (1..=self.model.pos()).rev() {
             if out.len() >= count {
@@ -604,10 +620,11 @@ impl Core {
         } else if let Some(a) = self.named(to).filter(|a| a.live() || a.sub.is_some()) {
             vec![a.key.clone()]
         } else {
-            let branch = self.branch_named(to, "")?;
-            let of = |a: &&crate::agents::Agent| a.branch == branch && a.sub.is_none();
+            let branch = self.branch_named(to, from)?;
+            let of = |a: &&Agent| a.branch == branch;
             // A session that has ended may still be reached.
-            let found = self.agents.values().filter(of).max_by_key(|a| (a.live(), a.last));
+            let found = self.agents.values().filter(of);
+            let found = found.max_by_key(|a| (a.sub.is_none(), a.live(), a.last));
             found.map(|a| a.key.clone()).into_iter().collect()
         };
         if keys.is_empty() {
@@ -675,7 +692,9 @@ impl Core {
     /// Gives an idle agent a text as a new turn, where the host can do that. Costs tokens, so only
     /// for what cannot wait for its next prompt.
     pub fn wake(&self, key: &str, text: &str) -> bool {
-        let Some(agent) = self.agents.get(key).filter(|a| a.idle) else { return false };
+        // A subagent has no thread of its own.
+        let agent = self.agents.get(key).filter(|a| a.idle && a.sub.is_none());
+        let Some(agent) = agent else { return false };
         let mut command = match (&agent.thread, &agent.t3, &agent.codex) {
             (Some(thread), Some(t3), _) => {
                 let mut c = std::process::Command::new(t3);
@@ -684,7 +703,7 @@ impl Core {
             }
             // An open session looks into its queue every few seconds. In T3 Code that would be a
             // turn T3 Code knows nothing of.
-            (None, None, Some(codex)) if !agent.ended && agent.sub.is_none() => {
+            (None, None, Some(codex)) if !agent.ended => {
                 let mut c = std::process::Command::new(&codex.program);
                 c.args(["queue", "--thread", &agent.session, "--message", text]);
                 if let Some(home) = &codex.home {
@@ -703,43 +722,56 @@ impl Core {
 
     // ---- hiding ----
 
-    fn hide(&mut self, by: &str, me: &str, what: &str, hide: bool, yes: bool) -> Result<Reply> {
+    fn hide(&mut self, by: &str, me: &str, args: &Value, hide: bool) -> Result<Reply> {
+        let what = args["what"].as_str().unwrap_or_default();
         let edit = what.starts_with('e').then(|| self.model.parse_label(what)).flatten();
-        let target = match edit.filter(|&e| self.model.edit(e).is_some()) {
-            Some(e) => Target::Edit(e),
-            None => Target::Branch(self.branch_named(what, me)?),
+        let mut targets: Vec<Target> = match edit.filter(|&e| self.model.edit(e).is_some()) {
+            Some(e) => vec![Target::Edit(e)],
+            None => self.group_named(what, me, args)?.into_iter().map(Target::Branch).collect(),
         };
-        let name = self.target_name(&target);
-        let already = self.hidden_targets().contains(&target);
-        if already == hide {
+        let names = |targets: &[Target]| {
+            targets.iter().map(|t| self.target_name(t)).collect::<Vec<_>>().join(" and ")
+        };
+        let name = names(&targets);
+        let hidden = self.hidden_targets();
+        targets.retain(|t| hidden.contains(t) != hide);
+        if targets.is_empty() {
             return say(format!("{name} is {} already", if hide { "hidden" } else { "visible" }));
         }
-        let mut taken: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let name = names(&targets);
+        let mut taken: BTreeMap<String, BTreeSet<Id>> = BTreeMap::new();
         if hide {
-            let own = |id: Id| match &target {
-                Target::Branch(b) => self.model.edit(id).is_some_and(|(e, _)| e.by.branch == *b),
-                Target::Edit(e) => id == *e,
-            };
-            for id in self.model.would_hide(&target).into_iter().filter(|&id| !own(id)) {
-                if let Some((e, _)) = self.model.edit(id) {
-                    taken.entry(e.by.branch.clone()).or_default().push(self.model.label(id));
+            for id in targets.iter().flat_map(|t| self.model.would_hide(t)) {
+                if !targets.iter().any(|t| self.belongs(id, t))
+                    && let Some((e, _)) = self.model.edit(id)
+                {
+                    taken.entry(e.by.branch.clone()).or_default().insert(id);
                 }
             }
-            if !taken.is_empty() && !yes {
-                let list = taken.iter().map(|(b, e)| format!("  {b}: {}", e.join(", ")));
-                bail!(
-                    "this would also hide work that builds on it:\n{}\nRun it again with --yes to go ahead",
-                    list.collect::<Vec<_>>().join("\n")
-                );
+        }
+        let labels = |edits: &BTreeSet<Id>| {
+            edits.iter().map(|&e| self.model.label(e)).collect::<Vec<_>>().join(", ")
+        };
+        let taken: Vec<(String, String)> =
+            taken.into_iter().map(|(b, edits)| (b, labels(&edits))).collect();
+        if !taken.is_empty() && args["yes"] != true {
+            let list = taken.iter().map(|(b, e)| format!("  {b}: {e}"));
+            bail!(
+                "this would also hide work that builds on it:\n{}\nRun it again with --yes to go ahead",
+                list.collect::<Vec<_>>().join("\n")
+            );
+        }
+        for target in &targets {
+            if let Target::Branch(b) = target
+                && !hide
+            {
+                self.sync_private(b, None);
             }
         }
-        if let Target::Branch(b) = &target
-            && !hide
-        {
-            self.sync_private(b, None);
-        }
         let from = self.model.pos();
-        self.model.hide(by, target.clone(), hide)?;
+        for target in &targets {
+            self.model.hide(by, target.clone(), hide)?;
+        }
         let mut changed = self.model.changed(&cfork_core::View::Merged, from, self.model.pos());
         changed.sort();
         let mut out = format!(
@@ -747,64 +779,69 @@ impl Core {
             if hide { "Hid" } else { "Unhid" },
             plural(changed.len(), "file")
         );
-        if let Target::Branch(branch) = &target {
-            let keys: Vec<String> = self
-                .agents
-                .values()
-                .filter(|a| a.branch == *branch && !a.ended)
-                .map(|a| a.key.clone())
-                .collect();
-            let news = if hide {
-                if !keys.is_empty() {
-                    self.open_private(branch)?;
-                }
-                let dir = self.repo.views().join(branch);
-                out.push_str(&format!("\nIts agents go on in {}", dir.display()));
-                format!(
-                    "{by} took your branch out of the shared folder. Go on as before: your tools \
-                     now work on a private copy with only your work, {}. Others do not see it.",
-                    dir.display()
-                )
-            } else {
-                if self.private.remove(branch).is_some() {
-                    let _ = std::fs::remove_dir_all(self.repo.views().join(branch));
-                }
-                format!(
-                    "{by} put your branch back into the shared folder, {}. Work there again.",
-                    self.repo.root.display()
-                )
-            };
-            for key in keys {
-                let agent = self.agents.get_mut(&key).expect("listed above");
-                agent.push(Item::News(news.clone()));
-                agent.watch.clear();
-                let known: Vec<String> = std::mem::take(&mut agent.knows).into_keys().collect();
-                known.iter().for_each(|p| self.mark_known(&key, p));
-                self.touch(&key);
+        for target in &targets {
+            if let Target::Branch(branch) = target {
+                out.push_str(&self.move_agents(by, branch, hide)?);
             }
         }
         for (branch, edits) in &taken {
-            for a in self
-                .agents
-                .values_mut()
-                .filter(|a| a.branch == *branch && a.sub.is_none() && a.live())
+            if let Some(key) = self.answers_for(branch)
+                && let Some(agent) = self.agents.get_mut(&key)
             {
-                a.push(Item::News(format!(
-                    "{by} hid {name}, and with it your edits {} that build on it",
-                    edits.join(", ")
+                let of = if agent.branch == *branch { "your" } else { &format!("{branch}'s") };
+                agent.push(Item::News(format!(
+                    "{by} hid {name}, and with it {of} edits {edits} that build on it"
                 )));
+                self.touch(&key);
             }
         }
         self.settle(from, BTreeSet::new(), by);
         for c in self.model.clashes() {
             if self.model.event(self.model.pos()).is_some()
                 && !hide
-                && self.belongs(c.loser, &target)
+                && targets.iter().any(|t| self.belongs(c.loser, t))
             {
                 out.push_str(&format!("\nclash {} at {}", self.clash_id(c.loser), self.place(&c)));
             }
         }
         say(out)
+    }
+
+    /// Between the folder that everybody shares and a private copy: the agents of a branch that
+    /// was hidden or is shown again. Returns what whoever did that should know.
+    fn move_agents(&mut self, by: &str, branch: &str, hide: bool) -> Result<String> {
+        let of = self.agents.values().filter(|a| a.branch == branch && !a.ended);
+        let keys: Vec<String> = of.map(|a| a.key.clone()).collect();
+        let dir = self.private_dir(branch);
+        let (news, said) = if hide {
+            if !keys.is_empty() {
+                self.open_private(branch)?;
+            }
+            let news = format!(
+                "{by} took your branch out of the shared folder. Go on as before: your tools \
+                 now work on a private copy with only your work, {}. Others do not see it.",
+                dir.display()
+            );
+            (news, format!("\nIts agents go on in {}", dir.display()))
+        } else {
+            if self.private.remove(branch).is_some() {
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+            let news = format!(
+                "{by} put your branch back into the shared folder, {}. Work there again.",
+                self.repo.root.display()
+            );
+            (news, String::new())
+        };
+        for key in keys {
+            let agent = self.agents.get_mut(&key).expect("listed above");
+            agent.push(Item::News(news.clone()));
+            agent.watch.clear();
+            let known: Vec<String> = std::mem::take(&mut agent.knows).into_keys().collect();
+            known.iter().for_each(|p| self.mark_known(&key, p));
+            self.touch(&key);
+        }
+        Ok(said)
     }
 
     fn belongs(&self, id: Id, target: &Target) -> bool {
@@ -842,7 +879,7 @@ impl Core {
             );
         };
         let owner = self.model.edit(c.loser).map(|(e, _)| e.by.branch.clone()).unwrap_or_default();
-        if owner != me && me != self.human {
+        if owner != me && !model::is_below(&owner, me) && me != self.human {
             bail!("{clash} is for {owner} to settle; tell them with `cfork tell {owner} \"...\"`");
         }
         let (from, place) = (self.model.pos(), self.place(c));
@@ -872,9 +909,7 @@ impl Core {
         };
         let agent = self.agents.get_mut(key).expect("caller exists");
         let before = std::mem::replace(&mut agent.branch, name.clone());
-        if agent.sub.is_none() {
-            agent.name = name.clone();
-        }
+        agent.name = name.clone();
         agent.named = true;
         agent.watch.clear();
         let known: Vec<String> = std::mem::take(&mut agent.knows).into_keys().collect();
@@ -891,7 +926,7 @@ impl Core {
             text: format!(
                 "You now work on the hidden branch {name}: your tools use a private copy, {}, that no \
                  one else sees. `cfork unhide {name}` brings the work into the shared folder.{note}",
-                self.repo.views().join(&name).display()
+                self.private_dir(&name).display()
             ),
             data: json!({ "branch": name }),
         })
@@ -908,7 +943,7 @@ impl Core {
         for branch in branches.iter().filter(|b| self.model.is_hidden(b)) {
             let patch = self.diff(&self.model.landed_at(), &self.model.branch_at(branch));
             if !patch.is_empty() {
-                let file = dir.join(format!("hidden-{branch}.patch"));
+                let file = dir.join(format!("hidden-{}.patch", branch.replace('/', "-")));
                 std::fs::write(&file, patch)?;
                 kept.push(format!("{}: the hidden branch {branch}", file.display()));
             }

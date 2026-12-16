@@ -195,9 +195,9 @@ fn a_build_that_others_break_need_not_stop_anybody() {
     assert!(!p.agent("Fourth").bash(build).contains("--mine"), "committed");
 }
 
-/// Six subagents of one agent share its branch, and "mine" was the work of all of them.
+/// Six subagents of one agent shared its branch, and "mine" was the work of all of them.
 #[test]
-fn a_subagent_that_others_break_goes_on_with_its_own_part() {
+fn a_subagent_that_others_break_goes_on_with_its_own_work() {
     let p = shop();
     let main = p.agent("Main");
     let (mut a, mut b) = (main.subagent("helper"), main.subagent("helper"));
@@ -207,10 +207,12 @@ fn a_subagent_that_others_break_goes_on_with_its_own_part() {
     let said = b.bash(build);
     assert!(said.contains("unfinished work of main/helper") && said.contains("--mine"), "{said}");
     assert!(!a.bash(build).contains("--mine"), "its own");
-    assert!(!main.bash(build).contains("--mine"), "its helper's work is its own");
+    assert!(main.bash(build).contains("unfinished work of main/helper"));
     let said = b.bash("cfork check --mine -- 'ls src'");
     assert!(said.contains("mine.go") && !said.contains("live.go"), "{said}");
     let said = main.bash("cfork check --mine -- 'ls src'");
+    assert!(!said.contains("mine.go") && !said.contains("live.go"), "{said}");
+    let said = main.bash("cfork check --mine --with-subagents -- 'ls src'");
     assert!(said.contains("mine.go") && said.contains("live.go"), "{said}");
     let said = main.bash("cfork check --without helper -- 'ls src'");
     assert!(said.contains("mine.go") && !said.contains("live.go"), "{said}");
@@ -738,7 +740,7 @@ fn killed_at_any_moment() {
 }
 
 #[test]
-fn subagents_share_a_branch() {
+fn a_subagent_has_a_branch_of_its_own() {
     let p = shop();
     let a = p.agent("First");
     let mut s = a.subagent("Explore");
@@ -747,7 +749,8 @@ fn subagents_share_a_branch() {
     assert!(p.cfork(&["why", "src/price.py:2"]).contains("by first/explore"));
     assert_eq!(a.bash("true"), "", "a main agent is not told of its own helpers");
     let status = p.cfork(&["status"]);
-    assert!(status.contains("first") && !status.contains("explore"), "{status}");
+    assert!(status.contains("  first          0 edits"), "{status}");
+    assert!(status.contains("  first/explore  1 edit in src/price.py"), "{status}");
 }
 
 #[test]
@@ -1422,7 +1425,7 @@ fn every_file_of_one_script_is_its_agents() {
     p.sound();
 }
 
-/// Whichever subagent it was, the edit belongs to the branch they share.
+/// Whichever subagent it was, the edit belongs to the agent that started them.
 #[test]
 fn what_one_of_two_subagents_made() {
     let p = shop();

@@ -420,7 +420,7 @@ fn a_waiting_landing_outlives_the_daemon() {
 
 /// Seven subagents of one session shared a branch, and none could commit its own part.
 #[test]
-fn a_subagent_lands_its_own_part() {
+fn a_subagent_lands_its_own_work() {
     let p = shop();
     let mut main = p.agent("First");
     let (mut one, mut two) = (main.subagent("Worker"), main.subagent("Worker"));
@@ -431,7 +431,8 @@ fn a_subagent_lands_its_own_part() {
     two.edit("src/both.py", "f = 1\n", "f = 2\n");
     two.write("src/two.py", "two = 1\n");
     let status = p.cfork(&["status"]);
-    assert!(status.contains("of these by worker 2, worker-2 2"), "{status}");
+    assert!(status.contains("  first/worker    2 edits"), "{status}");
+    assert!(status.contains("  first/worker-2  2 edits"), "{status}");
 
     let said = two.bash_as_agent(&["land", "--dry-run"]);
     assert!(said.contains("would commit 2 files"), "{said}");

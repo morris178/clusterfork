@@ -953,7 +953,7 @@ impl Core {
         let own = |key: &str| {
             key.starts_with(APP) && key.split(':').nth(1).is_some_and(|s| s.contains(OWN))
         };
-        let mine = |i: &Issue| i.to.iter().any(|n| n.split('/').next() == Some(me));
+        let mine = |i: &Issue| i.to.iter().any(|n| n == me || crate::model::is_below(n, me));
         let open = self.issues.iter().filter(|(key, i)| !own(key) || mine(i)).map(|(_, i)| i);
         open.filter(here).map(line).collect()
     }

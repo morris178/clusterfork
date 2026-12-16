@@ -4,6 +4,7 @@ use crate::agents::{Agent, Copy, Issue, Item};
 use crate::core::{Core, UNATTRIBUTED};
 use crate::kinds;
 use crate::measure::Measure;
+use crate::model::{is_below, lead_of};
 use crate::names::defines;
 use crate::store::Meta;
 use crate::util::{self, ago, show};
@@ -87,10 +88,12 @@ impl Core {
         let mut present: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let open = self.model.clashes();
         let mut clashes: Vec<&Clash> = Vec::new();
+        let mut left: Vec<String> = Vec::new();
         for item in &inbox {
             match item {
                 Item::News(text) => parts.news.push(text.clone()),
                 Item::Todo(text) => parts.todo.push(text.clone()),
+                Item::Left(branch) => left.push(branch.clone()),
                 Item::Issue(id) => {
                     if let Some(issue) = self.issues.get_mut(id) {
                         issue.read.insert(key.into());
@@ -104,7 +107,14 @@ impl Core {
                 Item::Clash { loser, lost } => {
                     if let Some(c) = open.iter().find(|c| c.loser == *loser) {
                         let to = if *lost { &mut parts.todo } else { &mut parts.news };
-                        to.push(self.describe_clash(c, *lost));
+                        let text = self.describe_clash(c, *lost);
+                        // A subagent that has finished cannot settle it any more.
+                        let by = self.model.edit(c.loser).map(|(e, _)| &e.by.author);
+                        let of = by.filter(|by| *lost && is_below(by, &self.agents[key].name));
+                        to.push(match of {
+                            Some(by) => format!("in place of {by}, which has finished: {text}"),
+                            None => text,
+                        });
                         clashes.push(c);
                         self.agents.get_mut(key)?.shown.insert(c.loser);
                     }
@@ -160,6 +170,7 @@ impl Core {
             }
             self.forget_unread(key, &path);
         }
+        parts.news.extend(self.describe_left(left));
         for ((what, by), paths) in brief {
             parts.news.push(format!("{what} by {by}: {}", some(&paths)));
         }
@@ -171,6 +182,36 @@ impl Core {
         let name = self.agents.get(key)?.name.clone();
         self.measure(Measure::new("note", &name).size(text.len()).detail(&text));
         Some(text)
+    }
+
+    /// Subagents that have finished without having committed all they did. Said once: whether and
+    /// when to commit is for whoever started them, or for the person.
+    fn describe_left(&self, branches: Vec<String>) -> Option<String> {
+        let mut files: Vec<String> = Vec::new();
+        let mut of: Vec<String> = Vec::new();
+        for branch in branches {
+            let edits = self.model.unlanded(&branch);
+            let paths: BTreeSet<String> = edits
+                .difference(&self.passing(&edits))
+                .map(|&e| self.model.path_of_edit(e))
+                .collect();
+            if !paths.is_empty() {
+                files.extend(paths);
+                of.push(branch);
+            }
+        }
+        let first = of.first()?;
+        let one = if of.len() == 1 {
+            format!("`cfork land {first}`")
+        } else {
+            "`cfork land <name>`".into()
+        };
+        Some(format!(
+            "{} finished with uncommitted edits in {}. To commit them when it is time: {one}, or \
+             `cfork land --with-subagents` for yours and theirs in one commit",
+            of.join(" and "),
+            some(&files)
+        ))
     }
 
     // ---- problems that come and go ----
@@ -251,7 +292,7 @@ impl Core {
     /// The agent of this name, or if it is gone whoever goes on with its branch.
     pub fn answers_for(&self, name: &str) -> Option<String> {
         let found = self.agents.values().find(|a| a.name == name && !a.ended);
-        let branch = name.split('/').next().unwrap_or(name);
+        let branch = lead_of(name);
         let found = found.or_else(|| {
             let of = |a: &&Agent| a.branch == branch && a.sub.is_none() && a.live();
             self.agents.values().filter(of).max_by_key(|a| a.last)
@@ -753,8 +794,9 @@ impl Core {
         let now = util::now_ms();
         let told = me.knows.get(path).map(|k| k.told.clone()).unwrap_or_default();
         let mut found = Vec::new();
+        let others = self.model.branches();
         let others: Vec<String> =
-            self.model.branches().filter(|b| **b != me.branch).cloned().collect();
+            others.filter(|b| **b != me.branch && !is_below(b, &me.branch)).cloned().collect();
         for branch in others {
             let recent = self.model.unlanded(&branch).into_iter().rev().find_map(|e| {
                 let (edit, meta) = self.model.edit(e)?;
@@ -765,7 +807,7 @@ impl Core {
             if recent.is_none() {
                 continue;
             }
-            let agent = self.agents.values().find(|a| a.branch == branch && a.sub.is_none());
+            let agent = self.agents.values().find(|a| a.branch == branch);
             let active = branch == self.human || agent.is_some_and(|a| a.busy());
             if !active || told.get(&branch).is_some_and(|t| now - t < RECENT) {
                 continue;
@@ -814,10 +856,30 @@ impl Core {
         let before = self.agents.get(key)?.knows.iter();
         let mut before = before.filter(|(p, _)| !paths.contains(p));
         let known = before.any(|(_, k)| k.told.contains_key(branch));
-        let agent = self.agents.values().find(|a| a.branch == branch && a.sub.is_none());
+        // Of a subagent, what whoever started it is at. One of the same group knows that.
+        let lead = lead_of(branch);
+        let agent = self.agents.values().find(|a| a.branch == lead && a.sub.is_none());
+        let agent = agent.filter(|_| lead != lead_of(&me.branch));
         let doing = agent.map(|a| &a.doing).filter(|d| !d.is_empty() && !known);
         let doing = doing.map(|d| format!(". Their task: \"{d}\"")).unwrap_or_default();
         Some(format!("{} is also changing {files}{doing}", self.who(branch)))
+    }
+
+    /// What an agent has to know, the first time it is of use to it. A subagent needs it only if
+    /// it changes something.
+    pub fn hello(&mut self, key: &str) -> Option<String> {
+        let agent = self.agents.get_mut(key).filter(|a| !a.introduced)?;
+        if agent.sub.is_none() {
+            agent.introduced = true;
+            return self.introduction(key);
+        }
+        self.model.edits_of(&agent.name).next()?;
+        agent.introduced = true;
+        Some(format!(
+            "[clusterfork] Your edits are recorded as branch `{}`. If you are to commit them, run \
+             `cfork land -m \"...\"`, because `git commit` would take everybody's.",
+            agent.name
+        ))
     }
 
     /// Said once, with the first prompt.
@@ -868,9 +930,7 @@ enum Whose {
 }
 
 fn whose(me: &Agent, edit: &Edit, meta: &Meta) -> Whose {
-    let mine = |name: &str| {
-        name.strip_prefix(&me.name[..]).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-    };
+    let mine = |name: &str| name == me.name || is_below(name, &me.name);
     if mine(&edit.by.author) {
         Whose::Own
     } else if meta.may.iter().any(|n| mine(n)) {

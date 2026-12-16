@@ -174,6 +174,12 @@ impl Core {
                 a.watch.clear();
                 a.inbox.retain(|i| !matches!(i, Item::Clash { .. }));
             }
+            // Until 0.1.3 subagents had no branch of their own.
+            if a.sub.is_some() && a.branch != a.name && !model.is_hidden(&a.branch) {
+                a.branch.clone_from(&a.name);
+                (a.introduced, a.doing) = (false, String::new());
+                model.store.save(&format!("agent:{}", a.key), &a)?;
+            }
             agents.insert(a.key.clone(), a);
         }
         let quiet = agents.values().all(|a| a.ended || util::now_ms() - a.last > 3600 * 1000);
@@ -847,11 +853,11 @@ impl Core {
         let commands: Vec<String> = may.iter().map(|s| s.detail()).collect();
         let agents: Vec<_> = may.iter().filter_map(|s| self.agents.get(&s.agent)).collect();
         let names = agents.iter().map(|a| a.name.clone());
-        // Subagents of one session share a branch. Whichever it was, the edit belongs there.
+        // If it was one of a group, it belongs to the agent that started them.
         let branch = agents
             .first()
-            .map(|a| &a.branch[..])
-            .filter(|b| !late && agents.iter().all(|a| a.branch == *b));
+            .map(|a| model::lead_of(&a.branch))
+            .filter(|b| !late && agents.iter().all(|a| model::lead_of(&a.branch) == *b));
         Source {
             actor: model::agent(UNATTRIBUTED, branch.unwrap_or(UNATTRIBUTED)),
             key: None,
@@ -1433,9 +1439,14 @@ impl Core {
 
     // ---- hidden branches ----
 
+    /// Where the agents of a hidden branch work. One of a subagent is not inside of another's.
+    pub fn private_dir(&self, branch: &str) -> std::path::PathBuf {
+        self.repo.views().join(branch.replace('/', "+"))
+    }
+
     /// Makes the directory in which a hidden branch's agents go on.
     pub fn open_private(&mut self, branch: &str) -> Result<()> {
-        let dir = self.repo.views().join(branch);
+        let dir = self.private_dir(branch);
         let key = format!("private:{branch}:");
         // Mark a new checkout before creating it. An existing, fully
         // populated checkout can be empty because its last file was deleted.
@@ -1444,8 +1455,11 @@ impl Core {
         }
         std::fs::create_dir_all(&dir).with_context(|| dir.display().to_string())?;
         mark_origin(&self.repo)?;
-        let mut tree =
-            Tree::new(&dir, &self.repo.git, self.repo.views().join(".tmp").join(branch))?;
+        let mut tree = Tree::new(
+            &dir,
+            &self.repo.git,
+            self.repo.views().join(".tmp").join(branch.replace('/', "+")),
+        )?;
         // The current branch view can be ahead of its last materialisation.
         // In particular a kill while populating a new directory must not turn
         // all the files we had yet to write into deletions.
@@ -1678,9 +1692,7 @@ impl Core {
                 .values()
                 .filter(|a| a.live() && (by.is_empty() || by.iter().any(|n| **n != a.name)))
                 // A main agent hears from its own subagents.
-                .filter(|a| {
-                    a.sub.is_some() || !by.iter().all(|n| n.starts_with(&format!("{}/", a.name)))
-                })
+                .filter(|a| !by.iter().all(|n| model::is_below(n, &a.name)))
                 .filter(|a| {
                     owners.contains(&a.name)
                         || defined.iter().any(|d| self.uses(&a.branch, d))
@@ -1717,13 +1729,8 @@ impl Core {
             for (sides, lost) in [(lost, true), (won, false)] {
                 for (author, branch) in sides {
                     // The author, or if it is gone whoever answers for the branch.
-                    let found = self.agents.values().find(|a| a.name == author && !a.ended);
-                    let found = found.or_else(|| {
-                        self.agents
-                            .values()
-                            .find(|a| a.branch == branch && a.sub.is_none() && a.live())
-                    });
-                    if let Some(key) = found.map(|a| a.key.clone()) {
+                    let found = self.answers_for(&author).or_else(|| self.answers_for(&branch));
+                    if let Some(key) = found {
                         let agent = self.agents.get_mut(&key).expect("just found");
                         agent.push(Item::Clash { loser: c.loser, lost });
                         self.touch(&key);

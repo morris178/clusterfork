@@ -68,6 +68,8 @@ pub enum Item {
     News(String),
     /// The same, but the agent has to act on it.
     Todo(String),
+    /// A subagent that has finished, with work on its branch that is not committed.
+    Left(String),
     /// A problem in `Core::issues`. Skipped if it is over before delivery.
     Issue(String),
 }
@@ -178,6 +180,10 @@ pub struct Agent {
     /// Calls since the last batch event; more than one means this harness has no such event.
     #[serde(default)]
     pub unbatched: u32,
+    /// The last of a subagent's edits that were uncommitted when it finished, of which the agent
+    /// that started it has heard.
+    #[serde(default)]
+    pub left: Id,
     #[serde(skip)]
     pub knows: BTreeMap<String, Know>,
 }

@@ -339,15 +339,12 @@ pub fn note(core: &mut Core, args: &Value) -> Result<()> {
         core.dev_notes.retain(|_, when| now - *when < 5000);
         authors.retain(|a| core.dev_notes.insert((a.clone(), key.into()), now).is_none());
     }
-    let mut touched = Vec::new();
-    for agent in core.agents.values_mut() {
-        if authors.contains(&agent.name) && !agent.ended {
+    let to: BTreeSet<String> = authors.iter().filter_map(|a| core.answers_for(a)).collect();
+    for key in to {
+        if let Some(agent) = core.agents.get_mut(&key) {
             agent.push(Item::Todo(text.into()));
-            touched.push(agent.key.clone());
+            core.touch(&key);
         }
-    }
-    for key in touched {
-        core.touch(&key);
     }
     if authors.contains(&core.human) {
         core.model.store.note(
@@ -1305,6 +1302,7 @@ impl LastGood {
                 1 if for_long => {
                     held.told = 2;
                     to.insert(held.branch.clone());
+                    to.insert(crate::model::lead_of(&held.branch).into());
                 }
                 _ => continue,
             }

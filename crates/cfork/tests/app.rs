@@ -583,6 +583,25 @@ fn what_is_missing_is_for_whoever_imports_it() {
     assert!(!two.read("src/a.ts").contains("last-good"));
 }
 
+/// What one of them breaks held back all, as they had one branch.
+#[test]
+fn a_broken_file_of_one_subagent_holds_back_only_that_one() {
+    let p = Project::new(&[("src/a.ts", "export const a = 1;\n")]);
+    let main = p.agent("First");
+    let (mut one, mut two) = (main.subagent("Worker"), main.subagent("Worker"));
+    let s = Server::start(p.command("cfork"), &["last-good"], WAIT);
+    one.write("src/one.ts", "export const one = {;\n");
+    wait_for(|| s.says("last-good held first/worker:"), LONG);
+    two.write("src/two.ts", "export const two = 2;\n");
+    s.expect("src/two.ts", "export const two = 2;\n");
+    assert!(one.read("src/a.ts").contains("last-good held first/worker"));
+    assert!(!two.read("src/a.ts").contains("last-good"));
+    assert!(!s.root.join("src/one.ts").exists());
+    one.edit("src/one.ts", "{;", "{};");
+    s.expect("src/one.ts", "export const one = {};\n");
+    p.sound();
+}
+
 /// All files parse and all imports are there, and still the app died while it loaded. Finding that
 /// takes Babel's parser, as Next.js brings it along: here `NODE_PATH` says where it is.
 #[test]

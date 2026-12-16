@@ -124,16 +124,29 @@ enum Cmd {
         count: usize,
     },
     /// A branch's work that is not committed yet, as a patch
-    Diff { branch: Option<String> },
+    Diff {
+        branch: Option<String>,
+        /// Also that of its subagents
+        #[arg(long)]
+        with_subagents: bool,
+    },
     /// Take a branch or one edit (e12) out of the folder
     Hide {
         what: String,
+        /// Also hide the work of its subagents
+        #[arg(long)]
+        with_subagents: bool,
         /// Also hide work of others that builds on it
         #[arg(long)]
         yes: bool,
     },
     /// Put it back
-    Unhide { what: String },
+    Unhide {
+        what: String,
+        /// Also the work of its subagents
+        #[arg(long)]
+        with_subagents: bool,
+    },
     /// Settle a clash by keeping what is in the file
     Yield { clash: String },
     /// Start a private attempt that others don't see
@@ -152,13 +165,16 @@ enum Cmd {
         /// merged (the default), mine or a branch
         #[arg(conflicts_with_all = ["mine", "branch", "without"])]
         view: Vec<String>,
-        /// Only your work (a subagent: its own) and what it builds on: is it me or them?
+        /// Only your work and what it builds on: is it me or them?
         #[arg(long, conflicts_with_all = ["branch", "without"])]
         mine: bool,
+        /// With that of the subagents of whoever is meant
+        #[arg(long)]
+        with_subagents: bool,
         /// Only this branch
         #[arg(long)]
         branch: Option<String>,
-        /// Everything but this branch or subagent
+        /// Everything but this branch
         #[arg(long, conflicts_with = "branch")]
         without: Option<String>,
         /// Default: `git config cfork.test`
@@ -171,8 +187,12 @@ enum Cmd {
         /// Commit everybody's work, all of what is in the folder but hidden branches
         #[arg(long, conflicts_with = "branch")]
         all: bool,
-        /// With `--all`: also what agents have made in a turn they have not finished
-        #[arg(long, requires = "all")]
+        /// Also what its subagents did and have not committed themselves
+        #[arg(long, conflicts_with = "all")]
+        with_subagents: bool,
+        /// With `--all` or `--with-subagents`: also what agents have made in a turn they have not
+        /// finished
+        #[arg(long)]
         unfinished: bool,
         #[arg(short, long)]
         message: Option<String>,
@@ -394,9 +414,11 @@ fn run(cli: Cli) -> Result<ExitCode> {
             let what = what.map(|w| from_here(&repo, &here, &w));
             print(&ask("log", json!({ "what": what, "count": count }))?.text)
         }
-        Cmd::Diff { branch } => print(&ask("diff", json!({ "branch": branch }))?.text),
-        Cmd::Hide { what, yes } => {
-            let r = ask("hide", json!({ "what": what, "yes": yes }));
+        Cmd::Diff { branch, with_subagents: group } => {
+            print(&ask("diff", json!({ "branch": branch, "group": group }))?.text)
+        }
+        Cmd::Hide { what, with_subagents: group, yes } => {
+            let r = ask("hide", json!({ "what": what, "group": group, "yes": yes }));
             match r {
                 Err(e)
                     if !yes
@@ -411,12 +433,15 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     if !answer.trim().eq_ignore_ascii_case("y") {
                         return Ok(ExitCode::FAILURE);
                     }
-                    print(&ask("hide", json!({ "what": what, "yes": true }))?.text);
+                    let args = json!({ "what": what, "group": group, "yes": true });
+                    print(&ask("hide", args)?.text);
                 }
                 r => print(&r?.text),
             }
         }
-        Cmd::Unhide { what } => print(&ask("unhide", json!({ "what": what }))?.text),
+        Cmd::Unhide { what, with_subagents: group } => {
+            print(&ask("unhide", json!({ "what": what, "group": group }))?.text)
+        }
         Cmd::Yield { clash } => print(&ask("yield", json!({ "clash": clash }))?.text),
         Cmd::Try { name, command, .. } => {
             let r = ask("try", json!({ "name": name }))?;
@@ -429,7 +454,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             return Ok(code(status.with_context(|| program.clone())?));
         }
         Cmd::Dev(args) => return dev::run(&repo, &here, args),
-        Cmd::Check { view, mine, branch, without, command } => {
+        Cmd::Check { view, mine, with_subagents: group, branch, without, command } => {
             // Without the dashes a command looks like a view.
             let typed = view.join(" ");
             let dashes = format!("if \"{typed}\" is the command: `cfork check merged -- {typed}`");
@@ -437,6 +462,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             let known = matches!(&typed[..], "" | "merged" | "me" | "mine");
             let branch = match &typed[..] {
                 _ if mine => Some("me".to_string()),
+                "" if group && without.is_none() => branch.or(Some("me".into())),
                 "" => branch,
                 "merged" => None,
                 _ => Some(typed.clone()),
@@ -455,7 +481,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             } else {
                 command
             };
-            let mut args = json!({ "branch": branch, "without": without });
+            let mut args = json!({ "branch": branch, "without": without, "group": group });
             let copy = ask("copy", args.clone());
             let copy = if known { copy } else { copy.context(dashes) }?.data;
             // Before the files are changed, which may be under somebody's running build.
@@ -489,6 +515,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Cmd::Land {
             branch,
             all,
+            with_subagents: group,
             unfinished,
             message,
             test,
@@ -505,7 +532,8 @@ fn run(cli: Cli) -> Result<ExitCode> {
             let without: Vec<String> = without.iter().map(|w| from_here(&repo, &here, w)).collect();
             let args = json!({
                 "without": without,
-                "branch": branch, "all": all, "unfinished": unfinished, "message": message, "with": with, "leave": leave,
+                "branch": branch, "all": all, "group": group, "unfinished": unfinished,
+                "message": message, "with": with, "leave": leave,
                 "dry": dry, "untested": untested,
             });
             if dry {
@@ -593,7 +621,7 @@ fn land(repo: &Repo, mut args: Value, test: Option<String>) -> Result<String> {
         }
         tries += 1;
         match ask("land_finish", plan) {
-            Err(e) if tries < 4 && e.to_string().contains(landing::MOVED) => {
+            Err(e) if tries < 10 && e.to_string().contains(landing::MOVED) => {
                 eprintln!("cfork: somebody else committed meanwhile; once more on top of that");
             }
             done => return Ok(done?.text),
