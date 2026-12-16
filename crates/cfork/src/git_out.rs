@@ -7,6 +7,7 @@ use crate::tree::State;
 use crate::util;
 use anyhow::{Result, anyhow};
 use cfork_core::At;
+use std::collections::BTreeSet;
 use std::path::Path;
 
 /// A path and what a tree has there.
@@ -130,8 +131,17 @@ pub fn sync_index(repo: &Repo, old: Option<&str>, new: &str) -> Result<()> {
         commit.map_or(Ok(vec![]), |c| repo.run(&["ls-tree", "-r", "-z", c])).map(entries)
     };
     let (old, new) = (tree(old)?, tree(Some(new))?);
+    // `git mv a b` stages a's text as b. When b is committed and a is gone, that is done with:
+    // left there, the next `git commit` would put the old text back.
+    let gone: BTreeSet<_> =
+        paths.iter().filter(|p| !new.contains_key(*p)).filter_map(|p| old.get(p)).collect();
+    let moved = |p: &String| {
+        !old.contains_key(p)
+            && new.contains_key(p)
+            && staged.get(p).is_some_and(|s| gone.contains(s))
+    };
     let mut info = Vec::new();
-    for path in paths.iter().filter(|p| staged.get(*p) == old.get(*p)) {
+    for path in paths.iter().filter(|p| staged.get(*p) == old.get(*p) || moved(p)) {
         let zero = ("0".to_string(), "0".repeat(40));
         let (mode, oid) = new.get(path).unwrap_or(&zero);
         info.extend(format!("{mode} {oid}\t{path}\0").into_bytes());

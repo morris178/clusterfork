@@ -495,7 +495,13 @@ impl Core {
         if gone.is_empty() {
             return BTreeSet::new();
         }
-        let Ok(tracked) = self.repo.tracked() else { return BTreeSet::new() };
+        // The index alone does not tell: `git mv` takes the old name out of it at once.
+        let Ok(mut tracked) = self.repo.tracked() else { return BTreeSet::new() };
+        let Ok(head) = self.repo.head() else { return BTreeSet::new() };
+        if let Some(head) = head {
+            let Ok(files) = self.repo.files(&head) else { return BTreeSet::new() };
+            tracked.extend(files.into_iter().map(|f| f.path));
+        }
         // One that lost a clash is not there either, but that is not settled.
         let clashes = self.model.clashes();
         let open = |path: &String| clashes.iter().any(|c| c.path == *path);

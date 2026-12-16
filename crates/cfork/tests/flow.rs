@@ -1418,3 +1418,16 @@ fn a_command_that_is_done_with_a_file_is_not_its_author_again() {
     assert!(log.lines().next().unwrap().contains("second  README.md"), "{log}");
     p.sound();
 }
+
+#[test]
+fn a_file_moved_by_git_and_rewritten_is_gone_under_its_old_name() {
+    let old = "test('old', () => {\n  one()\n  two()\n})\n";
+    let p = Project::new(&[("tests/old.ts", old), ("README.md", "# App\n")]);
+    let a = p.agent("first");
+    a.bash("git mv tests/old.ts tests/new.ts && cat > tests/new.ts <<'E'\nexport const all = 1\nexport const other = 2\nE");
+    let log = p.cfork(&["log", "first"]);
+    assert!(log.contains("tests/old.ts deleted"), "{log}");
+    p.cfork(&["land", "first", "-m", "new tests"]);
+    assert_eq!(p.git(&["ls-tree", "-r", "--name-only", "HEAD"]).trim(), "README.md\ntests/new.ts");
+    assert_eq!(p.git(&["status", "--short"]).trim(), "");
+}
