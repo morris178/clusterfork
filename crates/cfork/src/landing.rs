@@ -953,7 +953,7 @@ impl Core {
             };
             format!("land-{}", name.replace('/', "-"))
         } else {
-            format!("check-{}", self.view_to_check(args, me)?.0.replace('/', "-"))
+            format!("check-{}", self.view_to_check(args, me, by)?.0.replace('/', "-"))
         };
         Ok(Reply { text: String::new(), data: json!({ "view": view, "by": by }) })
     }
@@ -965,27 +965,38 @@ impl Core {
         Ok(dir)
     }
 
-    fn view_to_check(&self, args: &Value, me: &str) -> Result<(String, At)> {
+    fn view_to_check(&self, args: &Value, me: &str, by: &str) -> Result<(String, At)> {
         Ok(if let Some(b) = args["without"].as_str() {
-            let branch = self.branch_named(b, me)?;
+            let branch = self.part_named(b, me, by)?;
+            let one = self.is_subagent(&branch);
             let all = (1..=self.model.pos()).filter(|&e| {
                 self.model.edit(e).is_some_and(|(x, _)| {
-                    x.by.branch != branch && !self.model.is_hidden(&x.by.branch)
+                    let whose = if one { &x.by.author } else { &x.by.branch };
+                    *whose != branch && !self.model.is_hidden(&x.by.branch)
                         || self.model.landed.contains(&e)
                 })
             });
             (format!("without-{branch}"), At::set(all.collect::<Vec<_>>(), self.model.pos()))
         } else if let Some(b) = args["branch"].as_str() {
-            let branch = self.part_named(b, me, me)?;
-            (branch.clone(), self.part_at(&branch))
+            let part = self.part_named(b, me, by)?;
+            let at = if self.is_subagent(&part) {
+                // What may be its own belongs there too, or its work has holes.
+                let mut own = self.unlanded_of(&part);
+                own.extend(self.unclear_near(&part));
+                let set = self.model.land_set_of(own);
+                At::set(self.model.landed.iter().copied().chain(set), self.model.pos())
+            } else {
+                self.part_at(&part)
+            };
+            (part, at)
         } else {
             ("merged".into(), self.model.merged())
         })
     }
 
     /// A real directory with one view, to run something in.
-    pub fn check_prepare(&mut self, args: &Value, me: &str) -> Result<Reply> {
-        let (name, at) = self.view_to_check(args, me)?;
+    pub fn check_prepare(&mut self, args: &Value, me: &str, by: &str) -> Result<Reply> {
+        let (name, at) = self.view_to_check(args, me, by)?;
         let files = land_files(&self.model, &self.repo, &self.model.landed_at(), &at)?;
         let tree = write_tree(&self.repo, self.model.head.as_deref(), &files)?;
         export(&self.repo, &tree, &self.copy_given(args)?)?;

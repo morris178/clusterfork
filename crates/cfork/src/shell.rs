@@ -22,6 +22,10 @@ pub struct Step {
     pub dir: PathBuf,
     /// Started with `&`.
     pub detached: bool,
+    /// For `xargs`: the arguments of what comes before it in the pipe. Names of files come out of
+    /// there, as in `grep -rl old src | xargs sed -i s/old/new/`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub piped: Vec<String>,
 }
 
 /// How strongly a command looks like the author of a change, weakest first.
@@ -68,6 +72,8 @@ pub struct Change<'a> {
     pub path: &'a str,
     /// `None` if the file is gone.
     pub bytes: Option<&'a [u8]>,
+    /// What it was before, unless that is large or no text.
+    pub before: &'a str,
     /// Only the format changed.
     pub formatted: bool,
 }
@@ -136,7 +142,9 @@ impl Shell {
             .iter()
             .filter(|s| kinds::reach(&s.words.join(" ")) != Reach::Nothing)
             .flat_map(|s| s.words.iter().skip(1));
-        words.map(String::as_str).filter(|w| w.len() > 2 && !w.starts_with('-')).collect()
+        // `zod@4.1` becomes `"zod": "4.1"`, and `x/text@v0.41.0` becomes `x/text v0.41.0`.
+        let words = words.flat_map(|w| w.split('@'));
+        words.filter(|w| w.len() > 2 && !w.starts_with('-')).collect()
     }
 
     /// Files it has probably shown, as with `cat` and `sed -n`.
@@ -162,6 +170,90 @@ impl Shell {
             ..self.clone()
         })
     }
+}
+
+impl Change<'_> {
+    /// Whether a text is there more often than before.
+    fn gained(&self, text: &str) -> bool {
+        let Some(now) = self.bytes.and_then(|b| std::str::from_utf8(b).ok()) else { return false };
+        now.len() <= 1 << 20 && now.matches(text).count() > self.before.matches(text).count()
+    }
+}
+
+/// The texts that the `s/old/new/` in the arguments of `sed` or `perl` put into files, as far as
+/// they are known: of `\1 and more`, it is ` and more`.
+fn inserted(args: &[String]) -> Vec<String> {
+    let mut found = Vec::new();
+    for script in args {
+        let mut rest = script.as_str();
+        while !rest.is_empty() {
+            // An address, such as `12,$` or `/^## /`, goes before it.
+            let start = rest.trim_start_matches(|c: char| {
+                c.is_whitespace() || c.is_ascii_digit() || ";,$!{}".contains(c)
+            });
+            let address = start.strip_prefix('/').and_then(|a| part(a, '/')).map(|(_, end)| end);
+            if let Some(end) = address {
+                rest = end;
+                continue;
+            }
+            let mut inside = start.strip_prefix('s').unwrap_or_default().chars();
+            let mark = inside.next().filter(|c| c.is_ascii_punctuation() && !"-_.=\\".contains(*c));
+            let both = mark.and_then(|m| {
+                // `s{old}{new}`
+                let end = match m {
+                    '{' => '}',
+                    '(' => ')',
+                    '[' => ']',
+                    '<' => '>',
+                    m => m,
+                };
+                let (_, rest) = part(inside.as_str(), end)?;
+                part(if end == m { rest } else { rest.trim_start().strip_prefix(m)? }, end)
+            });
+            let Some((new, end)) = both else { break };
+            found.extend(longest(new));
+            // Its flags end with it.
+            rest = end.find([';', '\n', '}']).map_or("", |i| &end[i..]);
+        }
+    }
+    found
+}
+
+/// Up to the next mark that is not escaped, and what follows it.
+fn part(text: &str, mark: char) -> Option<(&str, &str)> {
+    let mut escaped = false;
+    for (i, c) in text.char_indices() {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' => escaped = true,
+            c if c == mark => return Some((&text[..i], &text[i + c.len_utf8()..])),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The longest piece of a replacement that stands in it as it is.
+fn longest(new: &str) -> Option<String> {
+    let mut pieces = vec![String::new()];
+    let mut chars = new.chars();
+    while let Some(c) = chars.next() {
+        let known = match c {
+            '&' | '$' => None,
+            '\\' => match chars.next() {
+                Some('n') => Some('\n'),
+                Some('t') => Some('\t'),
+                Some(c) if c.is_ascii_alphanumeric() => None,
+                c => c,
+            },
+            c => Some(c),
+        };
+        match known {
+            Some(c) => pieces.last_mut().expect("never empty").push(c),
+            None => pieces.push(String::new()),
+        }
+    }
+    pieces.into_iter().filter(|p| p.trim().len() > 2).max_by_key(String::len)
 }
 
 /// Opaque shell syntax can hide the entire tail of a script. Check
@@ -235,7 +327,17 @@ impl Step {
             let next = rest.get(1).map_or("", String::as_str);
             let skip = match name(first) {
                 "time" | "env" | "sudo" | "exec" | "nohup" | "setsid" | "command" | "npx"
-                | "bunx" | "pnpx" | "xargs" | "uvx" => 1,
+                | "bunx" | "pnpx" | "uvx" => 1,
+                "xargs" => {
+                    let valued = |w: &str| {
+                        matches!(w, "-n" | "-P" | "-I" | "-L" | "-d" | "-s" | "-a" | "-E")
+                    };
+                    let mut skip = 1;
+                    while let Some(w) = rest.get(skip).filter(|w| w.starts_with('-')) {
+                        skip += 1 + valued(w) as usize;
+                    }
+                    skip
+                }
                 "timeout" | "nice" => 2,
                 "pnpm" | "npm" | "yarn" | "bun" if matches!(next, "exec" | "dlx" | "x") => 2,
                 "pnpm" | "yarn" if FORMATTERS.contains(&next) => 1,
@@ -393,7 +495,11 @@ impl Step {
                 false => None,
             }
         };
-        let line = self.words.join(" ");
+        // What `xargs` passes on decides, and not `xargs` itself.
+        let line = match self.words.iter().any(|w| name(w) == "xargs") {
+            true => format!("{program} {}", args.join(" ")),
+            false => self.words.join(" "),
+        };
         // Perl with a script is an interpreter, unlike perl -pi on files.
         let perl_script = program == "perl" && (self.body.is_some() || self.script().is_some());
         let reach = if perl_script { Reach::Unclear } else { kinds::reach(&line) };
@@ -401,7 +507,30 @@ impl Step {
         let found = match reach {
             Reach::Nothing => None,
             Reach::Everything | Reach::Unclear if FILE_TOOLS.contains(&program) && !perl_script => {
-                args.iter().filter_map(|a| covers(a)).max()
+                let named = args.iter().filter_map(|a| covers(a)).max();
+                let edits = matches!(program, "sed" | "perl").then(|| inserted(args));
+                let edits = edits.filter(|e| !e.is_empty());
+                let fits = edits.as_ref().map(|e| e.iter().any(|text| change.gained(text)));
+                let hidden =
+                    args.iter().any(|a| !a.contains(char::is_whitespace) && a.starts_with('$'));
+                match (named, fits) {
+                    // New text that the command puts there, in a place where it looks.
+                    (Some(_), Some(true)) => Some(Evidence::Writes),
+                    (Some(found), _) => Some(found),
+                    (None, Some(false)) => None,
+                    (None, fits) => {
+                        let found = self.piped.iter().filter_map(|a| covers(a)).max();
+                        match (found, fits) {
+                            (Some(_), Some(true)) => Some(Evidence::Writes),
+                            // It was only searched, or listed.
+                            (Some(found), _) => Some(found.min(Evidence::Names)),
+                            (None, Some(true)) if hidden || !self.piped.is_empty() => {
+                                Some(Evidence::Names)
+                            }
+                            (None, _) => None,
+                        }
+                    }
+                }
             }
             Reach::Everything if FORMATTERS.contains(&program) => {
                 let named = args.iter().filter(|a| !a.starts_with('-')).count();
@@ -505,6 +634,9 @@ struct Parser {
     loops: Vec<Option<ForLoop>>,
     step: Step,
     word: Option<String>,
+    /// Arguments of the commands before this one in the same pipe, and with those of the last one.
+    pipe: Vec<String>,
+    pipe_after: Vec<String>,
     /// Here documents announced on this line: step, end marker, literal, tabs stripped.
     here: Vec<(usize, String, bool, bool)>,
     out: Vec<Step>,
@@ -524,6 +656,8 @@ impl Parser {
             loops: vec![],
             step: Step::default(),
             word: None,
+            pipe: vec![],
+            pipe_after: vec![],
             here: vec![],
             out: vec![],
         };
@@ -667,6 +801,9 @@ impl Parser {
                 '|' => {
                     self.end_word(&mut next);
                     self.end_step(false);
+                    if self.peek(0) != Some('|') {
+                        self.pipe = std::mem::take(&mut self.pipe_after);
+                    }
                     if matches!(self.peek(0), Some('|' | '&')) {
                         self.at += 1;
                     }
@@ -938,6 +1075,14 @@ impl Parser {
             return;
         }
         (step.dir, step.detached) = (self.dir.clone(), detached);
+        let mut pipe = std::mem::take(&mut self.pipe);
+        if step.words.iter().any(|w| name(w) == "xargs") {
+            step.piped = pipe.clone();
+        }
+        let room = 1000usize.saturating_sub(pipe.len());
+        let args = step.words.iter().skip(1).filter(|w| !w.starts_with('-'));
+        pipe.extend(args.take(room).cloned());
+        self.pipe_after = pipe;
         self.out.push(step);
     }
 
@@ -1026,7 +1171,7 @@ mod tests {
 
     fn look(command: &str, path: &str, bytes: &str) -> Option<Evidence> {
         let shell = Shell::new("a", "1", command, Path::new(ROOT), 0);
-        let change = Change { path, bytes: Some(bytes.as_bytes()), formatted: false };
+        let change = Change { path, bytes: Some(bytes.as_bytes()), before: "", formatted: false };
         shell.evidence(Path::new(ROOT), &change)
     }
 
@@ -1074,10 +1219,48 @@ mod tests {
 
     /// `put` is a function the agent has defined. It must not tie with the real formatter.
     #[test]
+    fn what_a_replacement_puts_into_files() {
+        let seen = |command: &str, path: &str, before: &str, after: &str| {
+            let shell = Shell::new("a", "1", command, Path::new(ROOT), 0);
+            let bytes = Some(after.as_bytes());
+            shell.evidence(Path::new(ROOT), &Change { path, bytes, before, formatted: false })
+        };
+        let (old, new) = ("go 1.27.2\n", "go 1.27.5\n");
+        let pin = r#"grep -rl "1\.27\.2" go.mod Dockerfile .github docs/ci.md 2>/dev/null | tee /dev/stderr | xargs sed -i 's/1\.27\.2/1.27.5/g; s/go-1-27-2/go-1-27-5/g'"#;
+        for path in ["go.mod", "Dockerfile", ".github/workflows/ci.yml", "docs/ci.md"] {
+            assert_eq!(seen(pin, path, old, new), Some(Evidence::Writes), "{path}");
+            assert_eq!(seen(pin, path, old, "go 1.28\n"), None, "{path}");
+        }
+        for command in [
+            "rg -l 1.27.2 | xargs -0 -n 1 sed -i s/1.27.2/1.27.5/",
+            "git ls-files | while read f; do sed -i '3,$s|1.27.2|1.27.5|' \"$f\"; done",
+        ] {
+            assert_eq!(seen(command, "a.yml", old, new), Some(Evidence::Names), "{command}");
+            assert_eq!(seen(command, "a.yml", old, "by hand\n"), None, "{command}");
+        }
+        for command in [
+            "perl -pi -e 's{go 1.27.2}{go 1.27.5}; s/a/b/' *.yml",
+            r"sed -i '/^go/s#\(go\) .*#\1 1.27.5#' ci/../a.yml",
+            "for f in $(grep -rl 1.27.2 .); do sed -i s/1.27.2/1.27.5/ $f; done",
+        ] {
+            assert_eq!(seen(command, "a.yml", old, new), Some(Evidence::Writes), "{command}");
+        }
+        // Only what is in the same pipe, and only what writes.
+        assert_eq!(seen("cat a.yml; ls | xargs rm", "a.yml", old, ""), None);
+        assert_eq!(seen("ls a.yml || true | xargs rm", "a.yml", old, ""), None);
+        assert_eq!(seen("ls a.yml | xargs rm", "a.yml", old, ""), Some(Evidence::Names));
+        assert_eq!(seen("ls a.yml | xargs grep 1.27.5", "a.yml", old, new), None);
+        assert_eq!(seen("ls a.yml | xargs sed -n 1p", "a.yml", old, new), None);
+    }
+
+    #[test]
     fn a_file_called_format_is_no_formatter() {
         let formatted = |command: &str, path: &str| {
             let shell = Shell::new("a", "1", command, Path::new(ROOT), 0);
-            shell.evidence(Path::new(ROOT), &Change { path, bytes: Some(b"x"), formatted: true })
+            shell.evidence(
+                Path::new(ROOT),
+                &Change { path, bytes: Some(b"x"), before: "", formatted: true },
+            )
         };
         let put = "put lib/format.ts <<'E'\nx\nE";
         assert_eq!(formatted(put, "app/page.tsx"), Some(Evidence::Unclear));
@@ -1189,11 +1372,13 @@ mod tests {
         for file in ["sample-loaves.ts", "sections/loaves.tsx"] {
             let path = format!("src/app/oven/samples/{file}");
             let body = docs.next().unwrap().split_once("\nE\n").unwrap().0.to_owned() + "\n";
-            let change = Change { path: &path, bytes: Some(body.as_bytes()), formatted: false };
+            let change =
+                Change { path: &path, bytes: Some(body.as_bytes()), before: "", formatted: false };
             assert_eq!(shell.evidence(root, &change), Some(Evidence::Exact), "{path}");
             assert!(shell.is_writing(root, &path, &body.as_bytes()[..20]));
         }
-        let other = Change { path: "other.ts", bytes: Some(b"by hand"), formatted: false };
+        let other =
+            Change { path: "other.ts", bytes: Some(b"by hand"), before: "", formatted: false };
         assert_eq!(shell.evidence(root, &other), None);
 
         let nested = r#"echo "$(echo "$(printf ')')" \()"; echo hi > out"#;
@@ -1218,7 +1403,12 @@ mod tests {
         );
         let mut shell = Shell::new("a", "1", &script, Path::new(ROOT), 0);
         shell.background = true;
-        let change = Change { path: "src/page.ts", bytes: Some(b"whole file\n"), formatted: false };
+        let change = Change {
+            path: "src/page.ts",
+            bytes: Some(b"whole file\n"),
+            before: "",
+            formatted: false,
+        };
         assert_eq!(shell.evidence(Path::new(ROOT), &change), None);
     }
 
@@ -1226,7 +1416,8 @@ mod tests {
     fn run_heredoc_scripts_in_the_callers_directory() {
         use Evidence::*;
         let rename = include_str!("../tests/fixtures/case3-rename-script.sh");
-        assert_eq!(look(rename, "src/app/page.tsx", "<Surface/>"), Some(Sweep));
+        assert_eq!(look(rename, "src/app/page.tsx", "<Surface/>"), Some(Writes));
+        assert_eq!(look(rename, "src/app/page.tsx", "<Other/>"), Some(Sweep));
         assert_eq!(look(rename, "src/components/ui/surface.tsx", "moved"), Some(Writes));
         assert_eq!(look(rename, "docs/personal.md", "an unrelated edit"), None);
         let write = "S=../scratch; cat > $S/task <<'SCRIPT'\ncd src; cat > result <<'E'\nvalue\nE\nSCRIPT\n";

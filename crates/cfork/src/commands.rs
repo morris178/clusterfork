@@ -96,7 +96,7 @@ impl Core {
             "land_cancel" => self.land_cancel(args, &me, &author),
             "land_waited" => self.land_waited(text("waited")),
             "land_failed" => self.land_failed(args),
-            "check_prepare" => self.check_prepare(args, &me),
+            "check_prepare" => self.check_prepare(args, &me, &author),
             "eject" => self.eject(text("to")),
             "doctor" => self.doctor(),
             "report" => {

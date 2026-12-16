@@ -9,6 +9,7 @@
 //!   it, with the full input. There the edit is applied to the copy the model had read.
 
 use crate::agents::{Agent, Codex, Copy, Harness, Hooks, Item, Pending};
+use crate::core::UNATTRIBUTED;
 use crate::core::{Core, apply_tool, same_text};
 use crate::kinds;
 use crate::measure::Measure;
@@ -707,7 +708,9 @@ impl Core {
     /// Agents then waited or worked around it, because nothing told them that they need not.
     fn stopped_by_others(&mut self, key: &str, args: &Value, output: &str) {
         let command = args["command"].as_str().unwrap_or_default();
-        let branch = self.agents[key].branch.clone();
+        let agent = &self.agents[key];
+        let (branch, name, is_sub) =
+            (agent.branch.clone(), agent.name.clone(), agent.sub.is_some());
         // In a copy already, or a search that prints columns.
         let other = ["cfork check", "cfork land", "--column", "--vimgrep"];
         if self.private.contains_key(&branch) || other.iter().any(|o| command.contains(o)) {
@@ -726,10 +729,13 @@ impl Core {
             let blame = self.model.blame(&merged, &path);
             let Some(why) = line.checked_sub(1).and_then(|l| blame.get(l)) else { continue };
             let Some((edit, _)) = self.model.edit(why.edit) else { continue };
-            let theirs = edit.by.branch.clone();
-            if theirs == branch || theirs == "git" || self.model.landed.contains(&why.edit) {
+            // Subagents share a branch, but each can have its own part alone.
+            let near = edit.by.branch == branch;
+            let own = near && (!is_sub || edit.by.author == name || edit.by.author == UNATTRIBUTED);
+            if own || edit.by.branch == "git" || self.model.landed.contains(&why.edit) {
                 continue;
             }
+            let theirs = if near { &edit.by.author } else { &edit.by.branch }.clone();
             let (now, who) = (util::now_ms(), edit.by.author.clone());
             let told = self.hinted.entry((key.into(), theirs)).or_insert(0);
             if now - std::mem::replace(told, now) < 600_000 {

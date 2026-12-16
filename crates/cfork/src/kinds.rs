@@ -215,6 +215,14 @@ pub fn reach(part: &str) -> Reach {
             Reach::Manifests
         }
         "cargo" if matches!(second, "add" | "remove" | "update" | "fetch") => Reach::Manifests,
+        // Since Go 1.16 a build or a test leaves go.mod and go.sum alone.
+        "go" if !has(&["-mod=mod"]) => match second {
+            "get" | "mod" | "work" => Reach::Manifests,
+            "build" | "vet" | "test" | "install" | "clean" => Reach::Generated,
+            "version" | "env" | "list" | "doc" | "help" => Reach::Nothing,
+            _ => Reach::Unclear,
+        },
+        "gofmt" | "goimports" | "gofumpt" if !has(&[" -w"]) => Reach::Nothing,
         "pip" | "uv" | "poetry" | "go" | "bundle" | "composer" => Reach::Manifests,
         "pytest" => Reach::Generated,
         "black" | "isort" | "rustfmt" | "gofmt" | "dprint" | "oxfmt" if !has(&["--check"]) => {

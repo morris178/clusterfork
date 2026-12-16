@@ -152,13 +152,13 @@ enum Cmd {
         /// merged (the default), mine or a branch
         #[arg(conflicts_with_all = ["mine", "branch", "without"])]
         view: Vec<String>,
-        /// Only your branch and what it builds on: is it me or them?
+        /// Only your work (a subagent: its own) and what it builds on: is it me or them?
         #[arg(long, conflicts_with_all = ["branch", "without"])]
         mine: bool,
         /// Only this branch
         #[arg(long)]
         branch: Option<String>,
-        /// Everything but this branch
+        /// Everything but this branch or subagent
         #[arg(long, conflicts_with = "branch")]
         without: Option<String>,
         /// Default: `git config cfork.test`

@@ -773,11 +773,11 @@ impl Core {
         let old = || self.model.content(&self.model.merged(), path).unwrap_or_default();
         let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
         let small = bytes.filter(|b| b.len() <= 1 << 20);
-        let formatted = small.is_some_and(|b| kinds::only_formatted(&text(&old()), &text(b)));
-        let change = shell::Change { path, bytes, formatted };
+        let (before, after) = (text(&old()), small.map(text).unwrap_or_default());
+        let formatted = small.is_some() && kinds::only_formatted(&before, &after);
+        let change = shell::Change { path, bytes, before: &before, formatted };
         let root = &self.repo.root;
         // New lines that stand in one command's own text say more than any word does.
-        let (before, after) = (text(&old()), small.map(text).unwrap_or_default());
         let fresh: Vec<&str> = after
             .lines()
             .map(str::trim)

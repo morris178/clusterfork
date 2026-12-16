@@ -195,6 +195,49 @@ fn a_build_that_others_break_need_not_stop_anybody() {
     assert!(!p.agent("Fourth").bash(build).contains("--mine"), "committed");
 }
 
+/// Six subagents of one agent share its branch, and "mine" was the work of all of them.
+#[test]
+fn a_subagent_that_others_break_goes_on_with_its_own_part() {
+    let p = shop();
+    let main = p.agent("Main");
+    let (mut a, mut b) = (main.subagent("helper"), main.subagent("helper"));
+    a.write("src/live.go", "package src\n\nvar x = missing\n");
+    b.write("src/mine.go", "package src\n\nvar y = 1\n");
+    let build = "echo 'src/live.go:3:9: undefined: missing'";
+    let said = b.bash(build);
+    assert!(said.contains("unfinished work of main/helper") && said.contains("--mine"), "{said}");
+    assert!(!a.bash(build).contains("--mine"), "its own");
+    assert!(!main.bash(build).contains("--mine"), "its helper's work is its own");
+    let said = b.bash("cfork check --mine -- 'ls src'");
+    assert!(said.contains("mine.go") && !said.contains("live.go"), "{said}");
+    let said = main.bash("cfork check --mine -- 'ls src'");
+    assert!(said.contains("mine.go") && said.contains("live.go"), "{said}");
+    let said = main.bash("cfork check --without helper -- 'ls src'");
+    assert!(said.contains("mine.go") && !said.contains("live.go"), "{said}");
+}
+
+/// A new version pinned all over the project, with `xargs`, while others ran something.
+#[test]
+fn what_xargs_passes_on_has_an_author() {
+    let p = Project::new(&[
+        ("go.mod", "module app\n\ngo 1.27.2\n"),
+        ("ci/build.yml", "go: 1.27.2\n"),
+        ("Dockerfile", "FROM golang:1.27.2\n"),
+    ]);
+    let (a, b) = (p.agent("Pins"), p.agent("Suite"));
+    let other = b.start("./run-suite.sh; go vet ./...; sleep 1");
+    let pin = a.start(
+        "./renew.sh; grep -rl '1\\.27\\.2' go.mod Dockerfile ci | xargs sed -i 's/1\\.27\\.2/1.27.5/g'; sleep 0.5",
+    );
+    a.finish(pin);
+    b.finish(other);
+    assert!(p.file("ci/build.yml").contains("1.27.5"));
+    for file in ["go.mod", "ci/build.yml", "Dockerfile"] {
+        let log = p.cfork(&["log", file]);
+        assert!(log.contains("  pins  ") && !log.contains("inferred"), "{log}");
+    }
+}
+
 /// "All" left out the subagents, and for one of them it meant only whoever had started it.
 #[test]
 fn a_message_to_all() {
