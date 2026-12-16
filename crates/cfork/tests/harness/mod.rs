@@ -380,6 +380,9 @@ impl<'a> Agent<'a> {
         if let Some((thread, cli)) = &self.t3 {
             command.env("T3CODE_THREAD_ID", thread).env("T3CODE_CLI_PATH", cli);
         }
+        if event == "SessionStart" {
+            command.env("CLAUDE_ENV_FILE", self.env_file());
+        }
         let mut child = command
             .arg("hook")
             .env("CLAUDE_PROJECT_DIR", &self.p.root)
@@ -402,6 +405,16 @@ impl<'a> Agent<'a> {
         } else {
             serde_json::from_slice(&out.stdout).unwrap()
         }
+    }
+
+    fn env_file(&self) -> PathBuf {
+        self.p.home.join(format!("{}.sh", self.session))
+    }
+
+    /// From now on it is a session that had begun before there was anything in front of its
+    /// commands.
+    pub fn began_before(&self) {
+        std::fs::remove_file(self.env_file()).unwrap();
     }
 
     fn id(&self) -> String {
@@ -529,20 +542,43 @@ impl<'a> Agent<'a> {
 
     pub fn start(&self, command: &str) -> Run {
         let id = self.id();
-        let input = match self.pre(&id, "Bash", json!({ "command": command })) {
-            Ok(input) => input,
-            Err(said) => return Run { id, input: Value::Null, child: None, said },
-        };
-        // Claude Code wants to know in which directory a command ends, so its shell outlives it.
-        let command = input["command"].as_str().unwrap().replace('\'', "'\"'\"'");
+        match self.pre(&id, "Bash", json!({ "command": command })) {
+            Ok(input) => self.spawn(id, input),
+            Err(said) => Run { id, input: Value::Null, child: None, said },
+        }
+    }
+
+    /// With a hook of the person's that changes commands and is the last to answer. So it gets its
+    /// way, and what Clusterfork's made of the command is lost.
+    pub fn start_rewritten(&self, command: &str, rewritten: &str) -> Run {
+        let id = self.id();
+        self.pre(&id, "Bash", json!({ "command": command })).unwrap();
+        self.spawn(id, json!({ "command": rewritten }))
+    }
+
+    fn spawn(&self, id: String, input: Value) -> Run {
         let child = self
-            .claude("sh")
-            .args(["-c", &format!("eval '{command}' && pwd -P > /dev/null")])
+            .claude("bash")
+            .args(["-c", &self.line(&input)])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
         Run { id, input, child: Some(child), said: String::new() }
+    }
+
+    /// What Claude Code gives to its shell. It wants to know in which directory a command ends, so
+    /// the shell outlives it.
+    fn line(&self, input: &Value) -> String {
+        let command = input["command"].as_str().unwrap();
+        let plain = |c: char| c.is_ascii_alphanumeric() || "./_-".contains(c);
+        let command = if command.chars().all(plain) {
+            command.into()
+        } else {
+            format!("'{}'", command.replace('\'', "'\"'\"'"))
+        };
+        let before = std::fs::read_to_string(self.env_file()).unwrap_or_default();
+        format!("true && {before}: && eval {command} < /dev/null && pwd -P > /dev/null")
     }
 
     pub fn finish(&self, run: Run) -> String {
@@ -574,7 +610,7 @@ impl<'a> Agent<'a> {
         let file = std::fs::File::create(&path).unwrap();
         let child = self
             .claude("setsid")
-            .args(["sh", "-c", input["command"].as_str().unwrap()])
+            .args(["bash", "-c", &self.line(&input)])
             .stdin(Stdio::null())
             .stdout(file.try_clone().unwrap())
             .stderr(file)

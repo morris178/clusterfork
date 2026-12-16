@@ -7,8 +7,13 @@
 //! - If `old_string` no longer matches, or for Write on any changed file, the tool refuses before
 //!   PreToolUse runs and no PostToolUse or PostToolUseFailure follows. Only PostToolBatch reports
 //!   it, with the full input. There the edit is applied to the copy the model had read.
-//! - Nothing in a subagent's shell names the subagent, so its `cfork` commands are signed. An
-//!   assignment in front would break permission rules; a comment after the command does not.
+//! - Nothing in a subagent's shell names the subagent, so its commands are signed. An assignment
+//!   in front would break permission rules; a comment after the command does not, neither for
+//!   `allow` nor for `deny`, and the rules Claude Code offers to add come without it. Only the
+//!   question to the person shows it.
+//! - What a SessionStart hook writes to `CLAUDE_ENV_FILE` runs in front of every command of the
+//!   session, also in subagents. The rules don't see it.
+//! - If two hooks change a command, the one that ends last gets its way.
 //! - SubagentStop can hold a subagent once. Its last message is its report to the main agent, so
 //!   it is asked to give the report again.
 
@@ -32,12 +37,29 @@ impl Core {
     /// Returns what the hook should print, or null.
     pub fn hook(&mut self, input: &Value, env: &Value) -> Value {
         // What we have added to a command is no concern of whatever looks at it here.
-        let command = input["tool_input"]["command"].as_str();
-        if let Some((command, _)) = command.and_then(shell::signed) {
-            let mut input = input.clone();
-            input["tool_input"]["command"] = command.into();
-            return self.hook(&input, env);
+        if let Some(command) = input["tool_input"]["command"].as_str() {
+            if let Some((command, _)) = shell::signed(command) {
+                let mut input = input.clone();
+                input["tool_input"]["command"] = command.into();
+                return self.hook_unsigned(&input, env);
+            }
+            self.see_signature(input);
         }
+        self.hook_unsigned(input, env)
+    }
+
+    /// A signed command that comes back without the signature: the person has a hook that changes
+    /// commands, too. From now on a missing signature means nothing.
+    fn see_signature(&mut self, input: &Value) {
+        let after = input["hook_event_name"].as_str().is_some_and(|e| e.starts_with("PostToolUse"));
+        let call = input["tool_use_id"].as_str().unwrap_or_default();
+        let signed = |s: &Shell| s.call == call && s.signed;
+        if after && self.shells.iter().any(signed) {
+            self.rewritten = true;
+        }
+    }
+
+    fn hook_unsigned(&mut self, input: &Value, env: &Value) -> Value {
         let event = input["hook_event_name"].as_str().unwrap_or_default().to_string();
         let Some(key) = self.identify(input, env, &event) else { return Value::Null };
         let tool = input["tool_name"].as_str().unwrap_or_default();
@@ -383,13 +405,26 @@ impl Core {
         let args = &input["tool_input"];
         let call = input["tool_use_id"].as_str().unwrap_or_default().to_string();
         let branch = self.agents[key].branch.clone();
+        // Codex tells a subagent's commands which one it is.
+        let id = self.agents[key].sub.clone().filter(|_| !self.is_codex(key) && tool == "Bash");
+        let sign = |args: &mut Value| {
+            let command = args["command"].as_str().filter(|c| shell::may_call(c))?;
+            args["command"] = shell::sign(command, id.as_ref()?)?.into();
+            Some(())
+        };
+        let signed = || {
+            let mut args = args.clone();
+            let out = sign(&mut args)
+                .map(|()| json!({ "hookEventName": "PreToolUse", "updatedInput": args }));
+            out.map(|out| json!({ "hookSpecificOutput": out }))
+        };
         // A crash after saving a PreToolUse but before answering causes
         // the client to retry. One post must retire the entire call.
         if !call.is_empty()
             && (self.pending.values().flatten().any(|p| p.agent == key && p.call == call)
                 || self.shells.iter().any(|s| s.agent == key && s.call == call))
         {
-            return Value::Null;
+            return signed().unwrap_or_default();
         }
         if tool.starts_with("mcp__cfork__") {
             // The request may arrive at a new daemon. Keep recent
@@ -421,13 +456,6 @@ impl Core {
         if tool == "apply_patch" {
             return self.before_patch(key, input);
         }
-        // Codex tells a subagent's commands which one it is.
-        let id = self.agents[key].sub.clone().filter(|_| !self.is_codex(key) && tool == "Bash");
-        let sign = |args: &mut Value| {
-            let command = args["command"].as_str().filter(|c| c.contains("cfork"))?;
-            args["command"] = shell::sign(command, id.as_ref()?).into();
-            Some(())
-        };
         if self.private.contains_key(&branch) {
             let Some(mut args) = self.redirect(&branch, tool, input) else { return Value::Null };
             sign(&mut args);
@@ -456,12 +484,9 @@ impl Core {
         } else if tool == "Bash" || tool.starts_with("mcp__") {
             self.sync();
             self.start_shell(key, args, input, util::now_ms());
-            let mut args = args.clone();
-            if sign(&mut args).is_some() {
-                return json!({ "hookSpecificOutput": {
-                    "hookEventName": "PreToolUse",
-                    "updatedInput": args,
-                }});
+            if let Some(out) = signed() {
+                self.shells.last_mut().expect("just started").signed = true;
+                return out;
             }
         }
         Value::Null

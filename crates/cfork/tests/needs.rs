@@ -41,8 +41,8 @@ fn a_check_has_what_others_finished_and_it_uses() {
     // What that uses in turn, as it is now, and nothing else.
     assert!(said.contains("src/rates.py of") && said.contains("43"), "{said}");
     assert!(!said.contains("broken.py"), "{said}");
-    // A commit has only what is its own, and says what it lacks.
-    let said = two.bash("cfork land -m Cart");
+    // A commit has only what is its own, and says what it lacks if it is made nevertheless.
+    let said = two.bash("cfork land -m Cart --lacking");
     assert!(
         said.contains("not committed yet: src/price.py of build-shop-page/helper (`total`)"),
         "{said}"

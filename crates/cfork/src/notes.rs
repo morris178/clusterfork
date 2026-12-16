@@ -206,12 +206,21 @@ impl Core {
         } else {
             "`cfork land <name>`".into()
         };
-        Some(format!(
+        let mut out = format!(
             "{} finished with uncommitted edits in {}. To commit them when it is time: {one}, or \
              `cfork land --with-subagents` for yours and theirs in one commit",
             of.join(" and "),
             some(&files)
-        ))
+        );
+        // Otherwise the command would be refused, and nobody has said why.
+        for branch in &of {
+            if let Some(uses) = self.lacks_now(branch) {
+                out.push_str(&format!(
+                    ". By itself {branch} lands only once this is committed, as it uses that: {uses}"
+                ));
+            }
+        }
+        Some(out)
     }
 
     // ---- problems that come and go ----

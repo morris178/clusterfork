@@ -138,6 +138,15 @@ pub fn unique(name: &str, taken: &BTreeSet<String>) -> String {
     (2..).map(|n| format!("{name}-{n}")).find(|n| !taken.contains(n)).expect("endless")
 }
 
+/// A word as a shell takes it.
+pub fn quoted(word: &str) -> String {
+    let plain = |c: char| c.is_alphanumeric() || "_-./:".contains(c);
+    if !word.is_empty() && word.chars().all(plain) {
+        return word.into();
+    }
+    format!("'{}'", word.replace('\'', "'\\''"))
+}
+
 /// Lines as the engine splits them: "a\nb\n" is a, b and an empty last line.
 pub fn lines(content: &[u8]) -> Vec<&[u8]> {
     content.split(|&b| b == b'\n').collect()

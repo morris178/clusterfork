@@ -141,12 +141,14 @@ impl Process {
     }
 }
 
-/// The command lines of the processes that started this one, nearest first, as far as the harness
-/// if its number is known.
-pub fn started_by(harness: Option<i32>) -> Vec<String> {
+/// The command lines of the processes that started this one, nearest first, and whether they go
+/// all the way to the harness. They don't if one of them has ended: then the next one is the
+/// first process of the machine, or of the person.
+pub fn started_by(harness: Option<i32>) -> (Vec<String>, bool) {
     let mut next = rustix::process::getppid().map(|p| p.as_raw_nonzero().get());
     let mut out = Vec::new();
-    while let Some(pid) = next.filter(|p| *p > 0 && Some(*p) != harness && out.len() < 12) {
+    // Make in make in a script of a package: that can be many, but not endless.
+    while let Some(pid) = next.filter(|p| *p > 0 && Some(*p) != harness && out.len() < 200) {
         let found = match stat(pid) {
             Some((_, parent)) => {
                 let line = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
@@ -159,7 +161,7 @@ pub fn started_by(harness: Option<i32>) -> Vec<String> {
         out.push(line);
         next = Some(parent);
     }
-    out
+    (out, harness.is_some() && next == harness)
 }
 
 /// Where there is no /proc.
@@ -168,7 +170,8 @@ fn ask_ps(pid: i32) -> Option<(i32, String)> {
     let out = Command::new("ps").args(["-ww", "-o", "ppid=", "-o", "args=", "-p", &pid]).output();
     let text = String::from_utf8_lossy(&out.ok()?.stdout).into_owned();
     let (parent, line) = text.trim().split_once(' ')?;
-    Some((parent.parse().ok()?, line.into()))
+    // macOS shows the end of a line like this.
+    Some((parent.parse().ok()?, line.replace("\\012", "\n")))
 }
 
 /// A process that has not ended, and its parent.
@@ -200,9 +203,11 @@ mod tests {
 
     #[test]
     fn both_ways_find_the_parent() {
-        let [line, ..] = &started_by(None)[..] else { panic!("no parent") };
+        let (lines, whole) = started_by(None);
+        let [line, ..] = &lines[..] else { panic!("no parent") };
+        assert!(!whole);
         let parent = rustix::process::getppid().unwrap().as_raw_nonzero().get();
-        assert!(started_by(Some(parent)).is_empty());
+        assert_eq!(started_by(Some(parent)), (vec![], true));
         if Command::new("ps").arg("-V").output().is_ok() {
             let words = |l: &str| l.split_whitespace().map(String::from).collect::<Vec<_>>();
             assert_eq!(words(&ask_ps(parent).unwrap().1), words(line));

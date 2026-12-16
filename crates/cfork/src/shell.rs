@@ -65,6 +65,9 @@ pub struct Shell {
     /// How to tell whether a command in the background still runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub running: Option<Running>,
+    /// Its processes say whose they are.
+    #[serde(default)]
+    pub signed: bool,
 }
 
 /// A change found on disk, as far as it helps to find its author.
@@ -102,23 +105,83 @@ const VIEWERS: &[&str] =
 /// to the rules by which the person has allowed it.
 const SIGNED: &str = "\n# cfork agent ";
 
-pub fn sign(command: &str, id: &str) -> String {
-    format!("{command}{SIGNED}{id}")
+/// What Claude Code runs in front of every command of a session, if a hook asks for it when the
+/// session starts. It makes a variable of the comment, which what the command starts inherits,
+/// also when the shell is long gone. Both shells that Claude Code uses know their own command
+/// line. The quotes keep this text itself from looking like a comment of ours.
+pub const PASSED_ON: &str = r#"CFORK_AGENT=${BASH_EXECUTION_STRING-${ZSH_EXECUTION_STRING-}}
+case $CFORK_AGENT in
+*'# cfork'' agent '*) CFORK_AGENT=${CFORK_AGENT##*'# cfork'' agent '}; CFORK_AGENT=${CFORK_AGENT%%[!A-Za-z0-9_-]*} ;;
+*) CFORK_AGENT= ;;
+esac
+export CFORK_AGENT="$CLAUDE_CODE_SESSION_ID/$CFORK_AGENT"
+"#;
+
+/// Programs that start no others, or none of the project's.
+const QUIET: &[&str] = &[
+    "ls", "cat", "head", "tail", "grep", "rg", "wc", "pwd", "echo", "printf", "sed", "sort",
+    "uniq", "cut", "tr", "jq", "stat", "file", "du", "df", "diff", "cmp", "date", "true", "false",
+    "test", "[", "sleep", "tree", "basename", "dirname", "realpath", "mkdir", "touch", "cp", "mv",
+    "rm", "ln",
+];
+const QUIET_GIT: &[&str] =
+    &["status", "diff", "log", "show", "blame", "ls-files", "rev-parse", "grep"];
+
+/// Whether a command may run `cfork`, if only by way of a script. Those that can't are left as
+/// they are: of two hooks that change a command only one gets its way, and some people have one
+/// that shortens what `git status` and the like print.
+pub fn may_call(command: &str) -> bool {
+    let quiet = |s: &Step| match &s.words[..] {
+        [] => true,
+        [git, what, ..] if git == "git" => QUIET_GIT.contains(&&what[..]),
+        [program, ..] => QUIET.contains(&&program[..]),
+    };
+    ["cfork", "$(", "`", "<(", ">("].iter().any(|sign| command.contains(sign))
+        || !parse(command, Path::new("/")).iter().all(quiet)
+}
+
+/// `None` if one more line would be no comment, but part of what is there.
+pub fn sign(command: &str, id: &str) -> Option<String> {
+    let signed = format!("{command}{SIGNED}{id}");
+    let continues = command.bytes().rev().take_while(|b| *b == b'\\').count() % 2 == 1;
+    // A here document without its end goes on to the end of the command.
+    let last = format!("{}\n", &signed[command.len() + 1..]);
+    let steps = parse(&signed, Path::new("/"));
+    let inside = steps.iter().any(|s| s.body.as_ref().is_some_and(|b| b.0.ends_with(&last)));
+    (!continues && !inside).then_some(signed)
 }
 
 /// The command as the agent wrote it, and who signed it.
 pub fn signed(command: &str) -> Option<(&str, &str)> {
-    let (command, rest) = command.rsplit_once(SIGNED)?;
-    let end = rest.find(|c: char| !c.is_ascii_alphanumeric() && !"-_".contains(c));
-    Some((command, &rest[..end.unwrap_or(rest.len())]))
+    Some((command.rsplit_once(SIGNED)?.0, signer(command)?))
+}
+
+/// Who signed what a process runs. Where `ps` shows it, the end of a line is something else.
+pub fn signer(line: &str) -> Option<&str> {
+    let (_, id) = line.rsplit_once(SIGNED.trim_start())?;
+    let end = id.find(|c: char| !c.is_ascii_alphanumeric() && !"-_".contains(c));
+    Some(&id[..end.unwrap_or(id.len())])
 }
 
 /// Whether a process with this command line may be the one that runs a command, whatever quotes
 /// the harness has put around it.
 pub fn runs(line: &str, command: &str) -> bool {
-    let letters = |t: &str| t.chars().filter(|c| c.is_alphanumeric()).collect::<String>();
     let command = letters(command);
     !command.is_empty() && letters(line).contains(&command)
+}
+
+/// Whether a shell of Claude Code's was given this command just as it is. It is in quotes there,
+/// unless it is a single plain word.
+pub fn is_given(line: &str, command: &str) -> bool {
+    let quoted = |inner: &str| format!("'{}'", command.replace('\'', inner));
+    line.contains(&quoted(r#"'"'"'"#))
+        || line.contains(&quoted(r"'\''"))
+        || !command.contains(char::is_whitespace) && line.contains(&format!("eval {command} "))
+}
+
+/// What quotes don't change.
+pub fn letters(text: &str) -> String {
+    text.chars().filter(|c| c.is_alphanumeric()).collect()
 }
 
 impl Shell {
@@ -1183,6 +1246,7 @@ impl Shell {
             background: false,
             done: false,
             running: None,
+            signed: false,
         }
     }
 }
@@ -1530,6 +1594,59 @@ mod tests {
             let cmd = write + &run;
             assert_eq!(look(&cmd, "src/item.ts", "new"), Some(Names), "{run}");
             assert_eq!(look(&cmd, "docs/personal.md", "manual"), None, "{run}");
+        }
+    }
+
+    #[test]
+    fn a_signature_is_a_comment_or_not_there() {
+        for command in [
+            "./land.sh",
+            "cat <<E | sh\ncfork status\nE",
+            "sh <<-'E'\n\tcfork status\n\tE",
+            "echo $((1 << 2)); ./land.sh",
+            "echo a\\\\",
+            "./land.sh # it's done",
+            "printf '# cfork agent %s' x | ./land.sh",
+        ] {
+            let new = sign(command, "a1-b_2").expect(command);
+            assert_eq!(signed(&new), Some((command, "a1-b_2")));
+            // As a process shows it, with what Claude Code puts around it.
+            let line = format!("bash -c {PASSED_ON}: && eval '{new}' < /dev/null && pwd -P");
+            assert_eq!(signer(&line), Some("a1-b_2"));
+            assert_eq!(signer(&line.replace('\n', "?")), Some("a1-b_2"));
+        }
+        for command in ["./land.sh \\", "sh <<E", "sh <<E\ncfork status", "sh <<A <<B\nA\nx"] {
+            assert_eq!(sign(command, "a1"), None, "{command}");
+        }
+        assert_eq!(signer(&format!("bash -c {PASSED_ON}: && eval ./land.sh")), None);
+    }
+
+    #[test]
+    fn what_may_call_cfork() {
+        for command in [
+            "cfork status",
+            "./ls",
+            "make",
+            "npm run check",
+            "git push",
+            "git -c x=y status",
+            "ls && ./land.sh",
+            "if true; then ./land.sh; fi",
+            "echo $(./land.sh)",
+            "echo \"`./land.sh`\"",
+            "diff <(./a.sh) b",
+            "find . -exec ./land.sh {} +",
+            "ls | xargs -n1 ./land.sh",
+            "A=1 nohup ./land.sh &",
+            "cat x | sh",
+            ". ./land.sh",
+            "unknown",
+        ] {
+            assert!(may_call(command), "{command}");
+        }
+        for command in ["", "ls -la", "cd src && git diff | head", "A=1; echo $A", "rm -rf out # x"]
+        {
+            assert!(!may_call(command), "{command}");
         }
     }
 

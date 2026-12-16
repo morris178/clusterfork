@@ -6,6 +6,7 @@ use crate::measure::Measure;
 use crate::model::{self, Change};
 use crate::shell::{self, Shell};
 use crate::store::{Entry, Meta};
+use crate::tree::Tree;
 use crate::util::{self, ago, plural, show};
 use anyhow::{Context, Result, anyhow, bail};
 use cfork_core::{At, Event, Id, Kind, Target};
@@ -37,6 +38,15 @@ fn sessions(env: &Value) -> Vec<&str> {
     codex.into_iter().chain(var("CLAUDE_CODE_SESSION_ID")).collect()
 }
 
+/// Whose these commands are. `ls` is in the command line of a longer command, too, so the longest
+/// of them counts.
+fn agents(fits: &[&Shell]) -> Vec<String> {
+    let length = |s: &Shell| shell::letters(&s.command).len();
+    let longest = fits.iter().map(|s| length(s)).max();
+    let fits = fits.iter().filter(|s| Some(length(s)) == longest);
+    fits.map(|s| s.agent.clone()).collect::<BTreeSet<_>>().into_iter().collect()
+}
+
 impl Core {
     pub fn command(&mut self, name: &str, args: &Value, env: &Value) -> Result<Reply> {
         if name == "dev-note" {
@@ -51,8 +61,10 @@ impl Core {
         let looks = ["ping", "status", "why", "doctor", "report", "stop"];
         if caller.is_none() && !sessions(env).is_empty() && !looks.contains(&name) {
             bail!(
-                "several agents of this session are running this same script, so it is not clear \
-                 whose `cfork` this is. Run cfork itself as your command, not through a script."
+                "it is not clear which agent of this session runs this, so nothing was done: the \
+                 shell that started it has ended, or several run the same at the same time. Run \
+                 `cfork` itself as your command. If it has to be a script, start it without \
+                 `&` or `nohup`; `run_in_background` is fine."
             );
         }
         let me = match &caller {
@@ -188,30 +200,96 @@ impl Core {
         Some(session)
     }
 
-    /// The agents that may have started the shell a command runs in. More than one only if they
-    /// run the same script at the same time.
+    /// The agents that may run this command: none if that is the session itself, and more than one
+    /// if it can't be told.
     fn by_shell(&self, sessions: &[&str], env: &Value) -> Vec<String> {
-        for line in env["shells"].as_array().into_iter().flatten().filter_map(Value::as_str) {
-            if let Some((_, id)) = shell::signed(line) {
-                let mut keys = sessions.iter().map(|s| format!("{s}/{id}"));
-                if let Some(key) = keys.find(|k| self.agents.contains_key(k)) {
-                    return vec![key];
-                }
-            }
-            let of = |s: &&Shell| {
-                self.agents.get(&s.agent).is_some_and(|a| sessions.contains(&&a.session[..]))
-                    && shell::runs(line, &s.command)
-            };
-            let fits: Vec<&Shell> = self.shells.iter().filter(of).collect();
-            // `ls` is in the command line of a longer command, too.
-            let longest = fits.iter().map(|s| s.command.len()).max();
-            let fits = fits.iter().filter(|s| Some(s.command.len()) == longest);
-            let fits: BTreeSet<&String> = fits.map(|s| &s.agent).collect();
-            if !fits.is_empty() {
-                return fits.into_iter().cloned().collect();
+        let claude = env["CLAUDE_CODE_SESSION_ID"].as_str().unwrap_or_default();
+        let Some(lines) = env["shells"].as_array().filter(|_| sessions.contains(&claude)) else {
+            return vec![];
+        };
+        let lines: Vec<&str> = lines.iter().filter_map(Value::as_str).collect();
+        let sub = |id: &str| {
+            let key = format!("{claude}/{id}");
+            self.agents.contains_key(&key).then_some(key)
+        };
+        if sessions.len() > 1 {
+            // One has started the other in its shell. It is the one whose shell is nearest.
+            let signed = |l: &str| shell::signer(l).and_then(sub).is_some();
+            let mut near =
+                lines.iter().take_while(|l| !signed(l)).map(|l| self.running(l, sessions));
+            let near = near.find(|fits| !fits.is_empty()).unwrap_or_default();
+            let other = |s: &&Shell| self.agents[&s.agent].session != claude;
+            if near.iter().any(other) || near.is_empty() && !lines.iter().any(|l| signed(l)) {
+                return agents(&near);
             }
         }
-        vec![]
+        // Of another session if an agent has started a second Claude Code without our hooks.
+        let told = env["CFORK_AGENT"].as_str();
+        let told = told.and_then(|t| t.strip_prefix(claude)?.strip_prefix('/'));
+        let signer = match told {
+            Some(id) => sub(id),
+            None => lines.iter().find_map(|l| sub(shell::signer(l)?)),
+        };
+        if let Some(key) = signer {
+            return vec![key];
+        }
+        let whole = env["shells_whole"] == true;
+        if whole && lines.is_empty() {
+            // Started by Claude Code itself, without a shell.
+            return vec![];
+        }
+        let outer = lines.last().filter(|_| whole);
+        self.without_signature(claude, outer.copied(), told.is_some())
+    }
+
+    /// The same for a command without a signature, or whose signature is lost. `outer` is the
+    /// shell of the harness that it runs in, if that is still there. `sure` is whether it never
+    /// had one.
+    fn without_signature(&self, session: &str, outer: Option<&str>, sure: bool) -> Vec<String> {
+        let shells = self.shells.iter().filter(|s| self.is_of(s, &[session]));
+        let shells = shells.filter(|s| shell::may_call(&s.command));
+        // It is none of the commands that have one, unless a hook of the person's takes them off.
+        let unsigned = |s: &&Shell| self.rewritten || !s.signed;
+        let keys = |shells: Vec<&Shell>| shells.iter().map(|s| s.agent.clone()).collect();
+        let mut may: BTreeSet<String> = if let Some(outer) = outer {
+            // This line has the whole command. A script that it runs may be one that another
+            // agent runs at the same time.
+            let given = |s: &&Shell| shell::is_given(outer, &s.command);
+            let fits: Vec<&Shell> = shells.filter(|s| shell::runs(outer, &s.command)).collect();
+            let own: Vec<&Shell> = fits.iter().copied().filter(unsigned).collect();
+            if own.iter().any(given) {
+                return agents(&own);
+            }
+            // Commands in a private directory are not among these, but they begin with its path.
+            let is_in = |t: &Tree| t.root.to_str().is_some_and(|root| outer.contains(root));
+            let hidden = self.private.iter().filter(|(_, tree)| is_in(tree));
+            if let Some((branch, _)) = hidden.max_by_key(|(_, tree)| tree.root.as_os_str().len()) {
+                let of = |a: &&Agent| a.session == session && a.branch == *branch;
+                return self.agents.values().find(of).map(|a| a.key.clone()).into_iter().collect();
+            }
+            // Such a hook makes another command of it, in which the first one can still be seen.
+            if self.rewritten && !fits.is_empty() {
+                return agents(&fits);
+            }
+            keys(fits)
+        } else if sure && !self.rewritten {
+            keys(shells.filter(unsigned).collect())
+        } else {
+            let all = self.agents.values().filter(|a| a.session == session);
+            all.map(|a| a.key.clone()).collect()
+        };
+        may.insert(session.into());
+        if may.len() > 1 { may.into_iter().collect() } else { vec![] }
+    }
+
+    /// The commands of these sessions that a process with this command line may belong to.
+    fn running(&self, line: &str, sessions: &[&str]) -> Vec<&Shell> {
+        let fits = |s: &&Shell| self.is_of(s, sessions) && shell::runs(line, &s.command);
+        self.shells.iter().filter(fits).collect()
+    }
+
+    fn is_of(&self, shell: &Shell, sessions: &[&str]) -> bool {
+        self.agents.get(&shell.agent).is_some_and(|a| sessions.contains(&&a.session[..]))
     }
 
     /// T3 Code runs all its Codex threads in one process, so hooks cannot say which one it is.

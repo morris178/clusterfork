@@ -1361,14 +1361,24 @@ fn report(repo: &Repo, args: Value) {
 /// A line of output without colours.
 pub fn clean(line: &[u8]) -> String {
     let line = String::from_utf8_lossy(line);
-    let mut chars = line.chars().peekable();
+    let mut chars = line.chars();
     let mut s = String::new();
     while let Some(c) = chars.next() {
-        if c == '\x1b' && chars.next_if_eq(&'[').is_some() {
-            for c in chars.by_ref() {
-                if ('@'..='~').contains(&c) {
-                    break;
+        if c == '\x1b' {
+            match chars.next() {
+                Some('[') => while chars.next().is_some_and(|c| !('@'..='~').contains(&c)) {},
+                // Links, titles and progress, up to a bell or `ESC \`.
+                Some(']' | 'P' | 'X' | '^' | '_') => {
+                    while let Some(c) = chars.next().filter(|&c| c != '\x07') {
+                        if c == '\x1b' {
+                            chars.next();
+                            break;
+                        }
+                    }
                 }
+                // `ESC ( B` of `tput sgr0`.
+                Some(' '..='/') => while chars.next().is_some_and(|c| c < '0') {},
+                _ => {}
             }
         } else if !c.is_control() {
             s.push(c);

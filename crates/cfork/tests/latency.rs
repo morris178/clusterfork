@@ -125,3 +125,58 @@ fn latency() {
         time("first command after a stop", 1, |_| drop(p.cfork(&["status"])));
     }
 }
+
+/// Somebody has written 250 files, and somebody else 60 that use them.
+#[test]
+#[ignore = "a measurement"]
+fn needs_of_a_lot_of_work() {
+    for count in [100, 4000] {
+        let name = |f: usize| format!("src/dir{}/file{f}", f % 50);
+        let text = |f: usize| -> String {
+            let more: String =
+                (0..40).map(|l| format!("export const old_{f}_{l} = () => {l};\n")).collect();
+            format!("import {{ old_{0}_1 }} from \"../dir{1}/file{0}\";\n{more}", f / 2, f / 2 % 50)
+        };
+        let files: Vec<(String, String)> =
+            (0..count).map(|f| (format!("{}.ts", name(f)), text(f))).collect();
+        let files: Vec<(&str, &str)> = files.iter().map(|(a, b)| (&a[..], &b[..])).collect();
+        println!("\n{count} files");
+        let p = Project::new(&files);
+        let main = p.agent("First");
+        let (mut one, mut two) =
+            (main.subagent("general-purpose"), main.subagent("general-purpose"));
+        let body = |f: usize| -> String {
+            let one = |l| {
+                format!(
+                    "export function new_{f}_{l}(a: number) {{\n  const b = old_{f}_1(a);\n  return b.total_{f} + {l};\n}}\n"
+                )
+            };
+            (0..20).map(one).collect()
+        };
+        for f in 0..250 {
+            // Each uses another one of them.
+            let next = (f + 1) % 250;
+            let text = format!(
+                "import {{ old_{0}_1 }} from \"../{1}\";\nimport {{ new_{next}_1 }} from \"./file{next}\";\nnew_{next}_1(1);\n{2}",
+                f % count,
+                &name(f % count)[4..],
+                body(f)
+            );
+            one.write(&format!("src/new/file{f}.ts"), &text);
+        }
+        one.hook("SubagentStop", json!({ "stop_hook_active": false }));
+        for f in 0..60 {
+            let uses: String = (0..5)
+                .map(|n| format!("import {{ new_{0}_{n} }} from \"../new/file{0}\";\nnew_{0}_{n}(1).left_{n}();\n", (f * 4 + n) % 250))
+                .collect();
+            two.write(&format!("src/app/page{f}.ts"), &format!("{uses}{}", body(f + 1000)));
+        }
+        time("cfork check -- true", 5, |_| drop(two.bash("cfork check -- true")));
+        time("cfork check --mine -- true", 5, |_| drop(two.bash("cfork check --mine -- true")));
+        time("cfork land --dry-run", 5, |_| drop(two.bash("cfork land --dry-run")));
+        println!(
+            "{}",
+            two.bash("cfork check --mine -- true").lines().take(3).collect::<Vec<_>>().join("\n")
+        );
+    }
+}

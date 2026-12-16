@@ -20,7 +20,7 @@ memchr = "2"
 notify = { version = "8", default-features = false, features = ["macos_fsevent"] }
 rmp-serde = "1"
 rusqlite = { version = "0.37", features = ["bundled", "backup"] }
-rustix = { version = "1", features = ["fs", "net", "process"] }
+rustix = { version = "1", features = ["fs", "net", "process", "pty", "termios"] }
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 signal-hook = { version = "0.3", default-features = false, features = ["iterator"] }

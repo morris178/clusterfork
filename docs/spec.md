@@ -241,13 +241,13 @@ Notes arrive with the agent's next tool call **[P]**. A file system cannot deliv
 | `cfork status` | Branches, open clashes, failing checks, last snapshot |
 | `cfork why <file:line>` | Edit, author, branch and what it replaced |
 | `cfork tell <agent> "..."` | Message delivered as a note |
-| `cfork check --mine` | Run checks on your branch view and what it uses by name of others' finished work: "is it me or them". Says whose the lines are that a failed command names **[N]** |
+| `cfork check --mine` | Run checks on your branch view and what it uses of others' finished work: "is it me or them". `--with <branch\|file>` adds what is not finished. Says whose the lines are that a failed command names, also in a terminal, where the command gets a pseudo-terminal for its output and keeps the real one for its input **[N]** |
 | `cfork hide <branch\|edit>` / `unhide` | Shows what else goes with it first |
 | `cfork yield <clash>` | Withdraw the losing edit **[N]** |
 | `cfork try --hidden` | Start a private attempt **[N]** |
 | `cfork dev <view> [--own <path>] [--build <cmd>] -- <cmd>` | Dev server on a served directory, or a program that is built there, with data of its own **[N]** |
 | `cfork snapshot` | Snapshot now |
-| `cfork land <branch>` | To Git. `--dry-run` only lists, `--after <agent>` waits for another landing. Stops if unattributed edits would be left out: `--with <file>` takes them along, `--leave` does not. Names files of the person that it leaves out. `--all` takes everybody's work and refuses while others are in the middle of a turn, unless `--unfinished`. `--with-subagents` does the same for one agent and those it started |
+| `cfork land <branch>` | To Git. `--dry-run` only lists, `--after <agent>` waits for another landing. Stops if unattributed edits would be left out: `--with <file>` takes them along, `--leave` does not. Names files of the person that it leaves out. Refuses work that uses what others have not committed, unless `--lacking`. `--all` takes everybody's work and refuses while others are in the middle of a turn, unless `--unfinished`. `--with-subagents` does the same for one agent and those it started |
 
 The human is an author and wins clashes **[P]**.
 
@@ -269,7 +269,9 @@ Hole: with several agents in mid-task, merged is rarely green and rarely quiet, 
 - Landing everybody's work is refused while an agent with unlanded edits in it is in the middle of a turn: only that agent knows whether its files are whole. Confirmed with a flag **[N]**.
 - A directory made for a check or a landing is used by one command at a time **[N]**. All landings with a test share one, as the second of two that ran at once would have to start over.
 - A name means one branch, also that of an agent with subagents. The group is asked for **[D]**.
-- What the set uses by name and does not contain is named. It does not stop the landing: its author may be about to commit it **[N]**.
+- What a set uses of others' work is found by a light scanner, without a parser or a compiler: imports are followed to files in JavaScript, TypeScript, Rust, Python and Go, with names compared only where that fails, in other languages, and for members, whose types are unknown **[N]**. If a checked command says that a name or module is missing and others' uncommitted work has it, that is said with the command that includes it. It is not run again by itself, as it may have side effects **[D]**.
+- What the set uses and does not contain is named. If the name or file is not in the commit at all, the landing is refused before its test, for agents, subagents and the person alike: whoever asks, HEAD would be broken. The refusal says whose it is and how to go on: `--after`, the group in one commit, or the author's work first if they are gone. `--after` is not suggested, and not accepted, where the other uses this branch's work as well. Needs are found without compiling and may be wrong, so `--lacking` commits anyway **[D]**.
+- A landing that waited is looked at again when its time comes. If it still lacks a third one's work, it is not landed, and whoever asked is told **[N]**.
 
 **Base moves [N].** Upstream changes enter as edits by author `upstream`, written against the old base, under the ordinary rules.
 
@@ -369,7 +371,7 @@ T3 Code is the first host Clusterfork must work well in: several threads of one 
 | Need | Mechanism |
 |---|---|
 | Shared tree | Threads run in the project folder (`"defaultThreadEnvMode": "local"` in `t3.json`), which is merged. No worktree per thread |
-| Identity | `T3CODE_THREAD_ID` in the agent's environment maps thread to branch. The branch takes the thread's title, asked for with `t3 thread show` outside of any hook, as long as it has no edits: those carry its name for good. Native subagents share their parent's id, so the harness's own agent id is added where the hook supplies one. Each gets a branch below its parent's |
+| Identity | `T3CODE_THREAD_ID` in the agent's environment maps thread to branch. The branch takes the thread's title, asked for with `t3 thread show` outside of any hook, as long as it has no edits: those carry its name for good. Native subagents share their parent's id, so the harness's own agent id is added where the hook supplies one. Each gets a branch below its parent's. A subagent's commands carry that id in a comment, and what they start has it in `CFORK_AGENT`. Where neither is left and several agents may be meant, `cfork` refuses **[D]** |
 | Recording and notes | The same MCP server and harness hooks as outside T3. T3 starts Claude with project and local settings enabled, so project-level hooks should load |
 | Messages | Notes normally arrive with the next tool call. An idle thread gets none, so `cfork tell` falls back to `t3 thread send`. That starts a turn and costs tokens, so only explicit messages and unsettled clashes may use it, never routine notes |
 | Hot reload | `t3.json` actions run `cfork dev`, with `previewUrl` and `autoOpenPreview` opening the in-app browser. One action each for strict merged and `last-good` |

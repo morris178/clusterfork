@@ -2,6 +2,7 @@
 
 use crate::daemon::{Request, Response, build, program, replaced};
 use crate::repo::Repo;
+use crate::shell::PASSED_ON;
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, ErrorKind, Write};
@@ -18,6 +19,7 @@ pub fn environment() -> Value {
         "CODEX_THREAD_ID",
         "CFORK_SESSION",
         "CFORK_BRANCH",
+        "CFORK_AGENT",
         "T3CODE_THREAD_ID",
         "T3CODE_CLI_PATH",
     ];
@@ -28,13 +30,15 @@ pub fn environment() -> Value {
 
 /// The same for a command. Claude Code's variables only tell the session, which an agent shares
 /// with its subagents. Which of them it was is in the command line of the shell that it gave to
-/// run.
+/// run, and in `CFORK_AGENT` if the session began with our hook.
 pub fn environment_of_command() -> Value {
-    static SHELLS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    static SHELLS: std::sync::OnceLock<(Vec<String>, bool)> = std::sync::OnceLock::new();
     let mut env = environment();
     if !env["CLAUDE_CODE_SESSION_ID"].is_null() && env["CFORK_SESSION"].is_null() {
         let claude = std::env::var("CLAUDE_PID").ok().and_then(|p| p.parse().ok());
-        env["shells"] = json!(SHELLS.get_or_init(|| crate::running::started_by(claude)));
+        let (shells, whole) = SHELLS.get_or_init(|| crate::running::started_by(claude));
+        env["shells"] = json!(shells);
+        env["shells_whole"] = (*whole).into();
     }
     env
 }
@@ -197,6 +201,7 @@ pub fn start(repo: &Repo, create: bool, until: Instant) -> Result<UnixStream> {
             "CODEX_THREAD_ID",
             "T3CODE_THREAD_ID",
             "CFORK_BRANCH",
+            "CFORK_AGENT",
             "CFORK_SESSION",
             "CFORK_COPY",
             "CLAUDECODE",
@@ -234,6 +239,16 @@ pub fn start(repo: &Repo, create: bool, until: Instant) -> Result<UnixStream> {
     }
 }
 
+/// Has every shell of the session say whose it is. A session that goes on has the same file.
+fn pass_on(file: &std::path::Path) -> std::io::Result<()> {
+    let before = std::fs::read_to_string(file).unwrap_or_default();
+    if before.contains(PASSED_ON) {
+        return Ok(());
+    }
+    let end = if before.is_empty() || before.ends_with('\n') { "" } else { "\n" };
+    std::fs::write(file, format!("{before}{end}{PASSED_ON}"))
+}
+
 // ---- `cfork hook` ----
 
 pub const HOOK_TIMEOUT: Duration = Duration::from_secs(3);
@@ -257,6 +272,13 @@ pub fn hook(codex: bool) {
     let mut env = environment();
     env["CFORK_HARNESS"] = if codex { "codex" } else { "claude" }.into();
     let event = args["hook_event_name"].as_str().unwrap_or_default();
+    if !codex
+        && event == "SessionStart"
+        && let Some(file) = std::env::var_os("CLAUDE_ENV_FILE")
+    {
+        // Without it, `cfork` still finds out who runs it as long as the shell is there.
+        let _ = pass_on(file.as_ref());
+    }
     if codex && event == "UserPromptSubmit" {
         // The daemon may have another PATH, or none of the person's settings.
         let path = std::env::var_os("PATH").unwrap_or_default();

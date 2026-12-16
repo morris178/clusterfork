@@ -92,6 +92,259 @@ fn a_script_that_calls_cfork() {
     );
 }
 
+/// The main agent and two subagents, which are told apart by what they say.
+fn three(p: &Project) -> [Agent<'_>; 3] {
+    let main = p.agent("build the shop page");
+    let (one, two) = (main.subagent("general-purpose"), main.subagent("general-purpose"));
+    // Each is known by its first call, so that the names are those of `NAMES`.
+    one.bash("true");
+    two.bash("true");
+    [main, one, two]
+}
+
+const NAMES: [&str; 3] = ["build-shop-page", "build-shop-page/helper", "build-shop-page/helper-2"];
+
+/// Waits until all have started, so that each has the others' commands beside its own.
+const SAY: (&str, &str) =
+    ("say.sh", "until [ -e ../go ]; do sleep 0.02; done\ncfork tell human \"$1\" 2>>../errors\n");
+
+/// How a script comes to run `say.sh`, which is the same to the letter for everybody.
+const WAYS: &[&str] = &[
+    "sh say.sh W",
+    "make",
+    "make -s say",
+    "sh outer.sh",
+    "sh deep.sh 20",
+    "echo W | xargs -n1 env A=1 sh say.sh",
+    "nohup sh say.sh W",
+    "bash -c 'sh say.sh W; true'",
+    "sh say.sh W & wait",
+    "cat <<'E' | sh\nsh say.sh W\nE",
+    "X=$(sh say.sh W); echo \"it's $X\"",
+];
+/// The same, but by then the shell has ended.
+const LEFT: &[&str] =
+    &["nohup sh say.sh W >/dev/null 2>&1 &", "(sh outer.sh >/dev/null 2>&1 &)", "sh leaves.sh"];
+
+fn scripts() -> Project {
+    Project::new(&[
+        SAY,
+        ("outer.sh", "sh say.sh W\n:\n"),
+        ("leaves.sh", "nohup sh outer.sh >/dev/null 2>&1 &\n"),
+        ("deep.sh", "if [ $1 = 0 ]; then sh say.sh W; else sh deep.sh $(($1 - 1)); fi\n:\n"),
+        ("Makefile", "say:\n\t@sh say.sh W\n"),
+    ])
+}
+
+fn all_said(p: &Project, what: &str) -> bool {
+    let mut want: Vec<String> = NAMES.iter().map(|n| format!("{n}: {what}")).collect();
+    want.sort();
+    messages(p) == want
+}
+
+#[test]
+fn a_script_in_several_agents_at_once() {
+    for before in [false, true] {
+        for way in WAYS {
+            let p = scripts();
+            let all = three(&p);
+            if before {
+                all[0].began_before();
+            }
+            let runs: Vec<_> = all.iter().map(|a| (a, a.start(way))).collect();
+            go(&p);
+            let said: Vec<String> = runs.into_iter().map(|(a, run)| a.finish(run)).collect();
+            assert!(all_said(&p, "W"), "{way}, {before}: {said:?} {:?}", messages(&p));
+        }
+    }
+}
+
+#[test]
+fn a_script_in_the_background() {
+    for before in [false, true] {
+        let p = scripts();
+        let all = three(&p);
+        if before {
+            all[0].began_before();
+        }
+        let mut runs: Vec<_> = all.iter().map(|a| a.background("sh outer.sh")).collect();
+        go(&p);
+        runs.iter_mut().for_each(|r| r.wait());
+        assert!(all_said(&p, "W"), "{before}: {:?}", messages(&p));
+    }
+}
+
+#[test]
+fn a_script_that_outlives_its_shell() {
+    for way in LEFT {
+        let p = scripts();
+        let all = three(&p);
+        for agent in &all {
+            agent.bash(way);
+        }
+        go(&p);
+        wait_for(|| messages(&p).len() == 3, Duration::from_secs(20));
+        assert!(all_said(&p, "W"), "{way}: {:?}", messages(&p));
+    }
+}
+
+/// Nothing is left then that would tell whose it is. It isn't booked under anybody, and the agent
+/// learns what to do instead.
+#[test]
+fn a_script_that_outlives_its_shell_in_an_older_session() {
+    let p = scripts();
+    let all = three(&p);
+    all[0].began_before();
+    for agent in &all {
+        agent.bash(LEFT[0]);
+    }
+    go(&p);
+    let errors = || std::fs::read_to_string(p.root.join("../errors")).unwrap_or_default();
+    wait_for(|| errors().lines().count() == 3, Duration::from_secs(20));
+    assert_eq!(messages(&p), [""; 0]);
+    assert!(errors().contains("which agent of this session"), "{}", errors());
+    assert!(errors().contains("without `&` or `nohup`"), "{}", errors());
+    all[2].bash("sh say.sh W");
+    assert_eq!(messages(&p), ["build-shop-page/helper-2: W"]);
+    // Where there are no subagents there is nothing to mix up.
+    let alone = p.agent("write the notes");
+    alone.began_before();
+    alone.bash(LEFT[0]);
+    wait_for(|| messages(&p).len() == 2, Duration::from_secs(20));
+    assert!(messages(&p).contains(&"write-notes: W".into()), "{:?}", messages(&p));
+}
+
+/// Part of what one runs is all that another one runs.
+#[test]
+fn a_script_inside_of_another_ones() {
+    for before in [false, true] {
+        let p = scripts();
+        let [main, one, two] = three(&p);
+        if before {
+            main.began_before();
+        }
+        let runs = [
+            (&one, one.start("sh say.sh W")),
+            (&main, main.start("sh outer.sh")),
+            (&two, two.start("sh deep.sh 3")),
+        ];
+        go(&p);
+        for (agent, run) in runs {
+            agent.finish(run);
+        }
+        assert!(all_said(&p, "W"), "{before}: {:?}", messages(&p));
+    }
+}
+
+/// `./land.sh` of three agents at the same moment, each with work of its own.
+#[test]
+fn a_script_that_lands() {
+    for before in [false, true] {
+        let p = Project::new(&[(
+            "land.sh",
+            "until [ -e ../go ]; do sleep 0.02; done\ncfork check --mine -- sh -c 'ls *.txt' && cfork land -m Mine\n",
+        )]);
+        let mut all = three(&p);
+        if before {
+            all[0].began_before();
+        }
+        for (agent, name) in all.iter_mut().zip(["main", "one", "two"]) {
+            agent.write(&format!("{name}.txt"), name);
+        }
+        let runs: Vec<_> = all.iter().map(|a| (a, a.start("sh ./land.sh"))).collect();
+        go(&p);
+        for ((agent, run), (name, file)) in
+            runs.into_iter().zip(NAMES.iter().zip(["main", "one", "two"]))
+        {
+            let said = agent.finish(run);
+            assert!(said.contains(&format!("Landed {name} as")), "{said}");
+            assert_eq!(said.lines().filter(|l| l.ends_with(".txt")).count(), 1, "{said}");
+            assert!(said.contains(&format!("{file}.txt")), "{said}");
+        }
+        let log = p.git(&["log", "--name-only", "--format=%b", "-3"]);
+        for (name, file) in NAMES.iter().zip(["main", "one", "two"]) {
+            let commit = format!("Clusterfork-Branch: {name}\n\n\n{file}.txt\n");
+            assert!(log.contains(&commit), "{commit}: {log}");
+        }
+        p.sound();
+    }
+}
+
+/// Of two hooks that change a command only one gets its way. If that is not ours, the subagent's
+/// command must not pass for one of the main agent.
+#[test]
+fn a_hook_that_takes_the_signature_off() {
+    let p = scripts();
+    let [main, one, two] = three(&p);
+    let (way, other) = ("sh say.sh W", "env sh say.sh W");
+    let runs = [(&main, main.start(way)), (&one, one.start_rewritten(way, other))];
+    go(&p);
+    let said = runs.map(|(agent, run)| agent.finish(run));
+    assert_eq!(messages(&p), ["build-shop-page: W"], "{said:?}");
+    assert!(p.file("../errors").contains("which agent of this session"), "{said:?}");
+    // By now it is known that a signature can be missing. A single one that fits is it.
+    let run = two.start_rewritten(way, other);
+    two.finish(run);
+    assert_eq!(messages(&p), ["build-shop-page/helper-2: W", "build-shop-page: W"]);
+    // Also if that hook leaves the text as it is.
+    let run = one.start_rewritten(way, way);
+    one.finish(run);
+    assert_eq!(messages(&p).len(), 3);
+    assert_eq!(messages(&p)[1], "build-shop-page/helper: W");
+}
+
+#[test]
+fn a_script_of_hidden_agents() {
+    for before in [false, true] {
+        let p = Project::new(&[("words.sh", "sleep 0.3\ncfork tell human W\n")]);
+        let mut all = three(&p);
+        for (agent, name) in all.iter_mut().zip(["main", "one", "two"]) {
+            agent.write(&format!("{name}.txt"), name);
+        }
+        all[0].bash("cfork hide mine");
+        all[1].bash("cfork hide mine");
+        if before {
+            all[0].began_before();
+        }
+        let runs: Vec<_> = all.iter().map(|a| (a, a.start("sh words.sh"))).collect();
+        for (agent, run) in runs {
+            agent.finish(run);
+        }
+        assert!(all_said(&p, "W"), "{before}: {:?}", messages(&p));
+    }
+}
+
+/// What is signed, and what stays as the agent wrote it.
+#[test]
+fn only_what_may_call_cfork_is_signed() {
+    let p = scripts();
+    let [main, one, _] = three(&p);
+    let becomes = |agent: &Agent, command: &str| {
+        let out = agent.hook(
+            "PreToolUse",
+            json!({ "tool_name": "Bash", "tool_input": { "command": command, "timeout": 5 },
+                "tool_use_id": format!("toolu_of_{command}") }),
+        );
+        out["hookSpecificOutput"]["updatedInput"].clone()
+    };
+    for command in
+        ["./land.sh", "make check", "npm run check", "git push", "ls; cat <<E\nx\nE\nfoo"]
+    {
+        let new = becomes(&one, command);
+        let signed = new["command"].as_str().unwrap_or_default();
+        assert!(signed.starts_with(&format!("{command}\n# cfork agent sub")), "{command}: {new}");
+        assert_eq!(new["timeout"], 5);
+        assert_eq!(becomes(&one, command), new, "also if the hook asks again");
+        assert!(becomes(&main, command).is_null());
+    }
+    // Other hooks may want to change these. And with the next ones the line would be part of it.
+    for command in
+        ["git status", "cd src && ls -la | head -3", "./land.sh \\", "sh <<E\ncfork status"]
+    {
+        assert!(becomes(&one, command).is_null(), "{command}");
+    }
+}
+
 /// The end of a subagent, and what keeps it from that.
 fn stops(agent: &Agent, again: bool) -> String {
     let out = agent.hook("SubagentStop", json!({ "stop_hook_active": again }));

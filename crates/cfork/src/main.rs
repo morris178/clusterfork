@@ -3,26 +3,33 @@
 mod agents;
 mod builds;
 mod client;
+mod code;
 mod codex;
 mod commands;
 mod core;
 mod daemon;
 mod dev;
+mod follow;
+mod found;
 mod git_out;
 mod health;
 mod hooks;
 mod ignores;
+mod imports;
 mod init;
 mod json;
 mod kinds;
+mod lacking;
 mod landing;
 mod launch;
 mod mcp;
 mod measure;
+mod missing;
 mod model;
 mod names;
 mod needs;
 mod notes;
+mod output;
 mod own;
 mod packages;
 mod patch;
@@ -34,6 +41,7 @@ mod store;
 mod titles;
 mod tree;
 mod trust;
+mod uses;
 mod util;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -178,6 +186,9 @@ enum Cmd {
         /// Everything but this branch
         #[arg(long, conflicts_with = "branch")]
         without: Option<String>,
+        /// Also the uncommitted work of this branch or in this file, finished or not
+        #[arg(long, value_name = "BRANCH OR FILE", conflicts_with = "without")]
+        with: Vec<String>,
         /// Default: `git config cfork.test`
         #[arg(last = true)]
         command: Vec<String>,
@@ -212,6 +223,10 @@ enum Cmd {
         /// Commit without the unattributed edits: they are not yours
         #[arg(long)]
         leave: bool,
+        /// Commit although it uses others' work that is not committed yet. Nothing was compiled
+        /// to find that out, so it may not need it
+        #[arg(long)]
+        lacking: bool,
         /// Only say what the commit would contain, and whose
         #[arg(long)]
         dry_run: bool,
@@ -455,7 +470,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             return Ok(code(status.with_context(|| program.clone())?));
         }
         Cmd::Dev(args) => return dev::run(&repo, &here, args),
-        Cmd::Check { view, mine, with_subagents: group, branch, without, command } => {
+        Cmd::Check { view, mine, with_subagents: group, branch, without, with, command } => {
             // Without the dashes a command looks like a view.
             let typed = view.join(" ");
             let dashes = format!("if \"{typed}\" is the command: `cfork check merged -- {typed}`");
@@ -463,11 +478,17 @@ fn run(cli: Cli) -> Result<ExitCode> {
             let known = matches!(&typed[..], "" | "merged" | "me" | "mine");
             let branch = match &typed[..] {
                 _ if mine => Some("me".to_string()),
-                "" if group && without.is_none() => branch.or(Some("me".into())),
+                "" if (group || !with.is_empty()) && without.is_none() => {
+                    branch.or(Some("me".into()))
+                }
                 "" => branch,
-                "merged" => None,
+                "merged" => {
+                    ensure!(with.is_empty(), "merged is everybody's work already");
+                    None
+                }
                 _ => Some(typed.clone()),
             };
+            let typed_command = command.clone();
             let command = if command.is_empty() {
                 let Some(c) = test_command(&repo) else {
                     ensure!(known, "which command? {dashes}");
@@ -482,7 +503,17 @@ fn run(cli: Cli) -> Result<ExitCode> {
             } else {
                 command
             };
-            let mut args = json!({ "branch": branch, "without": without, "group": group });
+            let with: Vec<String> = with.iter().map(|w| from_here(&repo, &here, w)).collect();
+            // To ask for more with. Of merged there is no more.
+            let again = branch.as_ref().map(|b| {
+                let which = if b == "me" { "--mine".into() } else { format!("--branch {b}") };
+                let group = if group { " --with-subagents" } else { "" };
+                let with = with.iter().map(|w| format!(" --with {}", util::quoted(w)));
+                let start = format!("cfork check {which}{group}{}", with.collect::<String>());
+                [start].into_iter().chain(typed_command.clone()).collect::<Vec<_>>()
+            });
+            let mut args =
+                json!({ "branch": branch, "without": without, "group": group, "with": with });
             let copy = ask("copy", args.clone());
             let copy = if known { copy } else { copy.context(dashes) }?.data;
             // Before the files are changed, which may be under somebody's running build.
@@ -498,8 +529,8 @@ fn run(cli: Cli) -> Result<ExitCode> {
             );
             give_modules(&repo, dir);
             let done = needs::run(dir, Command::new(&command[0]).args(&command[1..]));
-            let (status, places) = done.with_context(|| command[0].clone())?;
-            needs::tell_whose(&repo, &r.data, &places);
+            let (status, failure) = done.with_context(|| command[0].clone())?;
+            needs::tell_whose(&repo, &r.data, &failure, &again.unwrap_or_default());
             return Ok(code(status));
         }
         Cmd::Land { waited: Some(branch), .. } => {
@@ -527,6 +558,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             with,
             without,
             leave,
+            lacking,
             dry_run: dry,
             after,
             ..
@@ -537,7 +569,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             let args = json!({
                 "without": without,
                 "branch": branch, "all": all, "group": group, "unfinished": unfinished,
-                "message": message, "with": with, "leave": leave,
+                "message": message, "with": with, "leave": leave, "lacking": lacking,
                 "dry": dry, "untested": untested,
             });
             if dry {
@@ -616,8 +648,10 @@ fn land(repo: &Repo, mut args: Value, test: Option<String>) -> Result<String> {
                 command.stdout(file.try_clone()?).stderr(file);
                 landing::run_in(dir, &mut command)?
             } else {
-                let (status, places) = needs::run(dir, &mut command)?;
-                needs::tell_whose(repo, &plan["view"], &places);
+                let (status, failure) = needs::run(dir, &mut command)?;
+                let branch = plan["branch"].as_str().filter(|_| args["all"] != true);
+                let again = branch.map(|b| vec![format!("cfork check --branch {b}"), test.clone()]);
+                needs::tell_whose(repo, &plan["view"], &failure, &again.unwrap_or_default());
                 status
             };
             if !status.success() {
