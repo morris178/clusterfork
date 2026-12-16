@@ -231,6 +231,9 @@ impl Core {
         let mut rows = Vec::new();
         for branch in branches {
             let edits = self.model.unlanded(&branch);
+            let hidden = self.model.is_hidden(&branch);
+            let passing = if hidden { BTreeSet::new() } else { self.passing(&edits) };
+            let edits: BTreeSet<Id> = edits.difference(&passing).copied().collect();
             let paths: BTreeSet<String> = edits
                 .iter()
                 .filter_map(|&e| {
@@ -240,7 +243,6 @@ impl Core {
                 .collect();
             let agent = self.agents.values().filter(|a| a.branch == branch && a.sub.is_none());
             let agent = agent.max_by_key(|a| a.last);
-            let hidden = self.model.is_hidden(&branch);
             let state = match agent {
                 Some(a) if a.busy() => "working",
                 Some(a) if !a.ended => "idle",

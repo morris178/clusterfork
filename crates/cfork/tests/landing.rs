@@ -149,6 +149,29 @@ fn starting_to_build_on_somebody_is_said_once() {
     assert!(!a.edit("src/price.py", "    s = 1\n", "    s = 3\n").contains("builds on"));
 }
 
+/// A cache that one agent made and something else removed stood in the way of everybody's commits,
+/// and would have been in that agent's.
+#[test]
+fn what_came_and_went_is_nobodys_work() {
+    let p = shop();
+    let (mut a, mut b) = (p.agent("First"), p.agent("Second"));
+    a.write("src/new.py", "one = 1\n");
+    a.write("cache/package.json", "{}\n");
+    b.write("src/other.py", "two = 2\n");
+    p.cfork(&["stop"]);
+    std::fs::remove_dir_all(p.root.join("cache")).unwrap();
+    std::fs::remove_file(p.root.join("src/price.py")).unwrap();
+    let status = p.cfork(&["status"]);
+    assert!(status.contains("1 edit in src/new.py") && !status.contains("cache"), "{status}");
+    assert!(status.contains("src/price.py"), "Git has that one: {status}");
+    for (who, file) in [("second", "src/other.py\n"), ("first", "src/new.py\n")] {
+        let plan = p.cfork(&["land", who, "--dry-run"]);
+        assert!(!plan.contains("cache") && !plan.contains("unclear"), "{plan}");
+        p.cfork(&["land", who, "-m", who]);
+        assert_eq!(p.git(&["show", "--format=", "--name-only", "HEAD"]), file);
+    }
+}
+
 #[test]
 fn landing_after_somebody_else() {
     let p = shop();

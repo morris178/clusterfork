@@ -192,6 +192,7 @@ impl Core {
         let gone = self.hidden_edits();
         let hidden = self.files_of(own.intersection(&gone), None);
         let own: BTreeSet<Id> = own.difference(&gone).copied().collect();
+        let own: BTreeSet<Id> = own.difference(&self.passing(&own)).copied().collect();
         let out: Vec<&str> =
             args["without"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
         let unwanted = self.unwanted(&own, &out)?;
@@ -479,7 +480,27 @@ impl Core {
 
     /// The files in which somebody has edits that a commit of `set` lacks.
     fn left_out(&self, by: &str, set: &BTreeSet<Id>) -> Vec<String> {
-        self.files_of(self.model.unlanded(by).difference(set), Some(by))
+        let edits = self.model.unlanded(by);
+        let edits = edits.difference(&self.passing(&edits)).copied().collect::<BTreeSet<_>>();
+        self.files_of(edits.difference(set), Some(by))
+    }
+
+    /// Edits of files that came and went: neither in the folder nor in Git. They are no work to
+    /// commit, and nobody has to say whose they were.
+    pub fn passing(&self, edits: &BTreeSet<Id>) -> BTreeSet<Id> {
+        let there = self.model.files(&self.model.merged());
+        let mut gone: Vec<(Id, String)> =
+            edits.iter().map(|&e| (e, self.model.path_of_edit(e))).collect();
+        gone.retain(|(_, path)| !there.contains_key(path));
+        if gone.is_empty() {
+            return BTreeSet::new();
+        }
+        let Ok(tracked) = self.repo.tracked() else { return BTreeSet::new() };
+        // One that lost a clash is not there either, but that is not settled.
+        let clashes = self.model.clashes();
+        let open = |path: &String| clashes.iter().any(|c| c.path == *path);
+        gone.retain(|(_, path)| !tracked.contains(path) && !open(path));
+        gone.into_iter().map(|g| g.0).collect()
     }
 
     fn files_of<'a>(&self, edits: impl Iterator<Item = &'a Id>, by: Option<&str>) -> Vec<String> {
