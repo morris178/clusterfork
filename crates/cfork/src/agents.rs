@@ -155,6 +155,9 @@ pub struct Agent {
     #[serde(default)]
     pub codex: Option<Codex>,
     pub last: i64,
+    /// When a subagent was started, or started again. 0 for others.
+    #[serde(default)]
+    pub since: i64,
     /// Finished its turn and waits for a prompt.
     pub idle: bool,
     pub ended: bool,

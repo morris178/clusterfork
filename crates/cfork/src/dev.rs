@@ -1358,7 +1358,8 @@ fn report(repo: &Repo, args: Value) {
     }
 }
 
-fn clean(line: &[u8]) -> String {
+/// A line of output without colours.
+pub fn clean(line: &[u8]) -> String {
     let line = String::from_utf8_lossy(line);
     let mut chars = line.chars().peekable();
     let mut s = String::new();

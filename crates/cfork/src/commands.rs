@@ -103,6 +103,7 @@ impl Core {
             "land_waited" => self.land_waited(text("waited")),
             "land_failed" => self.land_failed(args),
             "check_prepare" => self.check_prepare(args, &me),
+            "whose" => self.whose(args, &me),
             "eject" => self.eject(text("to")),
             "doctor" => self.doctor(),
             "report" => {

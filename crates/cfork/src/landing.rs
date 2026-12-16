@@ -7,6 +7,7 @@ use crate::commands::{Reply, say};
 use crate::core::{Core, UNATTRIBUTED};
 use crate::git_out::{FileNow, commit_tree, export, land_files, sync_index, write_tree};
 use crate::model::{is_below, lead_of};
+use crate::needs::{Needs, Works, told};
 use crate::notes::ranges;
 use crate::repo::Repo;
 use crate::store::Entry;
@@ -68,8 +69,11 @@ struct Plan {
     own: BTreeSet<Id>,
     /// Those and what they build on.
     set: BTreeSet<Id>,
+    at: At,
     files: Vec<FileNow>,
     along: Vec<Along>,
+    /// What it needs by name and does not have.
+    uses: Works,
     left: Vec<String>,
     /// Edits of its own that are hidden.
     hidden: Vec<String>,
@@ -214,8 +218,28 @@ impl Core {
             stops.push(format!("{branch} has unsettled clashes:\n{}", blocking.join("\n")));
         }
         let files = land_files(&self.model, &self.repo, &self.model.landed_at(), &at)?;
+        let needs = if all { Needs::default() } else { self.needs(set.clone(), &branch) };
+        let mut uses = needs.with;
+        for (whose, names) in needs.lacks {
+            uses.entry(whose).or_default().extend(names);
+        }
         let along = if all { vec![] } else { self.along(&group, &own, &set, &at) };
-        Ok(Plan { branch, group, all, own, set, files, along, left, hidden, asked, below, stops })
+        Ok(Plan {
+            branch,
+            group,
+            all,
+            own,
+            set,
+            at,
+            files,
+            along,
+            uses,
+            left,
+            hidden,
+            asked,
+            below,
+            stops,
+        })
     }
 
     /// Others who have not finished their turn, with their files in a landing.
@@ -367,6 +391,13 @@ impl Core {
                 "\nTo let them commit those first: `cfork land {} --after {first}`. To commit the \
                  rest now: `--without {}`",
                 plan.branch, plan.along[0].path
+            ));
+        }
+        if let Some((first, _)) = plan.uses.keys().next() {
+            out.push_str(&format!(
+                "{}\nTo commit after them: `cfork land {} --after {first}`",
+                not_there(&told(&plan.uses)),
+                plan.branch
             ));
         }
         if plan.all {
@@ -536,6 +567,7 @@ impl Core {
                 "files": paths, "with": with, "along": plan.along, "left": plan.left, "hidden": plan.hidden, "asked": plan.asked,
                 "group": group, "below": plan.below,
                 "waited": args["waited"], "untested": args["untested"],
+                "uses": told(&plan.uses), "view": self.view_told(&plan.at),
             }),
         })
     }
@@ -610,6 +642,7 @@ impl Core {
             };
             out.push_str(&format!(", {what} {}", with.join(", ")));
         }
+        out.push_str(&not_there(args["uses"].as_str().unwrap_or_default()));
         let left: Vec<String> = serde_json::from_value(args["left"].clone()).unwrap_or_default();
         if !left.is_empty() {
             out.push_str(&format!(
@@ -935,7 +968,7 @@ impl Core {
             // on top of the first one's commit.
             "land".into()
         } else {
-            format!("check-{}", self.view_to_check(args, me)?.0.replace('/', "-"))
+            format!("check-{}", self.name_to_check(args, me)?.replace('/', "-"))
         };
         Ok(Reply { text: String::new(), data: json!({ "view": view, "by": by }) })
     }
@@ -947,10 +980,19 @@ impl Core {
         Ok(dir)
     }
 
-    fn view_to_check(&self, args: &Value, me: &str) -> Result<(String, At)> {
+    fn name_to_check(&self, args: &Value, me: &str) -> Result<String> {
         let and = if args["group"] == true { "+subagents" } else { "" };
         Ok(if let Some(b) = args["without"].as_str() {
-            let branch = self.branch_named(b, me)?;
+            format!("without-{}{and}", self.branch_named(b, me)?)
+        } else if let Some(b) = args["branch"].as_str() {
+            format!("{}{and}", self.branch_named(b, me)?)
+        } else {
+            "merged".into()
+        })
+    }
+
+    fn view_to_check(&self, args: &Value, me: &str) -> Result<(At, Needs)> {
+        Ok(if let Some(b) = args["without"].as_str() {
             let group = self.group_named(b, me, args)?;
             let all = (1..=self.model.pos()).filter(|&e| {
                 self.model.edit(e).is_some_and(|(x, _)| {
@@ -958,29 +1000,38 @@ impl Core {
                         || self.model.landed.contains(&e)
                 })
             });
-            let at = At::set(all.collect::<Vec<_>>(), self.model.pos());
-            (format!("without-{branch}{and}"), at)
+            (At::set(all.collect::<Vec<_>>(), self.model.pos()), Needs::default())
         } else if let Some(b) = args["branch"].as_str() {
             let branch = self.branch_named(b, me)?;
             let group = self.group_named(b, me, args)?;
             let mut own: BTreeSet<Id> = group.iter().flat_map(|b| self.model.unlanded(b)).collect();
             // What may be its own belongs there too, or its work has holes.
             own.extend(self.unclear_near(&branch));
-            let set = self.model.land_set_of(own);
-            let at = At::set(self.model.landed.iter().copied().chain(set), self.model.pos());
-            (format!("{branch}{and}"), at)
+            let needs = self.needs(self.model.land_set_of(own), &branch);
+            let all = self.model.landed.union(&needs.all).copied();
+            (At::set(all, self.model.pos()), needs)
         } else {
-            ("merged".into(), self.model.merged())
+            (self.model.merged(), Needs::default())
         })
     }
 
     /// A real directory with one view, to run something in.
     pub fn check_prepare(&mut self, args: &Value, me: &str) -> Result<Reply> {
-        let (name, at) = self.view_to_check(args, me)?;
+        let (at, needs) = self.view_to_check(args, me)?;
         let files = land_files(&self.model, &self.repo, &self.model.landed_at(), &at)?;
         let tree = write_tree(&self.repo, self.model.head.as_deref(), &files)?;
         export(&self.repo, &tree, &self.copy_given(args)?)?;
-        Ok(Reply { text: String::new(), data: json!({ "view": name }) })
+        let mut data = self.view_told(&at);
+        data["view"] = self.name_to_check(args, me)?.into();
+        let mut text = String::new();
+        if !needs.with.is_empty() {
+            text.push_str(&format!("\n  with what it uses: {}", told(&needs.with)));
+        }
+        if !needs.lacks.is_empty() {
+            let theirs = told(&needs.lacks);
+            text.push_str(&format!("\n  without what it uses and is still being made: {theirs}"));
+        }
+        Ok(Reply { text, data })
     }
 }
 
@@ -1005,6 +1056,15 @@ fn not_below(branch: &str, below: &[String]) -> String {
          --with-subagents` takes them along",
         below.join(", ")
     )
+}
+
+/// What a commit does not have and would need. Nobody is kept from committing by that: the others
+/// may be about to.
+pub fn not_there(uses: &str) -> String {
+    if uses.is_empty() {
+        return String::new();
+    }
+    format!("\nNot in it, though it uses that, as it is not committed yet: {uses}")
 }
 
 /// Somebody else committed between the preparation of a landing and its end.

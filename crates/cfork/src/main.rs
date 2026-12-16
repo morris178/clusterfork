@@ -21,6 +21,7 @@ mod mcp;
 mod measure;
 mod model;
 mod names;
+mod needs;
 mod notes;
 mod own;
 mod packages;
@@ -490,13 +491,16 @@ fn run(cli: Cli) -> Result<ExitCode> {
             args["dir"] = dir.to_str().context("a path that is not text")?.into();
             let r = ask("check_prepare", args)?;
             eprintln!(
-                "cfork: running on {} in {}",
+                "cfork: running on {} in {}{}",
                 r.data["view"].as_str().unwrap_or_default(),
-                dir.display()
+                dir.display(),
+                r.text
             );
             give_modules(&repo, dir);
-            let status = landing::run_in(dir, Command::new(&command[0]).args(&command[1..]));
-            return Ok(code(status.with_context(|| command[0].clone())?));
+            let done = needs::run(dir, Command::new(&command[0]).args(&command[1..]));
+            let (status, places) = done.with_context(|| command[0].clone())?;
+            needs::tell_whose(&repo, &r.data, &places);
+            return Ok(code(status));
         }
         Cmd::Land { waited: Some(branch), .. } => {
             let landed = || -> Result<()> {
@@ -607,15 +611,21 @@ fn land(repo: &Repo, mut args: Value, test: Option<String>) -> Result<String> {
             command.arg("-c").arg(test);
             // Nobody sees the output of a landing that waited, so its end goes into the message.
             let log = waited.then(|| dir.with_extension("log"));
-            if let Some(log) = &log {
+            let status = if let Some(log) = &log {
                 let file = std::fs::File::create(log)?;
                 command.stdout(file.try_clone()?).stderr(file);
-            }
-            if !landing::run_in(dir, &mut command)?.success() {
+                landing::run_in(dir, &mut command)?
+            } else {
+                let (status, places) = needs::run(dir, &mut command)?;
+                needs::tell_whose(repo, &plan["view"], &places);
+                status
+            };
+            if !status.success() {
                 bail!(
-                    "not landed: `{test}` failed on the tree to be committed, in {}{}",
+                    "not landed: `{test}` failed on the tree to be committed, in {}{}{}",
                     dir.display(),
-                    log.map(|l| landing::end_of(&l)).unwrap_or_default()
+                    log.map(|l| landing::end_of(&l)).unwrap_or_default(),
+                    landing::not_there(plan["uses"].as_str().unwrap_or_default())
                 );
             }
         }

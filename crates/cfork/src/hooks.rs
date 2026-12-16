@@ -234,6 +234,7 @@ impl Core {
                         branch: if hidden { lead.branch.clone() } else { name.clone() },
                         name,
                         introduced: false,
+                        since: now,
                         idle: false,
                         // What the other one is at may be any part of it.
                         doing: String::new(),
@@ -262,6 +263,7 @@ impl Core {
         if back && sub.is_some() {
             // Whoever started it has something more for it. It still knows the files as they were.
             agent.watch.extend(agent.knows.keys().cloned());
+            agent.since = now;
         }
         Some(key)
     }
@@ -320,6 +322,7 @@ impl Core {
                 t3: text("T3CODE_CLI_PATH"),
                 codex: None,
                 last: util::now_ms(),
+                since: 0,
                 idle: false,
                 ended: false,
                 inbox: vec![],
@@ -784,7 +787,7 @@ impl Core {
             let text = format!(
                 "{path}:{line}, where that command found an error, is unfinished work of {who}. You \
                  need not wait for it or work around it: `cfork check --mine -- <command>` runs the \
-                 same on your work and what it builds on, without the others'."
+                 same on your work and what it needs, without what others have not finished."
             );
             self.agents.get_mut(key).expect("identified").push(Item::News(text));
             return;
