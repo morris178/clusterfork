@@ -53,7 +53,7 @@ It works with Claude Code and Codex, also at the same table. Start Codex with `c
 | `cfork tell all "…"` | Like a standup, but somebody reads it |
 | `cfork hide checkout` | Take one agent's work out of the folder. `unhide` brings it back |
 | `cfork dev merged -- npm run dev` | Run the app with everybody's work in it. `cargo run`, `go run .` and `./build/app` do as well |
-| `cfork land checkout -m "…"` | Commit one agent's work, with whatever it builds on. `checkout/helper-2` is one subagent's part of it |
+| `cfork land checkout -m "…"` | Commit one agent's work, with whatever it builds on. Subagents are agents too: `checkout/helper-2` lands its own, and `--with-subagents` takes them all |
 | `cfork eject` | Ask everybody to leave. All files stay as they are |
 
 Everything else is in the [manual](crates/cfork/README.md).

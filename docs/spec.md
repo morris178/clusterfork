@@ -43,7 +43,7 @@ Non-goals:
 | Term | Meaning |
 |---|---|
 | edit | One immutable change to one file, with author, branch and what the author had read |
-| branch | The edits made for one task, owned by one agent at a time **[D]**; can be handed over **[P]** |
+| branch | The edits made for one task, owned by one agent at a time **[D]**; can be handed over **[P]**. A subagent is an agent and has its own, named below that of the agent that started it **[D]** |
 | base | The Git commit everything sits on |
 | view | A file tree computed from base plus a set of edits |
 | merged | The view of all active edits |
@@ -86,7 +86,7 @@ Test and gate results are log events, so views that depend on them stay function
 | merged | base + every edit that is neither hidden nor dependent on a hidden edit; clash losers left out hunk by hunk | P |
 | dependency | `e` depends on the edits that inserted any line `e` deletes or inserts next to, transitively | P, anchors N |
 | branch view | base + the branch's edits + their dependencies | P |
-| clash | `e1 < e2`, `e1` not in what `e2` saw (branches may be the same: subagents share one), and either both delete the same line with different replacements, or one deletes a line the other inserts next to | N |
+| clash | `e1 < e2`, `e1` not in what `e2` saw (branches may be the same: an agent can write from an old copy of its own file), and either both delete the same line with different replacements, or one deletes a line the other inserts next to | N |
 | winner | human, then upstream, then the lower id (the edit already in the file). The later agent is told at once and is expected to fix it with a normal edit | D |
 | hide | A log event. Gives exactly the result of the target never having been made, judged on the recorded edits. Where that is impossible, a clash is reported, never a silent difference | D |
 | unhide | The returning work counts as new: at a contested place it loses to whatever was written while it was away, human edits included. Nothing written in between: exact restore | D |
@@ -228,7 +228,7 @@ Notes arrive with the agent's next tool call **[P]**. A file system cannot deliv
 **Agent instructions [D].** `cfork init` adds this to `AGENTS.md` / `CLAUDE.md`, and keeps it short:
 
 > You share this worktree with other agents. Clusterfork tells you when their changes affect your work, so don't re-read files just to check.
-> - If something breaks that you didn't touch, run `cfork why <file:line>` before fixing it. Someone may be halfway through a change. `cfork check --mine -- <command>` builds or tests your work without theirs.
+> - If something breaks that you didn't touch, run `cfork why <file:line>` before fixing it. Someone may be halfway through a change. `cfork check --mine -- <command>` builds or tests your work without what they have not finished.
 > - If you change something others use, tell them with `cfork tell`.
 > - If you get a clash note, fix it before moving on.
 > - Format only files you changed. A formatter over the whole project rewrites other agents' work.
@@ -241,13 +241,13 @@ Notes arrive with the agent's next tool call **[P]**. A file system cannot deliv
 | `cfork status` | Branches, open clashes, failing checks, last snapshot |
 | `cfork why <file:line>` | Edit, author, branch and what it replaced |
 | `cfork tell <agent> "..."` | Message delivered as a note |
-| `cfork check --mine` | Run checks on your branch view: "is it me or them" |
+| `cfork check --mine` | Run checks on your branch view and what it uses by name of others' finished work: "is it me or them". Says whose the lines are that a failed command names **[N]** |
 | `cfork hide <branch\|edit>` / `unhide` | Shows what else goes with it first |
 | `cfork yield <clash>` | Withdraw the losing edit **[N]** |
 | `cfork try --hidden` | Start a private attempt **[N]** |
 | `cfork dev <view> [--own <path>] [--build <cmd>] -- <cmd>` | Dev server on a served directory, or a program that is built there, with data of its own **[N]** |
 | `cfork snapshot` | Snapshot now |
-| `cfork land <branch>` | To Git. `--dry-run` only lists, `--after <agent>` waits for another landing. Stops if unattributed edits would be left out: `--with <file>` takes them along, `--leave` does not. Names files of the person that it leaves out. `--all` takes everybody's work and refuses while others are in the middle of a turn, unless `--unfinished` |
+| `cfork land <branch>` | To Git. `--dry-run` only lists, `--after <agent>` waits for another landing. Stops if unattributed edits would be left out: `--with <file>` takes them along, `--leave` does not. Names files of the person that it leaves out. `--all` takes everybody's work and refuses while others are in the middle of a turn, unless `--unfinished`. `--with-subagents` does the same for one agent and those it started |
 
 The human is an author and wins clashes **[P]**.
 
@@ -267,7 +267,9 @@ Hole: with several agents in mid-task, merged is rarely green and rarely quiet, 
 - An agent is told once per branch and file when an edit of its own starts to depend on another branch's unlanded edits **[N]**.
 - `--after <agent>` fixes the branch's own edits at that moment and lands them, with what they then still build on, once that agent has landed and none of its unlanded edits are in the set. Later edits of the branch neither join nor cancel it **[N]**.
 - Landing everybody's work is refused while an agent with unlanded edits in it is in the middle of a turn: only that agent knows whether its files are whole. Confirmed with a flag **[N]**.
-- A directory made for a check or a landing is used by one command at a time **[N]**.
+- A directory made for a check or a landing is used by one command at a time **[N]**. All landings with a test share one, as the second of two that ran at once would have to start over.
+- A name means one branch, also that of an agent with subagents. The group is asked for **[D]**.
+- What the set uses by name and does not contain is named. It does not stop the landing: its author may be about to commit it **[N]**.
 
 **Base moves [N].** Upstream changes enter as edits by author `upstream`, written against the old base, under the ordinary rules.
 
@@ -367,7 +369,7 @@ T3 Code is the first host Clusterfork must work well in: several threads of one 
 | Need | Mechanism |
 |---|---|
 | Shared tree | Threads run in the project folder (`"defaultThreadEnvMode": "local"` in `t3.json`), which is merged. No worktree per thread |
-| Identity | `T3CODE_THREAD_ID` in the agent's environment maps thread to branch. The branch takes the thread's title, asked for with `t3 thread show` outside of any hook, as long as it has no edits: those carry its name for good. Native subagents share their parent's id, so the harness's own agent id is added where the hook supplies one |
+| Identity | `T3CODE_THREAD_ID` in the agent's environment maps thread to branch. The branch takes the thread's title, asked for with `t3 thread show` outside of any hook, as long as it has no edits: those carry its name for good. Native subagents share their parent's id, so the harness's own agent id is added where the hook supplies one. Each gets a branch below its parent's |
 | Recording and notes | The same MCP server and harness hooks as outside T3. T3 starts Claude with project and local settings enabled, so project-level hooks should load |
 | Messages | Notes normally arrive with the next tool call. An idle thread gets none, so `cfork tell` falls back to `t3 thread send`. That starts a turn and costs tokens, so only explicit messages and unsettled clashes may use it, never routine notes |
 | Hot reload | `t3.json` actions run `cfork dev`, with `previewUrl` and `autoOpenPreview` opening the in-app browser. One action each for strict merged and `last-good` |

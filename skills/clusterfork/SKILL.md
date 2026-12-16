@@ -14,7 +14,7 @@ Notes starting with `[clusterfork]` tell you what others changed. Trust them and
 
 **While you work**
 - Something broke that you didn't touch: `cfork why <file>:<line>` first. Its author may be halfway through.
-- Somebody's half-finished work stops your build or tests? Don't wait: `cfork check --mine -- <command>` runs on your work and what it builds on, without theirs. Also good for "is it me or them?". Without `--mine`: on everybody's.
+- Somebody's half-finished work stops your build or tests? Don't wait: `cfork check --mine -- <command>` runs on your work and what it needs, without what others have not finished. Also good for "is it me or them?": if it fails, it says whose the lines are. Without `--mine`: on everybody's.
 - A clash: settle it before anything else. Edit the lines so that both intentions hold, or `cfork yield <id>` if theirs is enough.
 - Format only files you changed. Never run a formatter or codemod over the whole project unannounced.
 - No `git stash`, `reset --hard`, `checkout .` or `commit`: they would hit everybody's work.
@@ -28,7 +28,7 @@ Notes starting with `[clusterfork]` tell you what others changed. Trust them and
 - `cfork land --dry-run`: what the commit would contain, whose lines come along, what is left out.
 - Builds on somebody's uncommitted lines? `cfork land --after <agent> -m "..."` lands by itself after theirs. You may end your turn; the result comes as a message.
 - `cfork land -m "..." --test "<command>"` tests exactly the files to be committed.
-- Subagents share a branch. `cfork land` run by one commits its own part only; `cfork land <agent>/helper-2` does that from outside.
+- Subagents have branches of their own, `<agent>/helper-2`. `cfork land` run by one commits its own work; run by you, only yours. `--with-subagents` takes theirs along, also with `check`, `diff` and `hide`.
 - Only one file stands in the way, such as a shared README? `--without README.md` commits the rest now.
 - A file of yours is listed as left out: add `--with <file>`. Only if it really is yours.
 - Land small pieces often. Others may be waiting for them.

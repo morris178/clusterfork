@@ -7,6 +7,10 @@
 //! - If `old_string` no longer matches, or for Write on any changed file, the tool refuses before
 //!   PreToolUse runs and no PostToolUse or PostToolUseFailure follows. Only PostToolBatch reports
 //!   it, with the full input. There the edit is applied to the copy the model had read.
+//! - Nothing in a subagent's shell names the subagent, so its `cfork` commands are signed. An
+//!   assignment in front would break permission rules; a comment after the command does not.
+//! - SubagentStop can hold a subagent once. Its last message is its report to the main agent, so
+//!   it is asked to give the report again.
 
 use crate::agents::{Agent, Codex, Copy, Harness, Hooks, Item, Pending};
 use crate::core::{Core, apply_tool, same_text};

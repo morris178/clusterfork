@@ -127,8 +127,8 @@ loses to Bob and her own view still has A.
 Two files also clash if they claim incompatible paths. Partial put-backs and mixed binaries can also
 produce warnings while their operations are still applied.
 
-**differs:** this also applies within one branch. Subagents share a branch, and an author can write
-from a stale copy of their own file.
+**differs:** this also applies within one branch. An author can write from a stale copy of their own
+file, and logs of Clusterfork up to 0.1.3 have an agent and its subagents on one branch.
 *Example:* Ann: a→x @0 (e1), then Ann: a→y @0 (e2). e2 loses. Passing on the copy that the first
 write returned (`Written::next`) avoids it.
 

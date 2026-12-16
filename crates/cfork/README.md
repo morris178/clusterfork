@@ -68,13 +68,14 @@ Whole-folder Git commands by agents (`git stash`, `git reset --hard`, `git check
 | `cfork log [branch\|file] [-n N]` | What was recorded, newest first |
 | `cfork diff <branch>` | A branch's uncommitted work as a patch |
 | `cfork tell <branch\|human\|all> <text>` | Message an agent, or with `all` everybody else at work, subagents included. If a subagent writes, only whoever started it is left out, as its report goes there anyway. A working agent reads it with its next step, while a message typed into its chat may wait until its turn ends. An idle agent is woken up in T3 Code, also after its session has ended, and Codex also in a terminal. |
-| `cfork hide <branch\|e12>`, `cfork unhide …` | Take a branch or a single edit out of the folder, with what was built on it, and put it back. An agent whose branch is hidden goes on in a private copy. |
+| `cfork hide <branch\|e12>`, `cfork unhide …` | Take a branch or a single edit out of the folder, with what was built on it, and put it back. An agent whose branch is hidden goes on in a private copy. [Its subagents](#subagents) stay where they are, unless you add `--with-subagents`. |
 | `cfork yield <e12>` | Settle a clash by keeping what is in the file |
 | `cfork try --hidden <name>` | Start a private attempt that others don't see |
-| `cfork check [merged\|mine\|<branch>] -- <command>` | Run a command on an exact copy of the folder, which is merged and the default, or of one branch with what it builds on. Also `--without <name>`. Without a command it runs `git config cfork.test`. Two checks of the same view take turns, and the second says whom it waits for. What a compiler leaves there is [used again](#kept-builds) by the next check, also of another view. |
+| `cfork check [merged\|mine\|<branch>] -- <command>` | Run a command on an exact copy of the folder, which is merged and the default, or of one branch with what it builds on and [what it uses of others' finished work](#is-it-me-or-them). Also `--without <name>`. If the command fails, it says whose the lines are that its output names. Without a command it runs `git config cfork.test`. Two checks of the same view take turns, and the second says whom it waits for. What a compiler leaves there is [used again](#kept-builds) by the next check, also of another view. |
 | `cfork dev <view> [--own <path>] [--fresh] [--build '<command>'] -- <command>`, `cfork dev --list` | Run a dev server on a view, or [a program that is built](#programs-that-are-built), if you like with data of its own, or list what runs in this project |
 | `cfork land <branch> -m "…" [--test "…"]` | Commit a branch together with what it builds on. Your index and everybody else's work stay as they are. The test command runs on exactly the tree to be committed, with its own copy of `node_modules`; `git config cfork.test "pnpm build"` sets a default. |
-| `cfork land --dry-run` | Only say what the commit would contain: files, lines of others that come along and what of yours builds on them, what is left out, what stands in the way |
+| `cfork land <agent> --with-subagents` | One commit of what an agent and its subagents have not committed yet. Refused while some of them are in the middle of a turn, unless `--unfinished` |
+| `cfork land --dry-run` | Only say what the commit would contain: files, lines of others that come along and what of yours builds on them, what it uses and is not committed yet, what is left out, what stands in the way |
 | `cfork land --without README.md` | Leave a file, a folder or a single edit (`e123`) out of the commit, for instance a shared file that waits for somebody else. It stays uncommitted and goes in with a later landing. Repeatable |
 | `cfork land --after <agent>` | Land by itself once that agent has landed, with the test if there is one. The asker gets a message with the result and may end its turn meanwhile. `--cancel` calls it off. |
 | `cfork land --all -m "…"` | Commit everything in the folder, tested like a branch. Refused while other agents with uncommitted work are in the middle of a turn, as their files may be half done; it names them and the files. `--unfinished` commits them as they are. |
@@ -83,6 +84,38 @@ Whole-folder Git commands by agents (`git stash`, `git reset --hard`, `git check
 | `cfork clean` | Clear [kept builds](#kept-builds) and installed packages that are not in use |
 | `cfork stop` | Stop the daemon; the next command starts it again |
 | `cfork eject` | Stop, remove the hooks, move the log to `.git/cfork-ejected-…` |
+
+### Is it me or them?
+
+In a folder that everybody works in, a build fails at somebody else's half-written file sooner or later. `cfork check --mine -- npm test` runs it on a copy without that. The copy has the latest commit, your work and
+
+- what your lines build on, meaning uncommitted lines of others that you changed or wrote next to;
+- what your lines use by name. If you call a `total` that another agent has just added in a file you import, that file comes along as its author left it, with what it uses in turn. This goes for authors who have finished their turn, and for what an agent wrote before it started the subagent that asks.
+
+What your work uses and somebody is still making is left out. Both are named before the command starts. Names are found by looking at the lines, not by compiling them, so now and then something comes along that isn't needed, or something needed is missing.
+
+If the command fails, the places in its output are sorted by who wrote them:
+
+```text
+cfork: whose lines these are:
+  src/cart.py:5: yours, but uses `tax`, which shop/helper is still making (src/tax.py)
+  src/pay.py:5: committed before, but uses `total`, which you changed (src/price.py)
+```
+
+That works for compilers, linters and test runners that print a file and a line. In a terminal the command writes to the screen itself, and cfork doesn't read along.
+
+## Subagents
+
+A subagent is an agent like any other. With its first edit it gets a branch, named after the agent that started it: `shop/helper`, `shop/helper-2`. It gets its own notes and clashes, what it breaks is held back from last-good without the others', and `cfork land` in it commits its own work.
+
+- **A name means one branch.** `cfork land shop` commits what that agent made itself, and says which subagents still have something. `--with-subagents` takes the whole group, with `diff`, `hide`, `unhide`, `check` and `land`.
+- **When a subagent ends,** its uncommitted work stays where it is. The agent that started it is told once, with the command that commits it. If there is a message it has not read, or a clash it lost, the subagent is kept for one more step. What comes later goes to whoever started it.
+- **If it is started again,** it goes on with its branch and is told what changed meanwhile.
+- **Commits are up to you.** Subagents are told how to commit, not that they should.
+- **In a hidden agent's private copy** there is only one branch, so its subagents work on that one.
+- **If nobody can say which of them made a change,** it belongs to the agent that started them, and a subagent that lands is asked whether it was its own.
+
+Until 0.1.3 subagents shared the branch of their main agent. A log from then is read as if they had had their own all along. If that would change any file or clash, it is left as it was until everything in it is committed.
 
 ## Live previews
 
@@ -239,7 +272,7 @@ Errors that name a tracked `file:line` are reported as described above, after 2.
 | Agent | `session_id` in the hook input, plus `agent_id` for subagents. A session counts once it has used a tool, is a known thread in T3 Code or was written to by name. Until then, `status` and `tell all` don't mention it, because programs also start sessions only to have a text written, as T3 Code does for its reply suggestions. If it becomes an agent after all, it gets what was told to all in the meantime. |
 | Thread in T3 Code | `T3CODE_THREAD_ID`. A new session in the same thread continues its branch. |
 | Branch name | `CFORK_BRANCH`, or the title of the thread in T3 Code, or the first words of the first prompt. T3 Code is asked in the background, so a branch starts with its prompt's name and gets the title a few seconds later, if it has no edits by then. The old name still works in commands. |
-| `cfork` in an agent's shell | `CLAUDE_CODE_SESSION_ID`, or Codex's `CODEX_SESSION_ID` and, for subagents, `CODEX_THREAD_ID` |
+| `cfork` in an agent's shell | `CLAUDE_CODE_SESSION_ID`, or Codex's `CODEX_SESSION_ID` and, for subagents, `CODEX_THREAD_ID`. Claude Code's subagents have nothing of their own there, so their commands with `cfork` in them get a comment at the end, `# cfork agent …`. A script that calls `cfork` is matched with the agent that runs it; if several run the same one at once, `cfork` asks to be called directly. |
 | You | `git config user.name` |
 
 A change that no edit tool reported is matched with the shell commands that were running: the one that names the file, else the only one that can have written it, else the one whose words are in the new lines. If that doesn't settle it, the change is recorded as `unattributed`. If no agent's command was running, it was you. A command that an agent left running, in the background or with `&`, counts for as long as one of its processes lives; Clusterfork looks every second, because no hook reports its end. What changed while that could not be seen, such as during a restart of the daemon, is `unattributed`, unless the command has that very text in it.
@@ -254,7 +287,7 @@ A change that no edit tool reported is matched with the shell commands that were
 - **Dev servers** see each change as one complete file, never a half-written one. Checked with `next dev`, with Turbopack and webpack.
 - **Commits you make yourself**, pulls, resets and branch switches are followed, also while agents work. What Git wrote is listed as `git`, not as you. The exceptions are `git reset --hard` without a commit and `git stash`: they count as your own change.
 - **`land --after` commits the work as it was when it was asked for.** Later edits are not part of it and don't stop it; the result names them. It is tried once. If the other agent's session ends without landing, the one who waits is told and the landing goes on waiting. Waiting landings survive a restart of the daemon, and `cfork status` shows them.
-- **If somebody commits while a landing is being tested**, it is put together and tested again on top of that commit, up to three times.
+- **If somebody commits while a landing is being tested**, it is put together and tested again on top of that commit, up to ten times. Landings with a test wait for each other, so this only happens with other commits.
 - **`land` doesn't run Git commit hooks**, and it refuses a branch that has an open clash.
 
 ## Codex
@@ -310,7 +343,7 @@ With the hooks running, Codex agents get the same notes, branches and commands a
 | Notes during a turn | After each group of tool calls | After each shell command, patch or MCP call. A refused patch brings none; they come with the next call. |
 | An edit made from an old version | Merged after Claude Code has refused it | The patch is rewritten before it is applied. If you approve patches yourself, you see the rewritten one. One that fits no version the agent can have seen is refused by Codex as usual. |
 | What the agent has read | Known from its Read tool | Only guessed from what its shell commands printed. In doubt it counts as not read, so it may be told about a change it has seen, or asked to settle a clash that is none. |
-| Subagents | Have their own names, on the branch of their main agent. `cfork land <agent>/helper-2` commits one's part only | The same, but as Codex calls nearly all of them "default", they are listed as "helper" |
+| Subagents | Have [branches of their own](#subagents), named after their type | The same, but as Codex calls nearly all of them "default", they are listed as "helper" |
 | `cfork` commands | `status`, `why`, `tell`, `log`, `diff` and `yield` run without asking | The same six, by a rule, outside the sandbox. Others, such as `land`, `check` and `dev`, can't reach Clusterfork from inside the sandbox, so Codex has to ask you, unless it runs with `--yolo`. Where nobody can be asked, as in `codex exec`, they fail and say why. |
 | An agent whose branch is hidden | Goes on in a private copy | The same, but the copy is outside of what the sandbox lets it write to, so Codex asks you |
 | Waking an idle agent in a terminal | Not possible; it reads the message with your next prompt | Yes, through `codex queue`, after about ten seconds, while the session is open |
@@ -339,11 +372,14 @@ Tried with codex-cli 0.177.4: `codex exec`, a terminal session, Claude Code and 
 Found out with version 2.1.347, because the documentation leaves some of it open:
 
 - Hook input has `session_id`, `transcript_path`, `cwd`, `prompt_id`, `tool_name`, `tool_input` (with an absolute `file_path`), `tool_use_id` and `tool_response`, and inside subagents `agent_id` and `agent_type`.
-- The environment of hooks, MCP servers and the Bash tool has `CLAUDE_CODE_SESSION_ID` and, in T3 Code, `T3CODE_THREAD_ID`. In a subagent's shell it is the parent's session.
+- The environment of hooks, MCP servers and the Bash tool has `CLAUDE_CODE_SESSION_ID` and, in T3 Code, `T3CODE_THREAD_ID`. In a subagent's shell it is the parent's session, and nothing there names the subagent.
 - MCP calls carry `_meta["claudecode/toolUseId"]`, the same id that the hook gets.
 - Edit on a file that changed since it was read succeeds if `old_string` still occurs once. The result then asks the agent to read the file again; Clusterfork removes that request with `updatedToolOutput`, because the agent gets the changed lines anyway.
 - If Claude Code refuses an edit, no PreToolUse, PostToolUse or PostToolUseFailure hook runs. Only `PostToolBatch` has it, with a `tool_response` that starts with `<tool_use_error>`.
 - `additionalContext` from `PostToolBatch` reaches the model.
+- `updatedInput` from PreToolUse reaches a subagent's Bash too. An assignment in front of a command makes rules such as `Bash(npm test:*)` fail; a comment after it does not.
+- `SubagentStop` can hold a subagent once, like `Stop`. What it says last is its report, so it has to be asked to give that again.
+- A subagent that is written to after it ended goes on with the same `agent_id`.
 - Write to an existing file that was never read succeeds.
 
 MCP tools are behind a search step in Claude Code and cost an extra round trip, and the hooks are just as exact. That is why the built-in tools are the default and MCP is optional.
