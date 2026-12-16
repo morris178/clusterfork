@@ -102,6 +102,8 @@ impl Core {
         let paths = |of: &BTreeSet<Id>| of.iter().map(|&e| self.model.path_of_edit(e)).collect();
         let merged = self.model.merged();
         let others: BTreeSet<Id> = open.difference(&own).copied().collect();
+        let by: BTreeMap<Id, (String, bool)> =
+            others.iter().map(|&e| (e, (self.author_of(e), self.is_finished(e, me)))).collect();
         let mut theirs = self.lines_in(&merged, &paths(&others));
         theirs.retain(|l| others.contains(&l.edit));
         let mut needs = Needs { all: own.clone(), ..Needs::default() };
@@ -113,11 +115,15 @@ impl Core {
             let mut lines = self.lines_in(&at, &paths(&new));
             lines.retain(|l| new.contains(&l.edit));
             let files = self.model.files(&at);
-            let mut found: BTreeSet<Id> = BTreeSet::new();
+            let absent: BTreeSet<&str> = theirs.iter().map(|l| &l.path[..]).collect();
+            let absent: Vec<&str> =
+                absent.into_iter().filter(|p| !files.contains_key(*p)).collect();
             let mut by_path: BTreeMap<&str, Vec<&Line>> = BTreeMap::new();
             for line in &lines {
                 by_path.entry(&line.path).or_default().push(line);
             }
+            // Whose work in which file.
+            let mut wanted: BTreeSet<(&str, &str)> = BTreeSet::new();
             for (path, lines) in by_path {
                 let text = self.model.content(&at, path).unwrap_or_default();
                 let text = String::from_utf8_lossy(&text);
@@ -125,41 +131,47 @@ impl Core {
                 let defined: BTreeSet<String> = defined.collect();
                 let used: BTreeSet<&str> =
                     lines.iter().flat_map(|l| names::used(path, &l.text)).collect();
+                // A file that is imported and not there, whatever it defines.
+                let lines: Vec<&str> =
+                    lines.iter().map(|l| &l.text[..]).filter(|l| is_import(l)).collect();
+                let imported: BTreeSet<&str> = absent
+                    .iter()
+                    .copied()
+                    .filter(|p| lines.iter().any(|l| has_name(l, module(p))))
+                    .collect();
+                let mut reached: BTreeMap<(&str, &str), bool> = BTreeMap::new();
                 for their in &theirs {
                     let name = match &their.part_of {
-                        Some(n) if used.contains(&n[..]) && !defined.contains(n) => n.clone(),
-                        // A file that is imported and not there, whatever it defines.
-                        _ if !files.contains_key(&their.path)
-                            && lines.iter().any(|l| imports(&l.text, &their.path)) =>
-                        {
-                            String::new()
-                        }
+                        Some(n) if used.contains(&n[..]) && !defined.contains(n) => &n[..],
+                        _ if imported.contains(&their.path[..]) => "",
                         _ => continue,
                     };
-                    if !reaches(path, &text, &their.path, &name) {
+                    let known = reached.entry((&their.path, name));
+                    if !*known.or_insert_with(|| reaches(path, &text, &their.path, name)) {
                         continue;
                     }
-                    if !self.is_finished(their.edit, me) {
-                        let (_, names) = lacks
-                            .entry(their.edit)
-                            .or_insert_with(|| (their.path.clone(), BTreeSet::new()));
-                        names.extend(Some(name).filter(|n| !n.is_empty()));
-                        continue;
+                    let (author, finished) = &by[&their.edit];
+                    let names = if *finished {
+                        wanted.insert((author, &their.path));
+                        needs.with.entry((author.clone(), their.path.clone())).or_default()
+                    } else {
+                        let entry = lacks.entry(their.edit);
+                        &mut entry.or_insert_with(|| (their.path.clone(), BTreeSet::new())).1
+                    };
+                    if !name.is_empty() && !names.contains(name) {
+                        names.insert(name.into());
                     }
-                    let author = self.author_of(their.edit);
-                    let names = needs.with.entry((author.clone(), their.path.clone())).or_default();
-                    names.extend(Some(name).filter(|n| !n.is_empty()));
-                    // The rest of it there too, such as its imports, and how it is made known.
-                    let along = theirs.iter().filter(|l| {
-                        (l.path == their.path || is_door(&l.path, &l.text, &their.path))
-                            && self.author_of(l.edit) == author
-                            && self.is_finished(l.edit, me)
-                    });
-                    found.extend(along.map(|l| l.edit));
                 }
             }
-            found.retain(|e| !needs.all.contains(e));
-            let all = needs.all.union(&found).copied().collect();
+            // All they did there, such as its imports, and how it is made known.
+            let along = theirs.iter().filter(|l| {
+                let (author, finished) = &by[&l.edit];
+                let of = |(a, path): &(&str, &str)| {
+                    a == author && (l.path == *path || is_door(&l.path, &l.text, path))
+                };
+                *finished && wanted.iter().any(of)
+            });
+            let all = needs.all.iter().copied().chain(along.map(|l| l.edit)).collect();
             let all = self.model.land_set_of(all);
             new = all.difference(&needs.all).copied().collect();
             theirs.retain(|l| !all.contains(&l.edit));
@@ -167,7 +179,7 @@ impl Core {
         }
         for (edit, (path, names)) in lacks {
             if !needs.all.contains(&edit) {
-                needs.lacks.entry((self.author_of(edit), path)).or_default().extend(names);
+                needs.lacks.entry((by[&edit].0.clone(), path)).or_default().extend(names);
             }
         }
         needs
@@ -256,7 +268,7 @@ impl Core {
                 let who = person(edit).unwrap_or_else(|| "you".into());
                 let unfinished = !self.is_finished(edit, me);
                 what.push_str(&if unfinished {
-                    format!(", but uses `{name}`, which {who} is still making ({at})")
+                    format!(", but uses `{name}`, which {who} is still working on ({at})")
                 } else {
                     format!(", but uses `{name}` of {who}, which is not in here ({at})")
                 });
@@ -333,21 +345,23 @@ fn has_name(text: &str, name: &str) -> bool {
         })
 }
 
-/// Whether a line brings in this file.
-fn imports(line: &str, path: &str) -> bool {
+/// Whether a line brings something in from a file.
+fn is_import(line: &str) -> bool {
     let start = line.trim_start().trim_start_matches("pub ");
     let words = ["import ", "from ", "use ", "mod ", "#include ", "require", "@import "];
     let has = [" from ", "import(", "require("].iter().any(|w| line.contains(w));
-    (has || words.iter().any(|w| start.starts_with(w))) && has_name(line, module(path))
+    has || words.iter().any(|w| start.starts_with(w))
 }
 
 /// Whether a line of a file that stands for its directory passes on what another one there has:
 /// `export * from "./total"` in an index.
 fn is_door(path: &str, line: &str, to: &str) -> bool {
     let (dir, file) = path.rsplit_once('/').unwrap_or(("", path));
-    let name = file.split('.').next().unwrap_or(file);
+    if !is_generic(file.split('.').next().unwrap_or(file)) {
+        return false;
+    }
     let around = to.strip_prefix(dir).is_some_and(|rest| dir.is_empty() || rest.starts_with('/'));
-    is_generic(name) && around && path != to && has_name(line, module(to))
+    around && path != to && has_name(line, module(to))
 }
 
 /// Whether a line defines something whose parts others can use, such as the methods of a class.
@@ -570,6 +584,7 @@ mod tests {
 
     #[test]
     fn what_brings_in_a_file() {
+        let imports = |line: &str, path: &str| is_import(line) && has_name(line, module(path));
         assert!(imports("import Cart from \"./cart\";", "src/cart.tsx"));
         assert!(imports("const cart = await import(\"./cart\");", "src/cart.tsx"));
         assert!(imports("pub mod cart;", "src/cart.rs"));

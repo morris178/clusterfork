@@ -1029,7 +1029,9 @@ impl Core {
         }
         if !needs.lacks.is_empty() {
             let theirs = told(&needs.lacks);
-            text.push_str(&format!("\n  without what it uses and is still being made: {theirs}"));
+            text.push_str(&format!(
+                "\n  without what it uses and others are still working on: {theirs}"
+            ));
         }
         Ok(Reply { text, data })
     }

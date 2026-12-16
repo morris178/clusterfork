@@ -92,13 +92,13 @@ In a folder that everybody works in, a build fails at somebody else's half-writt
 - what your lines build on, meaning uncommitted lines of others that you changed or wrote next to;
 - what your lines use by name. If you call a `total` that another agent has just added in a file you import, that file comes along as its author left it, with what it uses in turn. This goes for authors who have finished their turn, and for what an agent wrote before it started the subagent that asks.
 
-What your work uses and somebody is still making is left out. Both are named before the command starts. Names are found by looking at the lines, not by compiling them, so now and then something comes along that isn't needed, or something needed is missing.
+What your work uses and somebody is still working on is left out. Both are named before the command starts. Names are found by looking at the lines, not by compiling them, so now and then something comes along that isn't needed, or something needed is missing.
 
 If the command fails, the places in its output are sorted by who wrote them:
 
 ```text
 cfork: whose lines these are:
-  src/cart.py:5: yours, but uses `tax`, which shop/helper is still making (src/tax.py)
+  src/cart.py:5: yours, but uses `tax`, which shop/helper is still working on (src/tax.py)
   src/pay.py:5: committed before, but uses `total`, which you changed (src/price.py)
 ```
 
@@ -395,6 +395,7 @@ Found out with codex-cli 0.177.4:
 - A patch written as a heredoc in the shell arrives as an `apply_patch` call of its own, and the shell command around it gets no PostToolUse.
 - `updatedInput` from PreToolUse needs `permissionDecision: "allow"`. That doesn't answer for the user: Codex still asks, with the new input.
 - `additionalContext` reaches the model from PostToolUse and UserPromptSubmit, as does the reason of a refused call or a blocked Stop.
+- SubagentStop can hold a subagent once, as Stop does with an agent, and the reason reaches it. A subagent's hooks and commands name it, so nothing has to be added to them.
 - SessionEnd has at most three seconds.
 - `thread/sample`, with which T3 Code drafts reply suggestions after a turn, runs hooks like a session of its own: a new `session_id`, SessionStart with the source `fork`, and `transcript_path` is null. `codex exec --ephemeral` has no transcript either, but uses tools. So a session without a transcript gets no name and no notes before its first tool call. T3 Code's other helpers, for titles and commit messages, turn hooks off themselves.
 - The sandbox `workspace-write` blocks connections to Unix sockets and writing to `.git` and `.codex`.

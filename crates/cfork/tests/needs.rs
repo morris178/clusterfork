@@ -30,7 +30,7 @@ fn a_check_has_what_others_finished_and_it_uses() {
     let check = "cfork check --mine -- 'ls src && cd src && python3 -c \"import cart; print(cart.count([]) + 40)\"'";
     // It is not finished, so it may be anything.
     let said = two.bash(check);
-    assert!(said.contains("without what it uses and is still being made: src/price.py of build-shop-page/helper (`total`)"), "{said}");
+    assert!(said.contains("without what it uses and others are still working on: src/price.py of build-shop-page/helper (`total`)"), "{said}");
     assert!(!said.contains("43"), "{said}");
     end(&one);
     let said = two.bash(check);
@@ -128,7 +128,7 @@ fn a_failure_is_somebodys() {
     two.edit("src/price.py", "def total(items):", "def total(items, rate):");
     let said = two.bash(&fails_at("src/cart.py:5:12: no tax"));
     assert!(said.contains("code 3"), "{said}");
-    let want = "src/cart.py:5: yours, but uses `tax`, which build-shop-page/helper is still making (src/tax.py)\nNothing for you to do there";
+    let want = "src/cart.py:5: yours, but uses `tax`, which build-shop-page/helper is still working on (src/tax.py)\nNothing for you to do there";
     assert!(said.contains(want), "{said}");
     let said = two.bash(&fails_at("src/pay.py:5:12: needs a rate; echo src/pay.py:9:1: odd"));
     let want = "src/pay.py:5: committed before, but uses `total`, which you changed (src/price.py)\n  src/pay.py:9: committed before";
