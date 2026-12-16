@@ -289,6 +289,20 @@ fn shell_commands() {
 }
 
 #[test]
+fn a_patch_says_whether_a_new_file_can_be_run() {
+    let p = shop();
+    let a = p.agent("First");
+    a.bash("printf 'echo hi\\n' > run.sh && chmod +x run.sh && echo text > notes.txt");
+    let diff = p.cfork(&["diff", "first"]);
+    let mode = |path: &str| {
+        let head = format!("diff --git a/{path} b/{path}\n");
+        diff.split(&head).nth(1).and_then(|d| d.lines().next()).unwrap_or_default().to_string()
+    };
+    assert_eq!(mode("run.sh"), "new file mode 100755", "{diff}");
+    assert_eq!(mode("notes.txt"), "new file mode 100644", "{diff}");
+}
+
+#[test]
 fn files_written_by_several_shells_at_once() {
     let p = Project::new(&[("README.md", "# App\n")]);
     let (a, b) = (p.agent("tasks page"), p.agent("notes page"));
@@ -841,7 +855,7 @@ fn a_folder_made_anew() {
     p.git(&["init", "-q", "-b", "main"]);
     p.cfork(&["init", "--no-instructions"]);
     assert!(p.cfork(&["log"]).contains("a.txt created"));
-    wait_for(|| !std::path::Path::new(&format!("/proc/{old}")).exists(), Duration::from_secs(60));
+    wait_for(|| !harness::runs(&old), Duration::from_secs(60));
     assert!(p.cfork(&["log"]).contains("a.txt created"));
     p.sound();
 }
@@ -1472,7 +1486,9 @@ fn a_file_moved_by_git_and_rewritten_is_gone_under_its_old_name() {
     let a = p.agent("first");
     a.bash("git mv tests/old.ts tests/new.ts && cat > tests/new.ts <<'E'\nexport const all = 1\nexport const other = 2\nE");
     let log = p.cfork(&["log", "first"]);
-    assert!(log.contains("tests/old.ts deleted"), "{log}");
+    // Clusterfork may look just between the two commands.
+    let gone = ["tests/old.ts deleted", "moved to tests/new.ts"];
+    assert!(gone.iter().any(|g| log.contains(g)), "{log}");
     p.cfork(&["land", "first", "-m", "new tests"]);
     assert_eq!(p.git(&["ls-tree", "-r", "--name-only", "HEAD"]).trim(), "README.md\ntests/new.ts");
     assert_eq!(p.git(&["status", "--short"]).trim(), "");

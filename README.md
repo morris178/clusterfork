@@ -42,7 +42,7 @@ claude           # or `cfork codex`, in as many terminals as you dare
 
 Your `CLAUDE.md` and `AGENTS.md` survive this. `cfork init` adds one marked block at the end and touches nothing else in them, hooks you already have stay, and `cfork eject` takes out exactly what was put in.
 
-On macOS it builds, but some of its tests still fail there, so there is no download. On Windows itself it won't build. WSL 2 should do, but nobody has tried that; keep the project in the Linux file system, not under `/mnt/c`.
+On macOS it builds, but some of its tests failed there when the last release was made, so there is no download. On Windows itself it won't build. WSL 2 should do, but nobody has tried that; keep the project in the Linux file system, not under `/mnt/c`.
 
 It works with Claude Code and Codex, also at the same table. Start Codex with `cfork codex`: it runs Clusterfork's hooks without asking you to review them, and nobody else's. For T3 Code and plain `codex`, run `cfork trust --folder` once, or its agents get no notes. [What else is different there](crates/cfork/README.md#codex). `cfork init --t3` is for T3 Code. `cfork init --mcp` offers tools for reading and editing to all other agents; they can also keep their own, but then Clusterfork only sees what ends up on disk. Sessions that were already running have to be restarted once.
 

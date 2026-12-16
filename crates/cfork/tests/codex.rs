@@ -396,6 +396,13 @@ fn commands_know_who_calls_them() {
     let claude = p.agent("Help out");
     let codex_is = format!("export CODEX_SESSION_ID={0} CODEX_THREAD_ID={0}", codex.session);
     assert!(you(claude.bash(&format!("{codex_is}; cfork status"))).contains("help-out"));
+    // Also if it is a subagent of the inner one.
+    let program = p.root.join("../codex");
+    std::fs::write(&program, "#!/bin/sh\ncfork status\n:\n").unwrap();
+    let mut inner = sub.command();
+    inner.env("CLAUDE_CODE_SESSION_ID", claude.key()).arg(program);
+    let out = inner.output().unwrap();
+    assert!(you(String::from_utf8(out.stdout).unwrap()).contains("look-around/helper"));
     assert!(codex.sh("git add -A && git commit -m x").contains("cfork land look-around"));
 }
 

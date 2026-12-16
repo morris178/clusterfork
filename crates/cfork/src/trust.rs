@@ -315,6 +315,9 @@ pub fn listen(core: &Arc<Mutex<Core>>) {
 
 /// Whether a Codex is at work in the folder, or one that serves any folder, as T3 Code has it.
 fn codex_near(root: &Path) -> bool {
+    if crate::system::like_macos() {
+        return codex_by_ps(root);
+    }
     let Ok(processes) = std::fs::read_dir("/proc") else { return false };
     processes.flatten().any(|p| {
         let at = p.path();
@@ -325,5 +328,28 @@ fn codex_near(root: &Path) -> bool {
         let args = std::fs::read(at.join("cmdline")).unwrap_or_default();
         args.split(|b| *b == 0).any(|a| a == b"app-server")
             || std::fs::read_link(at.join("cwd")).is_ok_and(|d| d.starts_with(root))
+    })
+}
+
+/// The same without `/proc`. Called rarely, and not in the daemon's way.
+fn codex_by_ps(root: &Path) -> bool {
+    let ask = |program: &str, args: &[&str]| {
+        let out = std::process::Command::new(program).args(args).output();
+        out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default()
+    };
+    let me = rustix::process::getuid().as_raw().to_string();
+    // The program's own name, and the one that it was started by.
+    let of = ["-ww", "-U", &me, "-o", "pid=", "-o", "ucomm=", "-o", "args="];
+    ask("ps", &of).lines().any(|line| {
+        let mut words = line.split_whitespace();
+        let Some(pid) = words.next() else { return false };
+        let is_codex = |w: &str| w.rsplit('/').next().is_some_and(|n| n.starts_with("codex"));
+        if !words.clone().take(2).any(is_codex) {
+            return false;
+        }
+        // `n/home/hana/project`
+        let there = |l: &str| l.strip_prefix('n').is_some_and(|d| Path::new(d).starts_with(root));
+        words.any(|w| w == "app-server")
+            || ask("lsof", &["-w", "-a", "-d", "cwd", "-Fn", "-p", pid]).lines().any(there)
     })
 }

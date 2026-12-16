@@ -13,7 +13,7 @@ cd my-project        # a Git repository, with or without commits
 cfork init           # add --t3 if you use T3 Code
 ```
 
-Then start as many Claude Code and Codex sessions in that folder as you like. Sessions that were already running have to be restarted, because hooks are read at the start. Start Codex with [`cfork codex`](#codex), so that it runs them.
+Then start as many Claude Code and Codex sessions in that folder as you like. A Claude Code session that was already running takes part a few seconds later, once it has read the new hooks. A Codex session has to be restarted. Start Codex with [`cfork codex`](#codex), so that it runs them.
 
 ```sh
 cfork status                               # who is doing what
@@ -75,8 +75,8 @@ Whole-folder Git commands by agents (`git stash`, `git reset --hard`, `git check
 | `cfork dev <view> [--own <path>] [--fresh] [--build '<command>'] -- <command>`, `cfork dev --list` | Run a dev server on a view, or [a program that is built](#programs-that-are-built), if you like with data of its own, or list what runs in this project |
 | `cfork land <branch> -m "…" [--test "…"]` | Commit a branch together with what it builds on. Your index and everybody else's work stay as they are. The test command runs on exactly the tree to be committed, with its own copy of `node_modules`; `git config cfork.test "pnpm build"` sets a default. |
 | `cfork land <agent> --with-subagents` | One commit of what an agent and its subagents have not committed yet. Refused while some of them are in the middle of a turn, unless `--unfinished` |
-| `cfork land --dry-run` | Only say what the commit would contain: files, lines of others that come along and what of yours builds on them, what it uses and is not committed yet, what is left out, what stands in the way |
-| `cfork land --lacking` | Commit although the work [uses what others have not committed yet](#when-your-work-uses-theirs). Without it, that is refused |
+| `cfork land --dry-run` | Only say what the commit would contain: files, lines of others that come along and what of yours builds on them, what it uses and is not committed yet or hidden, what is left out, what stands in the way |
+| `cfork land --lacking` | Commit although the work [uses what others have not committed yet](#when-your-work-uses-theirs) or [what is hidden](#what-is-hidden). Without it, that is refused |
 | `cfork land --without README.md` | Leave a file, a folder or a single edit (`e123`) out of the commit, for instance a shared file that waits for somebody else. It stays uncommitted and goes in with a later landing. Repeatable |
 | `cfork land --after <agent>` | Land by itself once that agent has landed, with the test if there is one. The asker gets a message with the result and may end its turn meanwhile. `--cancel` calls it off. |
 | `cfork land --all -m "…"` | Commit everything in the folder, tested like a branch. Refused while other agents with uncommitted work are in the middle of a turn, as their files may be half done; it names them and the files. `--unfinished` commits them as they are. |
@@ -113,11 +113,16 @@ With that: `cfork check --mine --with src/tax.py -- pytest`
 
 `--with` takes a file or a branch along, finished or not. cfork doesn't run the command again by itself, because it may have done something already. The messages of rustc, tsc, Node, Python and Go are known.
 
-Places are found in the output of compilers, linters and test runners that print a file and a line. All this also works when you run the check in a terminal yourself. The command is in a terminal there, too: colours, progress bars, questions, pagers, Ctrl-C and Ctrl-Z are as without cfork. After Ctrl-C, cfork waits until the command has cleaned up, and `cfork land` commits nothing. Three things are different:
+Places are found in the output of compilers, linters and test runners that print a file and a line. All this also works when you run the check in a terminal yourself. The command is in a terminal there, too: colours, progress bars, questions, pagers, editors, shells with jobs, Ctrl-C and Ctrl-Z are as without cfork. What you type while it runs and it doesn't read is there for your shell afterwards. After Ctrl-C, cfork waits until the command has cleaned up, and `cfork land` commits nothing. `kill` on cfork reaches the command.
 
-- A program that the command leaves running in the background can't write to the screen any more once the check is over.
-- A program that reads whole lines from its error output instead of its input gets nothing to read.
-- If the command is only a shell to type in, such as `cfork check mine -- bash`, cfork doesn't read along.
+What the command leaves running in the background goes on writing to the screen or to a file. A small process of cfork passes that on and ends with it, or when the window is closed. Into a pipe, as in `cfork check mine -- ./start.sh | tee log`, it can't write any more once the check is over: whoever reads that would wait for it, and so would an agent.
+
+To read along, cfork gives the command a terminal and a session of its own. You notice that in few places:
+
+- `sudo` in a check asks for the password even if you have just given it in the same window, because it remembers that for each terminal and session.
+- `tty` names another terminal. `GPG_TTY` is adjusted.
+- If the command is only a shell to type in, such as `cfork check mine -- bash`, it gets your terminal itself, and cfork doesn't read along.
+- On Linux, what you type ahead while a program of another user runs in the check, such as `sudo make test`, goes to that and is lost if it isn't read: cfork can't see whether such a program waits for it.
 
 ### What your work uses
 
@@ -137,7 +142,7 @@ If you call a `total` that another agent added and has not committed, a commit o
 cfork: not landed: it uses what is not committed yet, and the commit would be broken without it:
   src/price.py of shop (`total`)
 To let it land by itself once shop has: `cfork land cart --after shop`.
-If it works without that, as nothing was compiled to find it out: add `--lacking`.
+If it works all the same, as nothing was compiled to find it out: add `--lacking`.
 ```
 
 The ways on depend on whose it is:
@@ -148,7 +153,26 @@ The ways on depend on whose it is:
 - **Of somebody who is gone:** commit theirs first if it is whole, with `cfork land <them>`.
 - **Your own, left out with `--without`:** take it along, or leave out the file that uses it, too.
 
-This holds for whoever asks, you in a terminal included: the commit is just as broken. `--lacking` commits anyway, and the result still names what is missing. What you use of a function that was committed before and that somebody is changing now is only named, as the commit works with the old one. Work of a hidden branch isn't looked at: it isn't in the folder either.
+This holds for whoever asks, you in a terminal included: the commit is just as broken. `--lacking` commits anyway, and the result still names what is missing. What you use of a function that was committed before and that somebody is changing now is only named, as the commit works with the old one.
+
+#### What is hidden
+
+Your work may use something that was taken out of the folder with `cfork hide`: a branch, a single edit, or work that went with it because it builds on that. The commit would be just as broken, so `cfork land` refuses this too, `--all` included, and says who hid it:
+
+```text
+cfork: not landed: it uses what is hidden, and the commit would be broken without it:
+  src/price.py of shop (`total`), hidden by you
+Put it back into the folder: `cfork unhide shop`.
+To let it land by itself once shop has: `cfork land cart --after shop`.
+If it works all the same, as nothing was compiled to find it out: add `--lacking`.
+```
+
+- **Who may put it back:** whoever hid it, the agent that started them, and you. Anybody else is told whom to ask. If you hid it yourself, an agent is told that this is for you to decide and that it isn't to run `cfork unhide` by itself. cfork doesn't prevent it.
+- **A private attempt** that began with `cfork try --hidden` stays private. Others hear the name that they use themselves, the file and the branch, which `cfork status` shows anyway, and nothing else of what is in it. A method that only has the same name as one in there doesn't stop a landing.
+- **Your own branch is hidden:** nothing of it can land until it is back in the folder.
+- **While a landing is under way:** if something in it is hidden during the test, cfork starts again without that. A landing that waits with `--after` for a branch that is hidden goes on waiting, and whoever asked for it is told.
+
+`cfork check` leaves hidden work out as well and names what your work uses of it, before the command starts and again if the command doesn't find it.
 
 ## Subagents
 
@@ -321,15 +345,30 @@ Errors that name a tracked `file:line` are reported as described above, after 2.
 | `cfork` in an agent's shell | `CLAUDE_CODE_SESSION_ID`, or Codex's `CODEX_SESSION_ID` and, for subagents, `CODEX_THREAD_ID`. Claude Code's subagents have nothing of their own there, [so their commands get a comment](#scripts-that-call-cfork) that says whose they are. |
 | You | `git config user.name` |
 
-A change that no edit tool reported is matched with the shell commands that were running: the one that names the file, else the only one that can have written it, else the one whose words are in the new lines. If that doesn't settle it, the change is recorded as `unattributed`. If no agent's command was running, it was you. A command that an agent left running, in the background or with `&`, counts for as long as one of its processes lives; Clusterfork looks every second, because no hook reports its end. What changed while that could not be seen, such as during a restart of the daemon, is `unattributed`, unless the command has that very text in it.
+A change that no edit tool reported is matched with the shell commands that were running: the one that names the file, else the only one that can have written it, else the one whose words are in the new lines. If that doesn't settle it, the change is recorded as `unattributed`. If no agent's command was running, it was you. A command that an agent left running, in the background or with `&`, counts for as long as one of its processes lives; Clusterfork looks every second, because no hook reports its end. On macOS that is so only for what runs in the background, as a command started with `&` can't be followed there. A file that a program still has open for writing is read once it is closed, and commands that have ended by then count too. What changed while that could not be seen, such as during a restart of the daemon, is `unattributed`, unless the command has that very text in it.
 
 ### Scripts that call `cfork`
 
 `./land.sh`, `make check` or `npm run check` can call `cfork`, also if several agents run the same one at the same moment: each lands and checks its own branch. For this, a command of a Claude Code subagent that may run `cfork`, if only through a script, gets a last line `# cfork agent …`. You see it when Claude Code asks you about such a command. Your `allow` and `deny` rules work as before, and a rule that Claude Code offers to add comes without it. Commands such as `ls` or `git status` stay as they are.
 
-When a session starts, Clusterfork also has Claude Code put that name into the variable `CFORK_AGENT` of each command. So it is known in whatever the command starts, also with `nohup` or `&`. A session that began with an older version has only the comment, and that is lost with the shell. Then `cfork` refuses in a script that outlives it, rather than book the work under the wrong agent. Restart the session, or have the agent use `run_in_background` instead of `&`.
+When a session starts, Clusterfork also has Claude Code put that name into the variable `CFORK_AGENT` of each command. So it is known in whatever the command starts, also with `nohup` or `&`. A session that is older than Clusterfork's hooks has only the comment, and that is gone with the shell. On Linux the daemon therefore looks at each shell of such a session while it is there, and remembers what it has started. The shells of Claude Code read a file at their start, which the daemon reserves for that moment, so they wait until they have been seen. That takes about a millisecond. On macOS that is not possible.
 
-It also refuses if it can't tell because another hook of yours changes the same commands. Of two such hooks Claude Code uses only one answer, the one that comes last. `cfork` as the command itself, not in a script, works best then.
+Who runs a call of `cfork` is never guessed. Where it can't be told, `cfork` does nothing, says why, and what to do instead:
+
+| The call comes from | It counts as |
+|---|---|
+| A command of an agent, or a script that it waits for | That agent |
+| Something that outlives the command, with `&` or `nohup` | That agent. In an older session too, on Linux; on macOS it is refused there if the session has subagents. |
+| The same with `setsid`, in an older session | That agent if it was seen in time, else it is refused. With `setsid` in the command itself about every second one is refused, also again and again. `nohup` doesn't have that. |
+| You, after `!` in Claude Code | The main agent. In an older session with subagents it is refused. |
+| A tool of the `cfork` MCP server | The agent that has called it |
+| A hook or server of your own, started by Claude Code | The main agent, if none of its subagents is at work. Otherwise it is refused unless you set `CFORK_SESSION` to the `session_id` of the hook's input, for a subagent to `session_id/agent_id`. |
+| Another Claude Code or Codex that an agent has started in its shell | The inner one |
+| `tmux`, an editor or a terminal that an agent has opened | Refused, because you may be typing there |
+| `env -i`, `tox` and others that drop all variables | The agent as long as its command runs, and you after that. On macOS you, unless it is a subagent's. |
+| Your terminal, cron, a Git client | You |
+
+Another hook of yours may change the same commands. Of two such hooks Claude Code uses only one answer, the one that comes last, so they can't both have their way. Clusterfork notices that afterwards, at the first such command. It then leaves commands of that program to your hook, and tells them apart by what your hook makes of them. If several agents run the same command at the same moment, or the first such command calls `cfork`, it is refused.
 
 ## Good to know
 
@@ -342,6 +381,7 @@ It also refuses if it can't tell because another hook of yours changes the same 
 - **Commits you make yourself**, pulls, resets and branch switches are followed, also while agents work. What Git wrote is listed as `git`, not as you. The exceptions are `git reset --hard` without a commit and `git stash`: they count as your own change.
 - **`land --after` commits the work as it was when it was asked for.** Later edits are not part of it and don't stop it; the result names them. It is tried once. If the other agent's session ends without landing, the one who waits is told and the landing goes on waiting. Waiting landings survive a restart of the daemon, and `cfork status` shows them.
 - **If somebody commits while a landing is being tested**, it is put together and tested again on top of that commit, up to ten times. Landings with a test wait for each other, so this only happens with other commits.
+- **A file that is just being written**, or that Git has locked, can't be read yet. `check` and `land` wait for it for up to 3 seconds. After that they name it and go on without its latest change; only `land --all` refuses, unless you add `--unfinished`.
 - **`land` doesn't run Git commit hooks**, and it refuses a branch that has an open clash.
 
 ## Codex
@@ -410,7 +450,7 @@ Tried with codex-cli 0.177.4: `codex exec`, a terminal session, Claude Code and 
 
 - Only Claude Code and Codex have hooks here, and [not everything is the same in Codex](#codex). Other harnesses can use `cfork init --mcp`; their built-in edits still arrive, but as found on disk.
 - If the daemon is killed, the next one puts back together what was being written, including saves that had not been recorded yet. That holds on Linux with the project and its Git directory on one local file system. It does not cover a power cut. Leftovers from older versions of Clusterfork, which don't say which file they belong to, go to `.git/cfork/recovered/`.
-- On file systems without read leases, such as network ones, a save that an editor is only halfway through can be recorded as it is at that moment.
+- On macOS, and on file systems without read leases, such as network ones, a save that an editor is only halfway through can be recorded as it is at that moment.
 - A hook waits about 3 seconds for the daemon. After that the agent goes on and the report is queued, so nothing is lost, but notes come later.
 - `cfork watch` ends when the daemon does and has to be started again. So does the MCP server after `cfork` was updated.
 - An edit tool that reads a file before you save it and writes it after that overwrites your save before Clusterfork can see it.
@@ -419,7 +459,7 @@ Tried with codex-cli 0.177.4: `codex exec`, a terminal session, Claude Code and 
 - A move is recognised only if the content stayed the same.
 - Hiding an edit doesn't undo a changed executable bit.
 - A lockfile landed for one branch alone is put together line by line and may need a fresh install.
-- Built for Linux. On macOS it builds, but some of its tests fail. It doesn't build on Windows, as it needs Unix sockets and file permissions. WSL 2 should work but hasn't been tried. Keep the project in the Linux file system there: under `/mnt/c`, saves made by Windows programs aren't reported to the watcher.
+- Built for Linux. On macOS it builds, and only its tests have run there, on GitHub's machines: at 0.1.3 ten of them failed. What was found behind that has been changed since, and the parts that are only for macOS are tested on Linux as far as that goes, but neither has run on a Mac yet. It doesn't build on Windows, as it needs Unix sockets and file permissions. WSL 2 should work but hasn't been tried. Keep the project in the Linux file system there: under `/mnt/c`, saves made by Windows programs aren't reported to the watcher.
 
 ## What Claude Code tells its hooks
 
@@ -431,8 +471,11 @@ Found out with version 2.1.347, because the documentation leaves some of it open
 - Edit on a file that changed since it was read succeeds if `old_string` still occurs once. The result then asks the agent to read the file again; Clusterfork removes that request with `updatedToolOutput`, because the agent gets the changed lines anyway.
 - If Claude Code refuses an edit, no PreToolUse, PostToolUse or PostToolUseFailure hook runs. Only `PostToolBatch` has it, with a `tool_response` that starts with `<tool_use_error>`.
 - `additionalContext` from `PostToolBatch` reaches the model.
-- `updatedInput` from PreToolUse reaches a subagent's Bash too. An assignment in front of a command makes rules such as `Bash(npm test:*)` fail; a comment after it does not. If two hooks return one, the last to answer wins, whatever their order in the settings.
-- What a SessionStart hook writes to the file in `CLAUDE_ENV_FILE` runs in front of every command of the session, in subagents as well. Rules don't see it. Bash and Zsh have the whole text that they were given in `BASH_EXECUTION_STRING` and `ZSH_EXECUTION_STRING`.
+- `updatedInput` from PreToolUse reaches a subagent's Bash too. An assignment in front of a command makes rules such as `Bash(npm test:*)` fail; a comment after it does not. If two hooks return one, the last to answer wins, whatever their order in the settings. Both have seen the original, and the winner's is used as a whole. `tool_input` in PostToolUse is what was run in the end.
+- What a SessionStart hook writes to the file in `CLAUDE_ENV_FILE` runs in front of every command of the session, in subagents as well. Rules don't see it. Bash and Zsh have the whole text that they were given in `BASH_EXECUTION_STRING` and `ZSH_EXECUTION_STRING`. Only SessionStart, CwdChanged and FileChanged hooks are given such a file.
+- Hooks that are added to `.claude/settings.local.json` work in running sessions, too, after a few seconds.
+- Each command has a shell of its own, which is a child of Claude Code and the first process of a process session. It first reads a file in `~/.claude/shell-snapshots`. With `&` at the end it is gone after a millisecond or two.
+- `AI_AGENT` ends in `_agent` for commands and in `_harness` for hooks and servers. What you type after `!` looks like a command of the agent, and no hook tells of it.
 - `SubagentStop` can hold a subagent once, like `Stop`. What it says last is its report, so it has to be asked to give that again.
 - A subagent that is written to after it ended goes on with the same `agent_id`.
 - Write to an existing file that was never read succeeds.
@@ -459,9 +502,11 @@ Found out with codex-cli 0.177.4:
 
 ```sh
 cargo test -p cfork                                                       # drives hooks and commands like Claude Code and Codex do
+crates/cfork/tests/like-macos.sh                                          # the same with what is done only on macOS, as far as Linux can
 crates/cfork/tests/load.sh                                                # the same on an overloaded machine, with hook times; about 10 minutes
 cargo test --release -p cfork --test latency -- --ignored --nocapture     # single calls
 cargo test --release -p cfork --test crowd -- --ignored --nocapture       # a long day of four agents
+cargo run --release -p cfork-lab -- needs <repository>                      # what cfork finds, against a closer look, over a project's history
 ```
 
 What a hook call costs an agent, the start of the process included, measured by `load.sh` with four agents at full speed on a 6-core desktop:

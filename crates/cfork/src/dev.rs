@@ -6,6 +6,7 @@ use crate::core::{Core, UNATTRIBUTED, ViewName};
 use crate::health::{Health, Server, Trouble};
 use crate::packages::{self, Install, manifest};
 use crate::repo::Repo;
+use crate::system::like_macos;
 use crate::tree::State;
 use crate::{client, daemon, kinds, model, own, util};
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -25,7 +26,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 mod native;
 use native::{Native, Place};
@@ -162,8 +163,10 @@ fn stream_view(
     let start = || -> Result<_> {
         let mut core = daemon::lock(shared);
         let me = match core.caller(args, env) {
-            Some(key) => core.agents[&key].branch.clone(),
-            None => core.human.clone(),
+            Ok(Some(key)) => core.agents[&key].branch.clone(),
+            // Who it is matters only for one's own view.
+            Err(e) if matches!(name, "me" | "mine" | "") => return Err(e.into()),
+            _ => core.human.clone(),
         };
         let frozen = name.strip_prefix("snap-").and_then(|n| core.model.parse_label(n));
         let view = match name {
@@ -507,6 +510,8 @@ struct Folder {
     builds: bool,
     /// In a folder that is kept: which files of a view are in it, or were about to be.
     listed: Option<Names>,
+    /// When something was built here last.
+    built: SystemTime,
 }
 
 /// Beside a folder that is kept between runs.
@@ -535,7 +540,8 @@ impl Folder {
             }
         }
         let listed = listed(&root);
-        Self { root, files, deps, install: Install::default(), guard: None, builds, listed }
+        let (install, built) = (Install::default(), SystemTime::UNIX_EPOCH);
+        Self { root, files, deps, install, guard: None, builds, listed, built }
     }
 
     /// Before they are written, so that none is forgotten after a crash.
@@ -591,6 +597,13 @@ impl Folder {
 
     fn watch(&mut self, paths: &Names) -> Result<()> {
         let Some((w, watched)) = &mut self.guard else { return Ok(()) };
+        if like_macos() {
+            // As in `daemon::update_watches`.
+            if watched.insert(self.root.clone()) {
+                w.watch(&self.root, RecursiveMode::Recursive)?;
+            }
+            return Ok(());
+        }
         let dirs: BTreeSet<_> =
             paths.iter().map(|p| self.root.join(p).parent().unwrap().to_owned()).collect();
         for dir in dirs {
@@ -609,7 +622,10 @@ impl Folder {
     }
 
     fn verify(&mut self, path: &Path) -> Result<()> {
-        let Some(p) = path.strip_prefix(&self.root).ok().and_then(Path::to_str) else {
+        // macOS names the real path, whatever link leads there.
+        let real = || path.strip_prefix(self.root.canonicalize().ok()?).ok();
+        let inside = path.strip_prefix(&self.root).ok().or_else(real);
+        let Some(p) = inside.and_then(Path::to_str) else {
             return Ok(());
         };
         let Some(state) = self.files.get(p) else { return Ok(()) };
@@ -630,6 +646,9 @@ impl Folder {
     }
 
     fn apply(&mut self, next: &Files, paths: &Names) -> Result<()> {
+        if self.builds && !paths.is_empty() {
+            builds::next_second(self.built);
+        }
         self.list(paths)?;
         for path in paths.iter().filter(|p| !next.contains_key(*p)) {
             let dest = destination(&self.root, path)?;
@@ -776,6 +795,7 @@ impl Gate {
 
     fn test(&mut self, repo: &Repo, next: &Files, paths: &Names) -> Result<()> {
         let done = self.test_all(repo, next, paths);
+        self.dir.built = SystemTime::now();
         // Paths as in the project.
         let root = format!("{}/", self.dir.root.display());
         done.map_err(|e| match format!("{e:#}") {

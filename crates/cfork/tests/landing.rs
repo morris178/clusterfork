@@ -406,9 +406,8 @@ fn a_waiting_landing_outlives_the_daemon() {
     p.cfork(&["land", "first"]);
     wait_for(|| runs.exists(), LONG);
     let pid = p.pid();
-    let there = format!("/proc/{pid}");
-    harness::kill(pid);
-    wait_for(|| !std::path::Path::new(&there).exists(), LONG);
+    harness::kill(&pid);
+    wait_for(|| !harness::runs(&pid), LONG);
     p.cfork(&["status"]);
     // Longer than the new daemon takes to look for landings that are due.
     std::thread::sleep(Duration::from_millis(2500));
@@ -655,6 +654,49 @@ fn a_landing_while_git_has_the_index() {
     assert_eq!(p.git(&["status", "--short"]), "");
 }
 
+/// What is written while Git has the folder is not looked at. It must not be missing in silence.
+#[test]
+fn what_is_written_while_git_works_is_waited_for() {
+    let p = stand();
+    let lock = p.root.join(".git/index.lock");
+    std::fs::write(&lock, "").unwrap();
+    p.put("src/new.py", "new = 1\n");
+    let git = std::thread::spawn({
+        let lock = lock.clone();
+        move || {
+            std::thread::sleep(Duration::from_millis(600));
+            std::fs::remove_file(lock).unwrap();
+        }
+    });
+    assert!(p.cfork(&["check", "--", "cat src/new.py"]).contains("new = 1"));
+    git.join().unwrap();
+    // One that stays is waited for only so long.
+    std::fs::write(&lock, "").unwrap();
+    p.put("src/newer.py", "newer = 1\n");
+    let said = p.fails(&["check", "--", "cat src/newer.py"]);
+    assert!(said.contains("a Git command has: src/newer.py"), "{said}");
+    let said = p.fails(&["land", "--all", "-m", "All"]);
+    assert!(said.contains("just being written") && said.contains("src/newer.py"), "{said}");
+    std::fs::remove_file(&lock).unwrap();
+    p.cfork(&["land", "--all", "-m", "All"]);
+    assert!(p.git(&["show", "--stat"]).contains("src/newer.py"));
+    // Nobody waits for a program that has its file open all the time, but it is named.
+    use std::io::Write;
+    let mut log = std::fs::File::create(p.root.join("log.txt")).unwrap();
+    log.write_all(b"one\n").unwrap();
+    std::thread::sleep(Duration::from_secs(6));
+    let begun = std::time::Instant::now();
+    let said = p.fails(&["check", "--", "false"]);
+    assert!(begun.elapsed() < Duration::from_secs(3), "{said}");
+    // Only Linux can tell that it is open. Elsewhere it is read as it is.
+    if cfg!(target_os = "linux") && std::env::var_os("CFORK_LIKE_MACOS").is_none() {
+        assert!(said.contains("just being written") && said.contains("log.txt"), "{said}");
+    }
+    p.put("src/more.py", "more = 1\n");
+    let said = p.cfork(&["land", "--all", "--dry-run"]);
+    assert!(said.contains("src/more.py") && !said.contains("not landed"), "{said}");
+}
+
 #[test]
 fn a_landing_that_waited_still_lacks_a_thirds() {
     let p = stand();
@@ -719,7 +761,7 @@ fn a_function_that_somebody_changes_stops_nobody() {
     p.sound();
 }
 
-/// The folder does not have it either, so nobody's checks would have gone well with it.
+/// What is hidden does not land, so it has to be put back first. More of that is in `hidden.rs`.
 #[test]
 fn hidden_work_is_nothing_to_wait_for() {
     let p = stand();
@@ -727,9 +769,28 @@ fn hidden_work_is_nothing_to_wait_for() {
     b.write("src/price.py", TOTAL);
     a.write("src/cart.py", CART);
     p.cfork(&["hide", "second"]);
-    assert!(!p.cfork(&["land", "first", "--dry-run"]).contains("not land"));
+    let said = a.fails(&["land", "--after", "second"]);
+    assert!(said.contains("src/price.py of second (`total`), hidden by hana"), "{said}");
+    assert!(!said.contains("--after"), "{said}");
     p.cfork(&["unhide", "second"]);
-    assert!(p.cfork(&["land", "first", "--dry-run"]).contains("src/price.py of second"));
+    assert!(a.fails(&["land"]).contains("cfork land first --after second"));
+}
+
+/// Nobody is there to agree with.
+#[test]
+fn what_uses_it_in_turn_is_of_somebody_who_has_left() {
+    let p = stand();
+    let (mut a, mut b) = (p.agent("First"), p.agent("Second"));
+    a.write("src/cart.py", &format!("{CART}\ndef count():\n    return 1\n"));
+    b.write("src/price.py", &format!("from cart import count\n\n\n{TOTAL}\nprint(count())\n"));
+    b.hook("SessionEnd", serde_json::json!({}));
+    let said = a.fails(&["land", "-m", "Cart"]);
+    assert!(said.contains("second uses work of first, too, and is gone"), "{said}");
+    assert!(!said.contains("--after") && !said.contains("Agree"), "{said}");
+    a.bash_as_agent(&["land", "-m", "Cart", "--lacking"]);
+    a.bash("cfork land second");
+    assert_eq!(p.git(&["status", "--short"]), "");
+    p.sound();
 }
 
 #[test]

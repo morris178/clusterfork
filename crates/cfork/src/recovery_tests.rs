@@ -149,6 +149,9 @@ fn recover_on_both_sides_of_exchange_and_log_commit() {
 #[test]
 #[cfg(target_os = "linux")]
 fn editor_finishes_after_restart() {
+    if crate::system::like_macos() {
+        return; // Only a lease shows that a file is still open.
+    }
     for paused_at in [0, 2] {
         finish_save_after_restart(paused_at);
     }
@@ -330,6 +333,9 @@ fn edit_hook(core: &mut Core, id: &str, old: &str, new: &str, before: Option<&st
 #[test]
 #[cfg(target_os = "linux")]
 fn a_second_edit_copies_the_truncate_before_its_hook_arrives() {
+    if crate::system::like_macos() {
+        return; // Only a lease shows that a file is still open.
+    }
     use std::io::Write;
     for restart in [false, true] {
         let (_dir, repo) = project();

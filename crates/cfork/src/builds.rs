@@ -7,6 +7,7 @@
 
 use crate::dev::Files;
 use crate::repo::{Repo, output};
+use crate::system;
 use crate::util;
 use anyhow::{Context, Result, bail, ensure};
 use rustix::fs::{FlockOperation, flock};
@@ -107,6 +108,7 @@ impl Kept {
                     (slot, lock)
                 }
             };
+            next_second(used(&slot));
             // Others must see whose it is before they choose.
             fs::write(slot.join("view"), view)?;
             break (slot, lock);
@@ -181,6 +183,25 @@ fn trim(repo: &Repo, current: &Path) -> Result<()> {
         remove_former(&dir)?;
     }
     Ok(())
+}
+
+/// The `make` that comes with macOS is so old that it goes by whole seconds: what is written in the
+/// second in which something was built counts as built already. So this waits for the next one.
+pub fn next_second(built: SystemTime) {
+    if system::like_macos() {
+        std::thread::sleep(until_next(built, SystemTime::now()));
+    }
+}
+
+/// How long it takes until a file that is written gets the time of a later second.
+fn until_next(built: SystemTime, now: SystemTime) -> Duration {
+    // The clock by which files get their time can be some milliseconds behind.
+    const BEHIND: Duration = Duration::from_millis(20);
+    let since = |t: SystemTime| t.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default();
+    let next = Duration::from_secs(since(built).as_secs() + 1) + BEHIND;
+    let wait = next.saturating_sub(since(now));
+    // With more than that the clock was set back, and waiting for it can take for ever.
+    if wait > Duration::from_secs(1) + BEHIND { Duration::ZERO } else { wait }
 }
 
 // ---- for `cfork doctor` and `cfork clean` ----
@@ -589,6 +610,18 @@ pub fn within<'a>(dir: &str, path: &'a str) -> Option<&'a str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_comes_after_a_build_is_of_a_later_second() {
+        let at = |ms| SystemTime::UNIX_EPOCH + Duration::from_millis(ms);
+        let wait = |built, now| until_next(at(built), at(now)).as_millis();
+        assert_eq!(wait(5300, 5400), 620);
+        // A file written now could still get the time 5.998.
+        assert_eq!(wait(5999, 6002), 18);
+        assert_eq!(wait(5300, 6020), 0);
+        assert_eq!(wait(0, 6000), 0);
+        assert_eq!(wait(99_000, 6000), 0);
+    }
     use std::sync::Arc;
 
     fn built(all: &[&str]) -> Vec<(Kind, String)> {

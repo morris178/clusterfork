@@ -7,7 +7,7 @@ use crate::weave::{Evicted, Fate, Resolved, Sel};
 use std::collections::BTreeMap;
 
 pub(crate) struct Look<'a> {
-    engine: &'a Engine,
+    pub(crate) engine: &'a Engine,
     pub sel: Sel,
     resolved: BTreeMap<usize, Resolved>,
 }

@@ -1,0 +1,18 @@
+[package]
+name = "cfork-lab"
+description = "Compares what cfork says with a closer look at the code. Not part of any release"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+anyhow = "1"
+blake3 = { version = "1", default-features = false, features = ["std"] }
+cfork-core = { path = "../cfork-core" }
+globset = "0.4"
+ignore = "0.4"
+memchr = "2"
+serde_json = { version = "1", features = ["preserve_order"] }
+similar = { version = "3", features = ["bytes", "inline"] }

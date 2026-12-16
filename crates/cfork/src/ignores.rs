@@ -12,25 +12,30 @@ pub struct Ignores {
     dirs: HashMap<String, Option<Gitignore>>,
 }
 
-/// Dependency stores, build caches and litter that new projects have before they have a `.gitignore`.
+/// Directories with dependencies or what a build keeps, never with somebody's work.
+pub fn is_store(name: &str) -> bool {
+    matches!(
+        name,
+        ".git"
+            | "node_modules"
+            | "__pycache__"
+            | ".venv"
+            | ".jj"
+            | ".hg"
+            | ".next"
+            | ".nuxt"
+            | ".svelte-kit"
+            | ".turbo"
+            | ".vercel"
+            | ".pnpm-store"
+            | ".parcel-cache"
+    )
+}
+
+/// Those, and litter that new projects have before they have a `.gitignore`.
 fn never(name: &str, is_dir: bool) -> bool {
     if is_dir {
-        return matches!(
-            name,
-            ".git"
-                | "node_modules"
-                | "__pycache__"
-                | ".venv"
-                | ".jj"
-                | ".hg"
-                | ".next"
-                | ".nuxt"
-                | ".svelte-kit"
-                | ".turbo"
-                | ".vercel"
-                | ".pnpm-store"
-                | ".parcel-cache"
-        );
+        return is_store(name);
     }
     let temporary = || {
         // Claude Code and others write "name.tmp.<digits>..." and rename it into place.

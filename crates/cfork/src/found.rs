@@ -7,6 +7,7 @@ use crate::imports::{Scan, scan};
 use crate::kinds::is_lock;
 use crate::names;
 use crate::uses::{Asked, Member, is_usual, members};
+use crate::util;
 use cfork_core::{FileId, Id};
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -44,6 +45,9 @@ pub struct Hit {
     pub whole: bool,
     /// Without it the name or the file isn't there at all.
     pub must: bool,
+    /// Whether it stops a landing. A method of somebody's private attempt doesn't: nobody can mean
+    /// what they have never seen.
+    pub sure: bool,
 }
 
 /// A file as the work has it.
@@ -63,6 +67,45 @@ pub struct Have<'a> {
     taken: &'a BTreeSet<Id>,
     known: HashMap<String, Rc<Own>>,
     asked: HashMap<Step, Rc<Vec<Hit>>>,
+}
+
+/// The lines of a file that somebody has written, with the definition that each is a part of.
+/// `edit` says by which edit, from the number of a line.
+pub fn lines_of(path: &str, text: &[u8], edit: impl Fn(usize) -> Option<Id>) -> Vec<Line> {
+    let (mut out, mut part_of) = (Vec::new(), None);
+    // The definitions around a line, with their depth and whether others can't see inside.
+    let mut around: Vec<(usize, bool, String)> = Vec::new();
+    for (n, line) in util::lines(text).into_iter().enumerate() {
+        if line.len() > 2000 {
+            continue;
+        }
+        let depth = line.iter().take_while(|c| c.is_ascii_whitespace()).count();
+        let goes_on = |c: &u8| matches!(c, b'{' | b'}' | b')' | b']');
+        let first = line.get(depth);
+        if first.is_some_and(|c| !goes_on(c)) {
+            around.retain(|a| a.0 < depth);
+        }
+        if let Some(name) = names::defines(path, line) {
+            around.push((depth, !has_parts(line), name));
+        }
+        if first.is_none_or(|c| !goes_on(c)) {
+            // A function within a function is nobody else's.
+            let seen = around.iter().find(|a| a.1).or(around.last());
+            part_of = seen.filter(|_| first.is_some()).map(|a| a.2.clone());
+        }
+        if let Some(edit) = edit(n) {
+            let text = String::from_utf8_lossy(line).into_owned();
+            out.push(Line { path: path.into(), at: n, edit, part_of: part_of.clone(), text });
+        }
+    }
+    out
+}
+
+/// Whether a line defines something whose parts others can use, such as the methods of a class.
+fn has_parts(line: &[u8]) -> bool {
+    let line = String::from_utf8_lossy(line);
+    let words = ["class", "struct", "trait", "interface", "enum", "mod", "module"];
+    line.split_whitespace().take(4).any(|w| words.contains(&w))
 }
 
 impl Theirs {
@@ -176,7 +219,7 @@ impl<'a> Have<'a> {
         if self.files.contains_key(path) {
             return vec![];
         }
-        let hit = |line| Hit { line, name: String::new(), whole: true, must: true };
+        let hit = |line| Hit { line, name: String::new(), whole: true, must: true, sure: true };
         self.lines(path).into_iter().map(hit).collect()
     }
 
@@ -188,7 +231,7 @@ impl<'a> Have<'a> {
         }
         let lines = &self.theirs.lines;
         let part = |n: &usize| lines[*n].part_of.as_deref() == Some(name);
-        let hit = |line, must| Hit { line, name: name.into(), whole: true, must };
+        let hit = |line, must| Hit { line, name: name.into(), whole: true, must, sure: true };
         let own = self.own(path);
         let there = self.files.contains_key(path);
         if name == "default" {
@@ -239,7 +282,7 @@ impl<'a> Have<'a> {
         // "./total" is no name.
         let name =
             if called.contains(|c: char| !c.is_alphanumeric() && c != '_') { "" } else { called };
-        let hit = |line| Hit { line, name: name.into(), whole: false, must: true };
+        let hit = |line| Hit { line, name: name.into(), whole: false, must: true, sure: true };
         all.into_iter().map(hit).collect()
     }
 
@@ -297,7 +340,7 @@ impl<'a> Have<'a> {
                 continue;
             }
             let must = clear && !there && (close || *own);
-            let hit = |line| Hit { line, name: name.clone(), whole: true, must };
+            let hit = |line| Hit { line, name: name.clone(), whole: true, must, sure: true };
             out.extend(all.into_iter().map(hit));
         }
         out
@@ -337,7 +380,7 @@ impl<'a> Have<'a> {
                 continue;
             }
             let must = !own.text.lines().any(has);
-            let hit = |line, must| Hit { line, name: name.into(), whole: false, must };
+            let hit = |line, must| Hit { line, name: name.into(), whole: false, must, sure: true };
             out.extend(found.into_iter().map(|n| hit(n, must)));
             let locks = theirs.paths().filter(|p| is_lock(p));
             let cargo = |p: &str| p.ends_with("Cargo.lock");
@@ -371,7 +414,7 @@ impl<'a> Have<'a> {
                     .any(|l| names::defines(path, l.as_bytes()).as_deref() == Some(name))
                 || members(path, &own.text).iter().any(|m| m.1 == name);
             if !there && !self.taken.contains(&theirs.lines[line].edit) {
-                out.push(Hit { line, name: name.into(), whole: true, must: true });
+                out.push(Hit { line, name: name.into(), whole: true, must: true, sure: true });
             }
         }
         out.retain(|h| h.must);
@@ -392,7 +435,7 @@ impl<'a> Have<'a> {
             if can && !self.taken.contains(&line.edit) {
                 let path = line.path.clone();
                 let there = self.own(&path).words.contains(name);
-                out.push(Hit { line: n, name: name.into(), whole: true, must: !there });
+                out.push(Hit { line: n, name: name.into(), whole: true, must: !there, sure: true });
             }
         }
         let paths = self.theirs.by_path.keys().filter(|p| has_name(from, module(p)));
@@ -421,7 +464,13 @@ impl<'a> Have<'a> {
                         .text
                         .lines()
                         .any(|l| names::defines(&line.path, l.as_bytes()).as_deref() == Some(name));
-                    out.push(Hit { line: n, name: name.into(), whole: true, must: !there });
+                    out.push(Hit {
+                        line: n,
+                        name: name.into(),
+                        whole: true,
+                        must: !there,
+                        sure: true,
+                    });
                 }
             }
         }

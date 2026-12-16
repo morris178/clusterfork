@@ -1,12 +1,10 @@
 //! What the command line and the MCP server ask of the daemon.
 
-use crate::agents::{Agent, Copy, Harness, Hooks, Item};
+use crate::agents::{Agent, Copy, Harness, Item};
 use crate::core::{Core, UNATTRIBUTED, apply_tool};
 use crate::measure::Measure;
 use crate::model::{self, Change};
-use crate::shell::{self, Shell};
 use crate::store::{Entry, Meta};
-use crate::tree::Tree;
 use crate::util::{self, ago, plural, show};
 use anyhow::{Context, Result, anyhow, bail};
 use cfork_core::{At, Event, Id, Kind, Target};
@@ -23,30 +21,6 @@ pub fn say(text: impl Into<String>) -> Result<Reply> {
     Ok(Reply { text: text.into(), data: Value::Null })
 }
 
-pub fn session(env: &Value) -> Option<&str> {
-    sessions(env).into_iter().next()
-}
-
-/// More than one if an agent has started another one in its shell: that has both names.
-fn sessions(env: &Value) -> Vec<&str> {
-    let var = |name: &str| env[name].as_str().filter(|v| !v.is_empty());
-    if let Some(one) = var("CFORK_SESSION") {
-        return vec![one];
-    }
-    // Codex's own name for a subagent is the thread; the session is the one all of them share.
-    let codex = var("CODEX_SESSION_ID").or_else(|| var("CODEX_THREAD_ID"));
-    codex.into_iter().chain(var("CLAUDE_CODE_SESSION_ID")).collect()
-}
-
-/// Whose these commands are. `ls` is in the command line of a longer command, too, so the longest
-/// of them counts.
-fn agents(fits: &[&Shell]) -> Vec<String> {
-    let length = |s: &Shell| shell::letters(&s.command).len();
-    let longest = fits.iter().map(|s| length(s)).max();
-    let fits = fits.iter().filter(|s| Some(length(s)) == longest);
-    fits.map(|s| s.agent.clone()).collect::<BTreeSet<_>>().into_iter().collect()
-}
-
 impl Core {
     pub fn command(&mut self, name: &str, args: &Value, env: &Value) -> Result<Reply> {
         if name == "dev-note" {
@@ -57,16 +31,11 @@ impl Core {
             self.app_health(args)?;
             return say("ok");
         }
-        let caller = self.caller(args, env);
         let looks = ["ping", "status", "why", "doctor", "report", "stop"];
-        if caller.is_none() && !sessions(env).is_empty() && !looks.contains(&name) {
-            bail!(
-                "it is not clear which agent of this session runs this, so nothing was done: the \
-                 shell that started it has ended, or several run the same at the same time. Run \
-                 `cfork` itself as your command. If it has to be a script, start it without \
-                 `&` or `nohup`; `run_in_background` is fine."
-            );
-        }
+        let caller = match self.caller(args, env) {
+            Err(_) if looks.contains(&name) => None,
+            caller => caller?,
+        };
         let me = match &caller {
             Some(key) => self.agents[key].branch.clone(),
             None => self.human.clone(),
@@ -145,167 +114,6 @@ impl Core {
                 say(text)
             }
             other => bail!("this daemon does not know `{other}`"),
-        }
-    }
-
-    /// The agent that runs this command, or `None` for a person.
-    pub fn caller(&mut self, args: &Value, env: &Value) -> Option<String> {
-        if let Some(call) = args["call"].as_str()
-            && let Some((_, key)) = self.calls.iter().find(|(id, _)| id == call)
-        {
-            return Some(key.clone());
-        }
-        let sessions = sessions(env);
-        let session = sessions.first()?.to_string();
-        // Codex says which subagent it is.
-        if let Some(thread) = env["CODEX_THREAD_ID"].as_str()
-            && let sub = format!("{session}/{thread}")
-            && self.agents.contains_key(&sub)
-            && sessions.len() == 1
-        {
-            return Some(sub);
-        }
-        // A subagent has its parent's session; the shell that it runs in gives it away. So does
-        // that of an agent which another one has started in its own.
-        match self.by_shell(&sessions, env)[..] {
-            [] => {}
-            [ref key] => {
-                let key = key.clone();
-                if let Some(agent) = self.agents.get_mut(&key) {
-                    agent.last = util::now_ms();
-                }
-                self.learn_thread(&key, env);
-                return Some(key);
-            }
-            _ => return None,
-        }
-        if !self.agents.contains_key(&session) {
-            self.meet(&session, env, None);
-        }
-        let agent = self.agents.get_mut(&session)?;
-        if let Some(pid) = env["cli_pid"].as_u64()
-            && !agent.introduced
-        {
-            agent.hooks = match agent.hooks {
-                Hooks::Unknown => Hooks::FirstCommand(pid as u32),
-                Hooks::FirstCommand(first) if pid != u64::from(first) => Hooks::Missing,
-                state => state,
-            };
-        }
-        agent.last = util::now_ms();
-        agent.ended = false;
-        agent.acted = true;
-        self.learn_thread(&session, env);
-        self.touch(&session);
-        Some(session)
-    }
-
-    /// The agents that may run this command: none if that is the session itself, and more than one
-    /// if it can't be told.
-    fn by_shell(&self, sessions: &[&str], env: &Value) -> Vec<String> {
-        let claude = env["CLAUDE_CODE_SESSION_ID"].as_str().unwrap_or_default();
-        let Some(lines) = env["shells"].as_array().filter(|_| sessions.contains(&claude)) else {
-            return vec![];
-        };
-        let lines: Vec<&str> = lines.iter().filter_map(Value::as_str).collect();
-        let sub = |id: &str| {
-            let key = format!("{claude}/{id}");
-            self.agents.contains_key(&key).then_some(key)
-        };
-        if sessions.len() > 1 {
-            // One has started the other in its shell. It is the one whose shell is nearest.
-            let signed = |l: &str| shell::signer(l).and_then(sub).is_some();
-            let mut near =
-                lines.iter().take_while(|l| !signed(l)).map(|l| self.running(l, sessions));
-            let near = near.find(|fits| !fits.is_empty()).unwrap_or_default();
-            let other = |s: &&Shell| self.agents[&s.agent].session != claude;
-            if near.iter().any(other) || near.is_empty() && !lines.iter().any(|l| signed(l)) {
-                return agents(&near);
-            }
-        }
-        // Of another session if an agent has started a second Claude Code without our hooks.
-        let told = env["CFORK_AGENT"].as_str();
-        let told = told.and_then(|t| t.strip_prefix(claude)?.strip_prefix('/'));
-        let signer = match told {
-            Some(id) => sub(id),
-            None => lines.iter().find_map(|l| sub(shell::signer(l)?)),
-        };
-        if let Some(key) = signer {
-            return vec![key];
-        }
-        let whole = env["shells_whole"] == true;
-        if whole && lines.is_empty() {
-            // Started by Claude Code itself, without a shell.
-            return vec![];
-        }
-        let outer = lines.last().filter(|_| whole);
-        self.without_signature(claude, outer.copied(), told.is_some())
-    }
-
-    /// The same for a command without a signature, or whose signature is lost. `outer` is the
-    /// shell of the harness that it runs in, if that is still there. `sure` is whether it never
-    /// had one.
-    fn without_signature(&self, session: &str, outer: Option<&str>, sure: bool) -> Vec<String> {
-        let shells = self.shells.iter().filter(|s| self.is_of(s, &[session]));
-        let shells = shells.filter(|s| shell::may_call(&s.command));
-        // It is none of the commands that have one, unless a hook of the person's takes them off.
-        let unsigned = |s: &&Shell| self.rewritten || !s.signed;
-        let keys = |shells: Vec<&Shell>| shells.iter().map(|s| s.agent.clone()).collect();
-        let mut may: BTreeSet<String> = if let Some(outer) = outer {
-            // This line has the whole command. A script that it runs may be one that another
-            // agent runs at the same time.
-            let given = |s: &&Shell| shell::is_given(outer, &s.command);
-            let fits: Vec<&Shell> = shells.filter(|s| shell::runs(outer, &s.command)).collect();
-            let own: Vec<&Shell> = fits.iter().copied().filter(unsigned).collect();
-            if own.iter().any(given) {
-                return agents(&own);
-            }
-            // Commands in a private directory are not among these, but they begin with its path.
-            let is_in = |t: &Tree| t.root.to_str().is_some_and(|root| outer.contains(root));
-            let hidden = self.private.iter().filter(|(_, tree)| is_in(tree));
-            if let Some((branch, _)) = hidden.max_by_key(|(_, tree)| tree.root.as_os_str().len()) {
-                let of = |a: &&Agent| a.session == session && a.branch == *branch;
-                return self.agents.values().find(of).map(|a| a.key.clone()).into_iter().collect();
-            }
-            // Such a hook makes another command of it, in which the first one can still be seen.
-            if self.rewritten && !fits.is_empty() {
-                return agents(&fits);
-            }
-            keys(fits)
-        } else if sure && !self.rewritten {
-            keys(shells.filter(unsigned).collect())
-        } else {
-            let all = self.agents.values().filter(|a| a.session == session);
-            all.map(|a| a.key.clone()).collect()
-        };
-        may.insert(session.into());
-        if may.len() > 1 { may.into_iter().collect() } else { vec![] }
-    }
-
-    /// The commands of these sessions that a process with this command line may belong to.
-    fn running(&self, line: &str, sessions: &[&str]) -> Vec<&Shell> {
-        let fits = |s: &&Shell| self.is_of(s, sessions) && shell::runs(line, &s.command);
-        self.shells.iter().filter(fits).collect()
-    }
-
-    fn is_of(&self, shell: &Shell, sessions: &[&str]) -> bool {
-        self.agents.get(&shell.agent).is_some_and(|a| sessions.contains(&&a.session[..]))
-    }
-
-    /// T3 Code runs all its Codex threads in one process, so hooks cannot say which one it is.
-    /// The agent's own commands can.
-    fn learn_thread(&mut self, key: &str, env: &Value) {
-        let var = |name: &str| env[name].as_str().filter(|v| !v.is_empty()).map(String::from);
-        if let Some(thread) = var("T3CODE_THREAD_ID")
-            && let Some(agent) = self.agents.get_mut(key)
-            && agent.harness == Harness::Codex
-            && agent.sub.is_none()
-            && agent.thread.is_none()
-            && env["CODEX_THREAD_ID"].as_str() == Some(&agent.session)
-        {
-            agent.thread = Some(thread);
-            agent.t3 = agent.t3.take().or_else(|| var("T3CODE_CLI_PATH"));
-            self.touch(key);
         }
     }
 
@@ -657,7 +465,7 @@ impl Core {
         say(if out.is_empty() { "nothing recorded yet".into() } else { out.join("\n") })
     }
 
-    fn target_name(&self, t: &Target) -> String {
+    pub fn target_name(&self, t: &Target) -> String {
         match t {
             Target::Branch(b) => b.clone(),
             Target::Edit(e) => self.model.label(*e),
@@ -669,7 +477,10 @@ impl Core {
         let mut out = String::new();
         for path in self.model.differing(from, to) {
             let (a, b) = (self.model.content(from, &path), self.model.content(to, &path));
-            out.push_str(&patch(&path, a.as_deref(), b.as_deref()));
+            let file = if b.is_some() { to } else { from };
+            let file = self.model.files(file).get(&path).copied();
+            let exec = file.is_some_and(|f| self.model.exec(f));
+            out.push_str(&patch(&path, exec, a.as_deref(), b.as_deref()));
         }
         out
     }
@@ -978,7 +789,9 @@ impl Core {
         };
         let name = util::unique(&name, &taken);
         let from = self.model.pos();
-        self.model.hide(by, Target::Branch(name.clone()), true)?;
+        // Whoever tries something goes by its name from here on.
+        let hider = if caller.is_some() { &name } else { by };
+        self.model.hide(hider, Target::Branch(name.clone()), true)?;
         self.settle(from, BTreeSet::new(), by);
         let Some(key) = caller else {
             return Ok(Reply {
@@ -1159,18 +972,19 @@ impl Core {
     }
 }
 
-pub fn patch(path: &str, a: Option<&[u8]>, b: Option<&[u8]>) -> String {
+pub fn patch(path: &str, exec: bool, a: Option<&[u8]>, b: Option<&[u8]>) -> String {
     let (old, new) = (
         a.map_or("/dev/null".into(), |_| format!("a/{path}")),
         b.map_or("/dev/null".into(), |_| format!("b/{path}")),
     );
     let (a, b) = (a.unwrap_or_default(), b.unwrap_or_default());
+    let mode = if exec { "100755" } else { "100644" };
     let mut out = format!("diff --git a/{path} b/{path}\n");
     if old == "/dev/null" {
-        out.push_str("new file mode 100644\n");
+        out.push_str(&format!("new file mode {mode}\n"));
     }
     if new == "/dev/null" {
-        out.push_str("deleted file mode 100644\n");
+        out.push_str(&format!("deleted file mode {mode}\n"));
     }
     if a.contains(&0) || b.contains(&0) {
         out.push_str("Binary files differ\n");

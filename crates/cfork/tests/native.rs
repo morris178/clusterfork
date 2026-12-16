@@ -214,11 +214,12 @@ fn the_old_program_runs_until_there_is_a_new_one() {
     let p = small(&forever("one"));
     let mut a = p.agent("First");
     let mut cfork = p.command("cfork");
-    cfork.env("SLOW", "0.5");
+    // Long enough for what comes during a build, also on a busy machine.
+    cfork.env("SLOW", "1.5");
     let s = Dev::start(cfork, SMALL);
     s.expect("one ", 1);
     let pid = s.out.lock().unwrap().split_whitespace().nth(1).unwrap().to_string();
-    let runs = || std::path::Path::new("/proc").join(&pid).exists();
+    let runs = || harness::runs(&pid);
     // A change during a build waits, and gets a build of its own.
     a.write("main.c", &forever("two"));
     s.expect("building", 2);
@@ -331,7 +332,7 @@ fn a_program_can_save_its_work_and_one_that_hangs_is_ended() {
     let out = s.out.lock().unwrap().clone();
     let line = out.lines().find(|l| l.starts_with("two ")).unwrap();
     for pid in line.split(' ').skip(1) {
-        assert!(!std::path::Path::new("/proc").join(pid).exists(), "{pid} is left");
+        assert!(!harness::runs(pid), "{pid} is left");
     }
     s.stop();
     assert_eq!(s.prints("saved"), 2);
@@ -418,7 +419,7 @@ fn the_end_comes_also_during_a_build() {
     wait_for(|| std::fs::read_to_string(&builds).is_ok_and(|b| b.ends_with('\n')), LONG);
     let pid = std::fs::read_to_string(&builds).unwrap();
     s.stop();
-    assert!(!std::path::Path::new("/proc").join(pid.trim()).exists());
+    assert!(!harness::runs(pid));
     assert!(p.cfork(&["dev", "--list"]).is_empty());
 }
 
@@ -451,8 +452,8 @@ fn a_program_goes_on_when_cfork_is_updated() {
     install();
     status();
     s.expect("going on with the new cfork", 2);
-    assert!(std::path::Path::new("/proc").join(&pid).exists(), "it was not started again");
+    assert!(harness::runs(&pid), "it was started again");
     a.write("main.c", &forever("three"));
     s.expect("three ", 1);
-    assert!(!std::path::Path::new("/proc").join(&pid).exists());
+    assert!(!harness::runs(&pid));
 }

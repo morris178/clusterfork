@@ -47,7 +47,8 @@ jobs:
           path: dist/*.tar.gz
           if-no-files-found: error
 
-  # Nobody here has tried Clusterfork on a Mac. If this fails, the release comes without it.
+  # Nobody here has a Mac to try it on, and its tests have never all passed there. If this fails,
+  # the release comes without it. Take out `continue-on-error` together with the one in check.yml.
   macos:
     needs: version
     runs-on: macos-latest
@@ -59,9 +60,6 @@ jobs:
       - run: rustup default stable
       - run: .github/package.sh aarch64-apple-darwin cfork-macos-aarch64 dist
         timeout-minutes: 18
-        env:
-          # A Mac's own temporary folders are too long for the path of a socket.
-          TMPDIR: /tmp
       - uses: actions/upload-artifact@v7
         with:
           name: cfork-macos-aarch64

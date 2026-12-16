@@ -184,13 +184,14 @@ fn there(program: &str) -> bool {
 fn one_breaks_it(p: &Project, good: &Good, file: &str, old: &str, bad: &str, sign: &str) {
     let (mut a, mut b) = (p.agent("First"), p.agent("Second"));
     a.read(file);
-    a.edit(file, old, bad);
+    // It is told once, with whatever it does next when that is known.
+    let mut told = a.edit(file, old, bad);
     let place = format!("{file}:");
     wait_for(|| good.said().contains("held first"), LONG);
     b.write("notes.txt", "fine");
     good.expect("notes.txt", "fine");
     assert!(!std::fs::read_to_string(good.root.join(file)).unwrap().contains(bad));
-    let told = a.read("notes.txt");
+    told += &a.read("notes.txt");
     assert!(told.contains("last-good held first") && told.contains(&place), "{told}");
     assert!(told.contains(sign) && !told.contains("candidate"), "{told}");
     assert!(!told.contains("held first: #") && !told.contains("For more information"), "{told}");

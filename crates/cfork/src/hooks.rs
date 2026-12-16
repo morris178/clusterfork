@@ -12,8 +12,10 @@
 //!   `allow` nor for `deny`, and the rules Claude Code offers to add come without it. Only the
 //!   question to the person shows it.
 //! - What a SessionStart hook writes to `CLAUDE_ENV_FILE` runs in front of every command of the
-//!   session, also in subagents. The rules don't see it.
-//! - If two hooks change a command, the one that ends last gets its way.
+//!   session, also in subagents. The rules don't see it. No hook that comes later in an ordinary
+//!   session can do this, but such a session does run hooks that were added to its settings.
+//! - If two hooks change a command, both have seen the original, and the one that ends last gets
+//!   its way. PostToolUse has what was run in the end.
 //! - SubagentStop can hold a subagent once. Its last message is its report to the main agent, so
 //!   it is asked to give the report again.
 
@@ -43,20 +45,31 @@ impl Core {
                 input["tool_input"]["command"] = command.into();
                 return self.hook_unsigned(&input, env);
             }
-            self.see_signature(input);
+            self.see_rewritten(input, command);
         }
         self.hook_unsigned(input, env)
     }
 
-    /// A signed command that comes back without the signature: the person has a hook that changes
-    /// commands, too. From now on a missing signature means nothing.
-    fn see_signature(&mut self, input: &Value) {
+    /// A command that was run as something else than what we left it as: the person has a hook
+    /// that changes commands, too. From now on a missing signature means nothing, and commands of
+    /// that kind are left to that hook.
+    fn see_rewritten(&mut self, input: &Value, ran: &str) {
         let after = input["hook_event_name"].as_str().is_some_and(|e| e.starts_with("PostToolUse"));
         let call = input["tool_use_id"].as_str().unwrap_or_default();
-        let signed = |s: &Shell| s.call == call && s.signed;
-        if after && self.shells.iter().any(signed) {
-            self.rewritten = true;
+        let Some(shell) = self.shells.iter_mut().find(|s| after && s.call == call) else { return };
+        let Some(agent) = self.agents.get(&shell.agent) else { return };
+        let before = shell.given.clone().unwrap_or_else(|| shell.command.clone());
+        if agent.harness != Harness::Claude || !shell.signed && before == ran {
+            return;
         }
+        let session = agent.session.clone();
+        (shell.signed, shell.given) = (false, Some(ran.into()));
+        let Some(main) = self.agents.get_mut(&session) else { return };
+        main.rewrites.programs.extend(shell::main_program(&before));
+        if let Some((front, back)) = ran.split_once(&before) {
+            main.rewrites.around.insert((front.into(), back.into()));
+        }
+        self.touch(&session);
     }
 
     fn hook_unsigned(&mut self, input: &Value, env: &Value) -> Value {
@@ -68,6 +81,9 @@ impl Core {
         }
         let output = match event.as_str() {
             "SessionStart" => {
+                let agent = self.agents.get_mut(&key).expect("identified");
+                let same = agent.passed_on && input["source"] == "compact";
+                agent.passed_on = same || env["CFORK_PASSED_ON"] == true;
                 // After a compaction the model no longer has the files it read in front of it.
                 if matches!(input["source"].as_str(), Some("compact" | "clear")) {
                     let agent = self.agents.get_mut(&key).expect("identified");
@@ -95,7 +111,7 @@ impl Core {
                 let news = self.deliver(&key);
                 context(&event, [hello, news].into_iter().flatten().collect::<Vec<_>>())
             }
-            "PreToolUse" => self.before_tool(&key, tool, input),
+            "PreToolUse" => self.before_tool(&key, tool, input, env),
             "PostToolUse" if self.is_codex(&key) => {
                 // No event for a whole group of calls, so every one brings what is new.
                 let old = match tool {
@@ -262,6 +278,7 @@ impl Core {
                         introduced: false,
                         since: now,
                         idle: false,
+                        rewrites: Default::default(),
                         // What the other one is at may be any part of it.
                         doing: String::new(),
                         was: BTreeSet::new(),
@@ -367,6 +384,8 @@ impl Core {
                 first_prompt: None,
                 unbatched: 0,
                 left: 0,
+                passed_on: false,
+                rewrites: Default::default(),
                 knows: Default::default(),
             };
             self.agents.insert(session.into(), agent);
@@ -401,14 +420,20 @@ impl Core {
 
     // ---- before ----
 
-    fn before_tool(&mut self, key: &str, tool: &str, input: &Value) -> Value {
+    fn before_tool(&mut self, key: &str, tool: &str, input: &Value, env: &Value) -> Value {
         let args = &input["tool_input"];
         let call = input["tool_use_id"].as_str().unwrap_or_default().to_string();
         let branch = self.agents[key].branch.clone();
         // Codex tells a subagent's commands which one it is.
         let id = self.agents[key].sub.clone().filter(|_| !self.is_codex(key) && tool == "Bash");
+        let main = self.agents.get(&self.agents[key].session);
+        let left = main.map(|a| a.rewrites.programs.clone()).unwrap_or_default();
         let sign = |args: &mut Value| {
             let command = args["command"].as_str().filter(|c| shell::may_call(c))?;
+            // Of two hooks that change it only one gets its way, and this one is the person's.
+            if shell::main_program(command).is_some_and(|p| left.contains(&p)) {
+                return None;
+            }
             args["command"] = shell::sign(command, id.as_ref()?)?.into();
             Some(())
         };
@@ -458,7 +483,15 @@ impl Core {
         }
         if self.private.contains_key(&branch) {
             let Some(mut args) = self.redirect(&branch, tool, input) else { return Value::Null };
-            sign(&mut args);
+            if tool == "Bash" && !self.is_codex(key) {
+                // Its edits are found elsewhere. This is for telling whose command it is.
+                let given = args["command"].as_str().map(String::from);
+                let is_signed = sign(&mut args).is_some();
+                self.start_shell(key, &input["tool_input"], input, util::now_ms());
+                let shell = self.shells.last_mut().expect("just started");
+                (shell.signed, shell.given) = (is_signed, given);
+                self.expect_shell(key, &call, args["command"].as_str(), env);
+            }
             let mut out = json!({ "hookEventName": "PreToolUse", "updatedInput": args });
             if self.is_codex(key) {
                 // Codex wants this with every new input. It asks the person all the same.
@@ -484,12 +517,29 @@ impl Core {
         } else if tool == "Bash" || tool.starts_with("mcp__") {
             self.sync();
             self.start_shell(key, args, input, util::now_ms());
-            if let Some(out) = signed() {
-                self.shells.last_mut().expect("just started").signed = true;
-                return out;
+            let out = signed();
+            self.shells.last_mut().expect("just started").signed = out.is_some();
+            if tool == "Bash" {
+                let new = out.as_ref().map(|o| &o["hookSpecificOutput"]["updatedInput"]);
+                self.expect_shell(key, &call, new.unwrap_or(args)["command"].as_str(), env);
             }
+            return out.unwrap_or_default();
         }
         Value::Null
+    }
+
+    /// Has somebody look whose shell this is, if what it starts will not know by itself.
+    fn expect_shell(&self, key: &str, call: &str, text: Option<&str>, env: &Value) {
+        let claude = env["CLAUDE_PID"].as_str().and_then(|p| p.parse().ok());
+        let session = &self.agents[key].session;
+        let knows = self.agents.get(session).is_none_or(|a| a.passed_on);
+        if let (Some(claude), Some(text)) = (claude, text)
+            && !knows
+            && !self.is_codex(key)
+            && (shell::may_call(text) || !self.seen.is_prepared(claude))
+        {
+            self.seen.expect(claude, session, call, text);
+        }
     }
 
     fn start_shell(&mut self, key: &str, args: &Value, input: &Value, since: i64) {
@@ -552,11 +602,17 @@ impl Core {
             self.calls.retain(|(id, _)| id != call);
             return Value::Null;
         }
+        if tool == "Bash" {
+            self.seen.over(call);
+            self.settle_shells(key);
+        }
         let branch = self.agents[key].branch.clone();
         if self.private.contains_key(&branch) {
             if tool != "Read" {
                 self.sync_private(&branch, Some(key));
             }
+            let background = response["backgroundTaskId"].is_string();
+            self.shells.retain(|s| s.call != call || background && s.given.is_some());
             return Value::Null;
         }
         if tool == "Read" && !failed {
@@ -683,6 +739,7 @@ impl Core {
                 return Value::Null;
             }
             let shell = self.shells.remove(i);
+            self.keep_for_open_files(&shell);
             let output = response.as_str().or(response["stdout"].as_str()).unwrap_or_default();
             if self.is_codex(key) {
                 self.stopped_by_others(key, args, output);
@@ -848,6 +905,7 @@ impl Core {
             let tool = call["tool_name"].as_str().unwrap_or_default();
             let (args, response) = (&call["tool_input"], &call["tool_response"]);
             self.take_pending(id);
+            self.seen.over(id);
             self.shells.retain(|s| s.call != id || s.background);
             let text = response.as_str().unwrap_or_default();
             if tool == "Bash" {

@@ -1,6 +1,7 @@
 //! Ignored files in a served directory, such as `.env` and a database: always copies, so that a
 //! server never writes to the project's. With `--own` a copy is kept for the next run.
 
+use crate::builds;
 use crate::dev::STOP;
 use crate::ignores::Ignores;
 use crate::repo::Repo;
@@ -12,7 +13,7 @@ use std::fs;
 use std::io::{ErrorKind, Read};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 /// Dependencies and build caches, which every server makes for itself.
 fn skipped(name: &str) -> bool {
@@ -211,13 +212,13 @@ pub fn ignored(repo: &Repo, app: &Path, own: &[String], builds: bool) -> Result<
     }
     let sample = found.iter().map(|p| repo.root.join(p));
     let sample = sample.take(1000).find(|p| p.metadata().is_ok_and(|m| m.len() >= 4096));
-    let clones = cfg!(target_os = "macos")
-        || sample.is_some_and(|from| {
-            let to = app.join(".cfork-clone");
-            let done = clone(&from, &to);
-            let _ = fs::remove_file(to);
-            done
-        });
+    let clones = sample.is_some_and(|from| {
+        let to = app.join(".cfork-clone");
+        let _ = fs::remove_file(&to);
+        let done = clone(&from, &to);
+        let _ = fs::remove_file(to);
+        done
+    });
     let left = too_much(&dirs, clones);
     if !left.is_empty() {
         let name = |d: &String| {
@@ -234,6 +235,7 @@ pub fn ignored(repo: &Repo, app: &Path, own: &[String], builds: bool) -> Result<
             left.first().expect("not empty")
         );
     }
+    let mut newest = SystemTime::UNIX_EPOCH;
     for path in found {
         let parent = path.parent().unwrap_or(Path::new(""));
         if left.contains(&group(parent)) {
@@ -244,10 +246,15 @@ pub fn ignored(repo: &Repo, app: &Path, own: &[String], builds: bool) -> Result<
         fs::create_dir_all(app.join(parent))?;
         if !builds || !same(&from, &to) {
             copy(&from, &to)?;
+            newest = newest.max(to.metadata().and_then(|m| m.modified()).unwrap_or(newest));
         }
         if path.file_name().is_some_and(|n| n.to_string_lossy().starts_with(".env")) {
             settings.extend(path.to_str().map(String::from));
         }
+    }
+    if builds {
+        // The files of the view come next, and have to be newer.
+        builds::next_second(newest);
     }
     Ok(settings)
 }
@@ -382,8 +389,15 @@ fn clone(from: &Path, to: &Path) -> bool {
     done().is_ok()
 }
 
-/// `fs::copy` does that by itself.
-#[cfg(not(target_os = "linux"))]
+/// Here only to a place where there is nothing yet.
+#[cfg(target_vendor = "apple")]
+fn clone(from: &Path, to: &Path) -> bool {
+    use rustix::fs::{CWD, CloneFlags, fclonefileat};
+    let done = fs::File::open(from).map(|f| fclonefileat(&f, CWD, to, CloneFlags::NOOWNERCOPY));
+    matches!(done, Ok(Ok(())))
+}
+
+#[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
 fn clone(_: &Path, _: &Path) -> bool {
     false
 }

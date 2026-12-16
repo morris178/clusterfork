@@ -34,6 +34,52 @@ pub fn kill(pid: impl AsRef<str>) {
     }
 }
 
+/// Whether there is such a process, also where there is no `/proc`.
+pub fn runs(pid: impl AsRef<str>) -> bool {
+    let pid = pid.as_ref().trim().parse().ok().and_then(rustix::process::Pid::from_raw);
+    pid.is_some_and(|p| rustix::process::test_kill_process(p).is_ok())
+}
+
+/// Whether cfork does without `/proc` here: on macOS, and when `like-macos.sh` runs the tests. For
+/// tests of what cannot be found out then.
+pub fn without_proc() -> bool {
+    cfg!(target_os = "macos") || std::env::var_os("CFORK_LIKE_MACOS").is_some()
+}
+
+/// Programs that differ on macOS, as a name and a script to put in their place.
+fn stand_ins() -> Vec<(&'static str, &'static str)> {
+    if cfg!(target_os = "macos") {
+        // Commands in the tests are as agents on Linux wrote them. Its own `sed` wants a word
+        // after `-i`.
+        let sed = "if [ \"$1\" = -i ]; then shift; exec /usr/bin/sed -i '' \"$@\"; fi\n\
+                   exec /usr/bin/sed \"$@\"";
+        return vec![("sed", sed)];
+    }
+    if std::env::var_os("CFORK_LIKE_MACOS").is_some() {
+        // Its `make` goes by whole seconds: what was built in one is as new as all of it. Only
+        // what was built gets another time, because cfork would notice it with the sources.
+        let make = "find . -type f '(' -name '*.o' -o -perm -100 ')' -printf '%Ts %p\\n' |\n\
+                    while read -r time file; do touch -c -d \"@$time.999999999\" \"$file\"; done\n\
+                    exec /usr/bin/make \"$@\"";
+        // Its `ps` shows the end of a line as `\012`, and what is not ASCII in the same way. The
+        // one of Linux makes it a space.
+        let ps = r#"case " $* " in *" ppid= "*) ;; *) exec /usr/bin/ps "$@" ;; esac
+exec python3 -ISc '
+import os, sys
+for pid in filter(str.isdigit, os.listdir("/proc")):
+    try:
+        line = open(f"/proc/{pid}/cmdline", "rb").read().rstrip(b"\0").replace(b"\0", b" ")
+        parent = open(f"/proc/{pid}/stat").read().rpartition(") ")[2].split()[1]
+    except OSError:
+        continue
+    text = "".join(chr(b) if 32 <= b < 127 else f"\\{b:03o}" for b in line)
+    print(f"{pid:>5} {parent:>5} {text}")
+'"#;
+        return vec![("make", make), ("ps", ps)];
+    }
+    vec![]
+}
+
 pub fn wait_for(mut done: impl FnMut() -> bool, time: Duration) {
     let until = Instant::now() + time;
     while !done() {
@@ -93,10 +139,12 @@ impl Project {
         std::fs::create_dir_all(&root).unwrap();
         std::fs::create_dir_all(home.join("run")).unwrap();
         std::fs::create_dir_all(home.join("bin")).unwrap();
-        for name in ["pnpm", "npx"] {
+        std::fs::create_dir_all(home.join("shell-snapshots")).unwrap();
+        std::fs::write(home.join("shell-snapshots/snapshot-bash-1.sh"), ":\n").unwrap();
+        for (name, script) in [("pnpm", ""), ("npx", "")].into_iter().chain(stand_ins()) {
             use std::os::unix::fs::PermissionsExt;
             let at = home.join("bin").join(name);
-            std::fs::write(&at, "#!/bin/sh\n").unwrap();
+            std::fs::write(&at, format!("#!/bin/sh\n{script}\n")).unwrap();
             std::fs::set_permissions(&at, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
         let p = Project { _dir: dir, root, home, replaced: Mutex::default() };
@@ -116,7 +164,8 @@ impl Project {
             .env("HOME", &self.home)
             .env("USER", "hana")
             .env("XDG_CACHE_HOME", self.home.join("cache"))
-            .env("XDG_RUNTIME_DIR", self.home.join("run"));
+            .env("XDG_RUNTIME_DIR", self.home.join("run"))
+            .envs(std::env::var_os("CFORK_LIKE_MACOS").map(|v| ("CFORK_LIKE_MACOS", v)));
         c
     }
 
@@ -205,6 +254,12 @@ impl Project {
         self.agent_with(prompt, None)
     }
 
+    /// A session of Claude Code in which none of our hooks runs.
+    pub fn without_hooks(&self) -> Agent<'_> {
+        let session = format!("session-{}", COUNT.fetch_add(1, Ordering::Relaxed));
+        Agent { p: self, session, sub: None, t3: None, read: BTreeMap::new() }
+    }
+
     /// In a thread of T3 Code, with its command line tool at this path.
     pub fn agent_in_t3(&self, prompt: &str, thread: &str, cli: &str) -> Agent<'_> {
         self.agent_with(prompt, Some((thread.into(), cli.into())))
@@ -220,14 +275,14 @@ impl Project {
     }
 
     pub fn mcp(&self, session: &str) -> Mcp {
-        let mut child = self
-            .command(CFORK)
-            .arg("mcp")
-            .env("CLAUDE_CODE_SESSION_ID", session)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
+        let mut command = self.command(CFORK);
+        command.env("CLAUDE_CODE_SESSION_ID", session);
+        self.mcp_of(command)
+    }
+
+    pub fn mcp_of(&self, mut command: Command) -> Mcp {
+        command.arg("mcp").stdin(Stdio::piped()).stdout(Stdio::piped());
+        let mut child = command.spawn().unwrap();
         let out = BufReader::new(child.stdout.take().unwrap());
         Mcp { child, out }
     }
@@ -285,8 +340,18 @@ pub struct Mcp {
 
 impl Mcp {
     pub fn call(&mut self, name: &str, args: Value) -> String {
-        let message = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-            "params": { "name": name, "arguments": args } });
+        self.ask(json!({ "name": name, "arguments": args }))
+    }
+
+    /// With the call of the tool, as Claude Code does it.
+    pub fn call_for(&mut self, name: &str, args: Value, call: &str) -> String {
+        let of = json!({ "claudecode/toolUseId": call });
+        self.ask(json!({ "name": name, "arguments": args, "_meta": of }))
+    }
+
+    fn ask(&mut self, params: Value) -> String {
+        let message =
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params });
         writeln!(self.child.stdin.as_mut().unwrap(), "{message}").unwrap();
         let mut line = String::new();
         self.out.read_line(&mut line).unwrap();
@@ -376,21 +441,15 @@ impl<'a> Agent<'a> {
             input["agent_type"] = kind.clone().into();
         }
         let start = Instant::now();
-        let mut command = self.p.command(CFORK);
+        let mut command = self.claude(CFORK, "harness");
         if let Some((thread, cli)) = &self.t3 {
             command.env("T3CODE_THREAD_ID", thread).env("T3CODE_CLI_PATH", cli);
         }
-        if event == "SessionStart" {
+        if event == "SessionStart" && more["source"] == "startup" {
             command.env("CLAUDE_ENV_FILE", self.env_file());
         }
-        let mut child = command
-            .arg("hook")
-            .env("CLAUDE_PROJECT_DIR", &self.p.root)
-            .env("CLAUDE_CODE_SESSION_ID", &self.session)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
+        let mut child =
+            command.arg("hook").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
         child.stdin.take().unwrap().write_all(input.to_string().as_bytes()).unwrap();
         let out = child.wait_with_output().unwrap();
         assert!(out.status.success(), "a hook never fails");
@@ -415,6 +474,13 @@ impl<'a> Agent<'a> {
     /// commands.
     pub fn began_before(&self) {
         std::fs::remove_file(self.env_file()).unwrap();
+        self.hook("SessionStart", json!({ "source": "resume" }));
+    }
+
+    /// As `CFORK_SESSION` and `CFORK_AGENT` name it.
+    pub fn key(&self) -> String {
+        let id = self.sub.as_ref().map(|s| format!("/{}", s.0));
+        format!("{}{}", self.session, id.unwrap_or_default())
     }
 
     fn id(&self) -> String {
@@ -548,6 +614,27 @@ impl<'a> Agent<'a> {
         }
     }
 
+    /// The person takes a while to allow it, and meanwhile something else happens.
+    pub fn start_after(&self, command: &str, meanwhile: impl FnOnce()) -> Run {
+        let id = self.id();
+        let input = self.pre(&id, "Bash", json!({ "command": command })).unwrap();
+        meanwhile();
+        self.spawn(id, input)
+    }
+
+    /// A command that no hook tells of: the person has typed it after `!`, or there are no hooks.
+    pub fn run_untold(&self, command: &str) -> String {
+        let out = self.shell(&json!({ "command": command })).output().unwrap();
+        String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into()
+    }
+
+    /// Where Claude Code keeps what the subagents of a session do.
+    pub fn has_had_subagents(&self) {
+        let dir = self.p.home.join(".claude/projects/-project").join(&self.session);
+        std::fs::create_dir_all(dir.join("subagents")).unwrap();
+        std::fs::write(dir.join("subagents/agent-a1.jsonl"), "").unwrap();
+    }
+
     /// With a hook of the person's that changes commands and is the last to answer. So it gets its
     /// way, and what Clusterfork's made of the command is lost.
     pub fn start_rewritten(&self, command: &str, rewritten: &str) -> Run {
@@ -557,13 +644,8 @@ impl<'a> Agent<'a> {
     }
 
     fn spawn(&self, id: String, input: Value) -> Run {
-        let child = self
-            .claude("bash")
-            .args(["-c", &self.line(&input)])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
+        let child =
+            self.shell(&input).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
         Run { id, input, child: Some(child), said: String::new() }
     }
 
@@ -578,7 +660,12 @@ impl<'a> Agent<'a> {
             format!("'{}'", command.replace('\'', "'\"'\"'"))
         };
         let before = std::fs::read_to_string(self.env_file()).unwrap_or_default();
-        format!("true && {before}: && eval {command} < /dev/null && pwd -P > /dev/null")
+        let first = self.p.home.join("shell-snapshots/snapshot-bash-1.sh");
+        let first = first.display();
+        format!(
+            "source {first} 2>/dev/null || true && {before}: && eval {command} < /dev/null && \
+             pwd -P > /dev/null"
+        )
     }
 
     pub fn finish(&self, run: Run) -> String {
@@ -608,14 +695,9 @@ impl<'a> Agent<'a> {
         let input = self.pre(&id, "Bash", input).unwrap();
         let path = self.p.home.join(format!("{task}.output"));
         let file = std::fs::File::create(&path).unwrap();
-        let child = self
-            .claude("setsid")
-            .args(["bash", "-c", &self.line(&input)])
-            .stdin(Stdio::null())
-            .stdout(file.try_clone().unwrap())
-            .stderr(file)
-            .spawn()
-            .unwrap();
+        let mut shell = self.shell(&input);
+        shell.stdin(Stdio::null()).stdout(file.try_clone().unwrap()).stderr(file);
+        let child = shell.spawn().unwrap();
         self.hook(
             "PostToolUse",
             json!({
@@ -628,12 +710,26 @@ impl<'a> Agent<'a> {
         Background { child }
     }
 
-    /// As Claude Code starts a program.
-    fn claude(&self, program: &str) -> Command {
+    /// As Claude Code starts a program, for an `agent` or for the `harness` itself.
+    pub fn claude(&self, program: &str, who: &str) -> Command {
         let mut c = self.command(program);
         c.env("CLAUDE_PROJECT_DIR", &self.p.root);
         c.env("CLAUDE_PID", std::process::id().to_string());
+        c.env("AI_AGENT", format!("claude-code_2-1-347_{who}"));
         c
+    }
+
+    /// Each in a session of its own.
+    fn shell(&self, input: &Value) -> Command {
+        let mut shell = self.claude("bash", "agent");
+        shell.args(["-c", &self.line(input)]);
+        // SAFETY: one system call. macOS has no program for it.
+        unsafe {
+            std::os::unix::process::CommandExt::pre_exec(&mut shell, || {
+                Ok(rustix::process::setsid().map(drop)?)
+            });
+        }
+        shell
     }
 
     /// Output and notes.

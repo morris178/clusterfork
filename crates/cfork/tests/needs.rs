@@ -27,11 +27,11 @@ fn a_check_has_what_others_finished_and_it_uses() {
     one.write("src/broken.py", "def broken(:\n");
     two.edit("src/cart.py", "import sys\n", "import sys\nfrom price import total\n");
     two.edit("src/cart.py", "len(items)", "total(items)");
-    let check = "cfork check --mine -- 'ls src && cd src && python3 -c \"import cart; print(cart.count([]) + 40)\"'";
+    let check = "cfork check --mine -- 'ls src && cd src && python3 -c \"import cart; print(cart.count([]) + 40, 0)\"'";
     // It is not finished, so it may be anything.
     let said = two.bash(check);
     assert!(said.contains("without what it uses and others are still working on: src/price.py of build-shop-page/helper (`total`)"), "{said}");
-    assert!(!said.contains("43"), "{said}");
+    assert!(!said.contains("43 0"), "{said}");
     end(&one);
     let said = two.bash(check);
     assert!(
@@ -39,7 +39,7 @@ fn a_check_has_what_others_finished_and_it_uses() {
         "{said}"
     );
     // What that uses in turn, as it is now, and nothing else.
-    assert!(said.contains("src/rates.py of") && said.contains("43"), "{said}");
+    assert!(said.contains("src/rates.py of") && said.contains("43 0"), "{said}");
     assert!(!said.contains("broken.py"), "{said}");
     // A commit has only what is its own, and says what it lacks if it is made nevertheless.
     let said = two.bash("cfork land -m Cart --lacking");

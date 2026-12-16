@@ -11,5 +11,5 @@ mod text;
 mod weave;
 
 pub use audit::AuditIssue;
-pub use engine::{Clash, Engine, Error, Status, Why, Written, valid_path};
+pub use engine::{Clash, Engine, Error, Reader, Status, Why, Written, valid_path};
 pub use event::*;

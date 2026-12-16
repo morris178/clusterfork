@@ -5,15 +5,18 @@ use crate::agents::{Agent, Item};
 use crate::builds::{self, Kept};
 use crate::commands::{Reply, say};
 use crate::core::{Core, UNATTRIBUTED};
+use crate::daemon::Response;
 use crate::git_out::{FileNow, commit_tree, export, land_files, sync_index, write_tree};
+use crate::hidden::hidden_by;
+use crate::lacking::{options, some};
 use crate::model::{is_below, lead_of};
-use crate::needs::{Needs, Works, told};
+use crate::needs::{Lack, Need, Needs, Works, told};
 use crate::notes::ranges;
 use crate::repo::Repo;
 use crate::store::Entry;
 use crate::util::{self, plural};
 use anyhow::{Context, Result, bail, ensure};
-use cfork_core::{At, Id, Target};
+use cfork_core::{At, Id, Target, View};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -49,6 +52,9 @@ pub struct Waiting {
     /// Told that the other one is gone without having landed.
     #[serde(default)]
     warned: bool,
+    /// Told that the other one was taken out of the folder, where nothing of it can land.
+    #[serde(default)]
+    hidden: bool,
     /// The process that tests and commits it.
     #[serde(default)]
     pid: Option<u32>,
@@ -76,10 +82,10 @@ struct Plan {
     at: At,
     files: Vec<FileNow>,
     along: Vec<Along>,
-    /// What it needs by name and does not have.
+    /// What it uses of others and does not have, in their version.
     uses: Works,
-    /// Of that, what is not there at all without the others.
-    must: Works,
+    /// What the commit would be broken without, or is likely to be.
+    lack: Lack,
     /// To be committed without that.
     lacking: bool,
     left: Vec<String>,
@@ -134,8 +140,7 @@ impl Core {
             (w.branch.clone(), group, own)
         } else {
             let branch = self.branch_named(named, me)?;
-            let mut group = self.group_named(named, me, args)?;
-            group.retain(|b| *b == branch || !self.model.is_hidden(b));
+            let group = self.group_named(named, me, args)?;
             let mut own: BTreeSet<Id> = group.iter().flat_map(|b| self.model.unlanded(b)).collect();
             for what in args["with"].as_array().into_iter().flatten().filter_map(Value::as_str) {
                 own.extend(self.claimed(what, &branch)?);
@@ -144,7 +149,9 @@ impl Core {
         };
         group.insert(branch.clone());
         if self.model.is_hidden(&branch) {
-            bail!("{branch} is hidden; `cfork unhide {branch}` first");
+            let group = if args["group"] == true { " --with-subagents" } else { "" };
+            let again = format!("cfork land {branch}{group}{}", options(args));
+            bail!("not landed: {}", self.refuse_hidden(&branch, &again, me));
         }
         let below = |b: &&String| {
             !all && is_below(b, &branch) && !group.contains(*b) && {
@@ -154,7 +161,7 @@ impl Core {
         };
         let below: Vec<String> = self.model.branches().filter(below).cloned().collect();
         // What somebody took out of the folder is not to turn up in a commit.
-        let gone = self.hidden_edits();
+        let gone = self.model.away();
         let hidden = self.files_of(own.intersection(&gone), None);
         let own: BTreeSet<Id> = own.difference(&gone).copied().collect();
         let own: BTreeSet<Id> = own.difference(&self.passing(&own)).copied().collect();
@@ -226,20 +233,22 @@ impl Core {
             stops.push(format!("{branch} has unsettled clashes:\n{}", blocking.join("\n")));
         }
         let files = land_files(&self.model, &self.repo, &self.model.landed_at(), &at)?;
-        let needs = if all { Needs::default() } else { self.needs(set.clone(), &branch) };
+        let project = self.project(&at);
+        let (needs, lack) = self.lack_of(&project, &set, &at, &branch);
         let mut uses = needs.with;
         for (whose, names) in needs.lacks {
             uses.entry(whose).or_default().extend(names);
         }
-        let must = needs.must;
+        let mut must = lack.clone();
+        must.retain(|need, _| need.sure);
         if !must.is_empty() && args["lacking"] != true {
             // A process of ours asks for what waited, and not whoever it is for.
             let me = waited.map_or(me, |w| &w.by);
-            let lack = self.lack(&branch, &group, &must, me);
+            let owners = self.owners(&project, &branch, all, &group, &must, me);
             // What is to wait for others may lack theirs until then, if that can come at all.
             let after = args["after"].as_str().map(|a| self.branch_named(a, me)).transpose()?;
-            if after.is_none_or(|a| lack.is_in_vain(&a)) {
-                stops.push(self.refuse_lacking(&branch, &must, &lack, args, me));
+            if after.is_none_or(|a| owners.is_in_vain(&a)) {
+                stops.push(self.refuse_lacking(&branch, all, &must, &owners, args, me));
             }
         }
         let along = if all { vec![] } else { self.along(&group, &own, &set, &at) };
@@ -253,7 +262,7 @@ impl Core {
             files,
             along,
             uses,
-            must,
+            lack,
             lacking: args["lacking"] == true,
             left,
             hidden,
@@ -288,21 +297,6 @@ impl Core {
             format!("{name}: {}{more}", files.join(", "))
         };
         files.into_iter().map(line).collect()
-    }
-
-    /// Uncommitted edits that the folder does not show: hidden ones and what builds on them.
-    fn hidden_edits(&self) -> BTreeSet<Id> {
-        let mut out = BTreeSet::new();
-        for target in self.hidden_targets() {
-            match target {
-                Target::Edit(e) => out.extend([e]),
-                Target::Branch(b) => out.extend(self.model.unlanded(&b)),
-            }
-        }
-        out.retain(|e| !self.model.landed.contains(e));
-        let on: Vec<Id> = out.iter().flat_map(|&e| self.model.built_on(e)).collect();
-        out.extend(on);
-        out
     }
 
     /// Which lines of others a landing takes with it, per branch and file.
@@ -414,12 +408,7 @@ impl Core {
                 plan.branch, plan.along[0].path
             ));
         }
-        let mut uses = plan.uses.clone();
-        if !plan.lacking {
-            // That is what stops it, and said there.
-            uses.retain(|whose, _| !plan.must.contains_key(whose));
-        }
-        out.push_str(&not_there(&told(&uses)));
+        out.push_str(&self.not_there(plan, me));
         if plan.all {
             let hidden: Vec<&str> = self
                 .model
@@ -447,6 +436,40 @@ impl Core {
         out.push_str(&not_below(&plan.branch, &plan.below));
         for stop in &plan.stops {
             out.push_str(&format!("\nAs it is, it would not land. {stop}"));
+        }
+        out
+    }
+
+    /// What a commit uses and does not have, although it is made. What stops it is said there.
+    fn not_there(&self, plan: &Plan, me: &str) -> String {
+        let key = |need: &Need| (need.author.clone(), need.path.clone());
+        let mut uses = plan.uses.clone();
+        for need in plan.lack.keys() {
+            uses.remove(&key(need));
+        }
+        let part = |of: &dyn Fn(&Need) -> bool| {
+            let mut lack = plan.lack.clone();
+            lack.retain(|need, _| of(need));
+            some(&self.told_lack(&lack, me), 6, ", ", " ")
+        };
+        let mut there: Vec<String> = Vec::new();
+        if plan.lacking {
+            there.push(part(&|n| n.sure && n.hidden.is_empty()));
+        }
+        there.push(told(&uses));
+        there.retain(|t| !t.is_empty());
+        let there = there.join(", ");
+        let hidden = part(&|n| plan.lacking && n.sure && !n.hidden.is_empty());
+        let maybe = part(&|n| !n.sure);
+        let mut out = String::new();
+        for (what, start) in [
+            (there, "Not in it, though it uses that, as it is not committed yet"),
+            (hidden, "Not in it, though it uses that, as it is hidden"),
+            (maybe, "Perhaps it needs this too, which is not in it"),
+        ] {
+            if !what.is_empty() {
+                out.push_str(&format!("\n{start}: {what}"));
+            }
         }
         out
     }
@@ -536,10 +559,39 @@ impl Core {
 
     // ---- landing ----
 
+    /// Files that have changed and are not in the log yet: somebody is still writing them, or a
+    /// Git command has its hands on the folder.
+    fn unread(&self) -> BTreeSet<String> {
+        self.tree.busy.union(&self.later).cloned().collect()
+    }
+
+    /// Those of them that can soon be read. A program may have its log open for days.
+    fn unread_yet(&self, unread: &BTreeSet<String>) -> Vec<String> {
+        let is_new = |p: &&String| {
+            let time = std::fs::metadata(self.repo.root.join(p)).and_then(|m| m.modified());
+            self.later.contains(*p)
+                || time.is_ok_and(|t| t.elapsed().unwrap_or_default().as_secs() < 5)
+        };
+        unread.iter().filter(is_new).cloned().collect()
+    }
+
     pub fn land_prepare(&mut self, args: &Value, me: &str) -> Result<Reply> {
-        let plan = self.plan_landing(args, me)?;
+        let unread = self.unread();
+        if args["patient"] == true && !self.unread_yet(&unread).is_empty() {
+            return Ok(Reply { text: String::new(), data: json!({ "wait": true }) });
+        }
+        let mut plan = self.plan_landing(args, me)?;
+        let soon = self.unread_yet(&unread);
+        if plan.all && !soon.is_empty() && args["unfinished"] != true {
+            plan.stops.push(format!(
+                "not landed: these files are just being written, or a Git command is running, and \
+                 what is new in them would be left out:\n  {}\nTry again in a moment. Without \
+                 that: add `--unfinished`.",
+                some_lines(&soon)
+            ));
+        }
         if args["dry"] == true {
-            return say(self.describe_plan(&plan, me));
+            return say(format!("{}{}", self.describe_plan(&plan, me), being_written(&unread)));
         }
         if let Some(stop) = plan.stops.first() {
             bail!("{stop}");
@@ -581,13 +633,13 @@ impl Core {
         }
         let paths: Vec<&String> = files.iter().map(|f| &f.0).collect();
         Ok(Reply {
-            text: String::new(),
+            text: being_written(&unread),
             data: json!({
                 "branch": branch, "commit": commit, "parent": self.model.head, "edits": set,
                 "files": paths, "with": with, "along": plan.along, "left": plan.left, "hidden": plan.hidden, "asked": plan.asked,
                 "group": group, "below": plan.below,
                 "waited": args["waited"], "untested": args["untested"],
-                "uses": told(&plan.uses), "view": self.view_told(&plan.at),
+                "uses": self.not_there(&plan, me), "view": self.view_told(&plan.at),
             }),
         })
     }
@@ -602,6 +654,10 @@ impl Core {
         let along: Vec<Along> = serde_json::from_value(args["along"].clone())?;
         if self.repo.head()?.as_deref() != parent {
             bail!("{MOVED}; run it again");
+        }
+        // A test can take long, and whoever took it out of the folder meant it.
+        if !self.model.away().is_disjoint(&edits) {
+            bail!("{HIDDEN}; run it again");
         }
         let reason = format!("cfork land {branch}");
         let old = parent.unwrap_or("0000000000000000000000000000000000000000");
@@ -668,7 +724,7 @@ impl Core {
             };
             out.push_str(&format!(", {what} {}", with.join(", ")));
         }
-        out.push_str(&not_there(args["uses"].as_str().unwrap_or_default()));
+        out.push_str(args["uses"].as_str().unwrap_or_default());
         let left: Vec<String> = serde_json::from_value(args["left"].clone()).unwrap_or_default();
         if !left.is_empty() {
             out.push_str(&format!(
@@ -743,6 +799,10 @@ impl Core {
             bail!("{after} cannot wait for itself");
         }
         let theirs = self.model.unlanded(&after);
+        if !theirs.is_empty() && self.model.is_hidden(&after) {
+            let again = format!("cfork land {} --after {after}{}", plan.branch, options(args));
+            bail!("nothing to wait for: {}", self.refuse_hidden(&after, &again, me));
+        }
         if theirs.is_empty() {
             return Ok(Reply {
                 text: format!("{after} has nothing uncommitted, so there is nothing to wait for."),
@@ -757,9 +817,9 @@ impl Core {
             );
         }
         // What will still be missing then, as far as one can tell now.
-        let mut rest = plan.must.clone();
-        rest.retain(|(author, _), _| self.branch_behind(author).as_ref() != Some(&after));
-        let rest = match told(&rest) {
+        let mut rest = plan.lack.clone();
+        rest.retain(|n, _| n.sure && self.branch_behind(&n.author).as_ref() != Some(&after));
+        let rest = match some(&self.told_lack(&rest, me), 6, ", ", " ") {
             text if text.is_empty() || plan.lacking => String::new(),
             text => format!(
                 " It also uses {text}. If that is not committed by then either, yours is not \
@@ -780,6 +840,7 @@ impl Core {
             path: text("path"),
             landed: false,
             warned: false,
+            hidden: false,
             pid: None,
         };
         let test = wait.test.as_ref().map(|t| format!(", if `{t}` passes on it"));
@@ -903,6 +964,7 @@ impl Core {
                     .any(|&e| self.model.edit(e).is_some_and(|(e, _)| e.by.branch == w.after))
         });
         let Some(i) = ready else {
+            self.warn_of_the_hidden();
             self.warn_of_the_gone();
             return None;
         };
@@ -927,6 +989,35 @@ impl Core {
         }
     }
 
+    /// Whoever waits for work that was taken out of the folder hears it, each time that happens.
+    fn warn_of_the_hidden(&mut self) {
+        let is = |w: &Waiting| self.model.is_hidden(&w.after) || self.model.is_hidden(&w.branch);
+        let changed: Vec<Waiting> =
+            self.waiting.iter().filter(|w| w.hidden != is(w)).cloned().collect();
+        for w in &changed {
+            if let Some(of) = self.waiting.iter_mut().find(|x| x.branch == w.branch) {
+                of.hidden = !w.hidden;
+            }
+        }
+        if !changed.is_empty() {
+            self.save_waiting();
+        }
+        for w in changed.iter().filter(|w| !w.hidden) {
+            let hidden = if self.model.is_hidden(&w.after) { &w.after } else { &w.branch };
+            let target = BTreeSet::from([Target::Branch(hidden.clone())]);
+            let text = format!(
+                "{0} waits to land after {1}, but {hidden} is no longer in the folder{2}, and only \
+                 what is there can land. Once it is back, {0} goes on waiting. {3}\nNot to wait any \
+                 longer: `cfork land {0} --cancel`.",
+                w.branch,
+                w.after,
+                hidden_by(&self.hides(), &target, &w.by),
+                self.way_back(&target, &w.by)
+            );
+            self.tell_asker(w, &text, true);
+        }
+    }
+
     /// An agent whose session is over will not land any more. Said once; it may come back.
     fn warn_of_the_gone(&mut self) {
         let gone = |w: &&Waiting| !w.warned && self.is_gone(&w.after, &w.by);
@@ -940,7 +1031,10 @@ impl Core {
         self.save_waiting();
         for w in told {
             let set = self.model.land_set_of(w.edits.clone());
-            let now = if w.lacking || self.needs(set, &w.branch).must.is_empty() {
+            let at = At::set(self.model.landed.iter().chain(&set).copied(), self.model.pos());
+            let whole =
+                || !self.lack_of(&self.project(&at), &set, &at, &w.branch).1.keys().any(|n| n.sure);
+            let now = if w.lacking || whole() {
                 format!("`cfork land {}` commits yours now, with what it builds on.", w.branch)
             } else {
                 format!(
@@ -1050,6 +1144,11 @@ impl Core {
             let mut own: BTreeSet<Id> = group.iter().flat_map(|b| self.model.unlanded(b)).collect();
             // What may be its own belongs there too, or its work has holes.
             own.extend(self.unclear_near(&branch));
+            // What was taken out of the folder no commit of it would have either.
+            if !self.model.is_hidden(&branch) {
+                let away = self.model.away();
+                own.retain(|e| !away.contains(e));
+            }
             for what in args["with"].as_array().into_iter().flatten().filter_map(Value::as_str) {
                 own.extend(self.work_named(what, me)?);
             }
@@ -1076,22 +1175,44 @@ impl Core {
         Ok(work)
     }
 
+    /// The uncommitted edits that a view has.
+    fn open_in(&self, at: &At) -> BTreeSet<Id> {
+        let open = |e: &Id| !self.model.landed.contains(e);
+        if let View::Set(all) = &at.view {
+            return all.iter().copied().filter(open).collect();
+        }
+        let away = self.model.away();
+        let all = self.model.branches().flat_map(|b| self.model.unlanded(b));
+        all.filter(|e| !away.contains(e)).collect()
+    }
+
     /// A real directory with one view, to run something in.
     pub fn check_prepare(&mut self, args: &Value, me: &str) -> Result<Reply> {
+        let unread = self.unread();
+        if args["patient"] == true && !self.unread_yet(&unread).is_empty() {
+            return Ok(Reply { text: String::new(), data: json!({ "wait": true }) });
+        }
         let (at, needs) = self.view_to_check(args, me)?;
         let files = land_files(&self.model, &self.repo, &self.model.landed_at(), &at)?;
         let tree = write_tree(&self.repo, self.model.head.as_deref(), &files)?;
         export(&self.repo, &tree, &self.copy_given(args)?)?;
         let mut data = self.view_told(&at);
         data["view"] = self.name_to_check(args, me)?.into();
-        let mut text = String::new();
+        let mut text = being_written(&unread);
         let with: Vec<&str> =
             args["with"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
         if !with.is_empty() {
             text.push_str(&format!("\n  with what you asked for: {}", with.join(", ")));
         }
+        let mut lack = needs.lack;
+        self.needs_hidden(&self.open_in(&at), &at, &mut lack);
         if !needs.with.is_empty() {
             text.push_str(&format!("\n  with what it uses: {}", told(&needs.with)));
+        }
+        lack.retain(|need, _| need.sure && !need.hidden.is_empty());
+        if !lack.is_empty() {
+            let hidden = some(&self.told_lack(&lack, me), 6, ", ", " ");
+            text.push_str(&format!("\n  without what it uses and is hidden: {hidden}"));
         }
         if !needs.lacks.is_empty() {
             let theirs = told(&needs.lacks);
@@ -1100,6 +1221,38 @@ impl Core {
             ));
         }
         Ok(Reply { text, data })
+    }
+}
+
+/// What a view lacks because nobody could read it yet.
+fn being_written(unread: &BTreeSet<String>) -> String {
+    if unread.is_empty() {
+        return String::new();
+    }
+    let all: Vec<&str> = unread.iter().take(6).map(String::as_str).collect();
+    let more = match unread.len() - all.len() {
+        0 => String::new(),
+        n => format!(" and {n} more"),
+    };
+    format!(
+        "\n  without what is new in files that are just being written, or that a Git command has: \
+         {}{more}",
+        all.join(", ")
+    )
+}
+
+/// Asks for a view of what is there now. Who has just written a file wants it to be in there, so
+/// this waits for it a little.
+pub fn prepare(repo: &Repo, name: &str, args: &Value) -> Result<Response> {
+    let until = Instant::now() + Duration::from_secs(3);
+    let mut args = args.clone();
+    loop {
+        args["patient"] = (Instant::now() < until).into();
+        let reply = crate::client::ask(repo, name, args.clone())?;
+        if reply.data["wait"] != true {
+            return Ok(reply);
+        }
+        std::thread::sleep(Duration::from_millis(50));
     }
 }
 
@@ -1126,16 +1279,11 @@ fn not_below(branch: &str, below: &[String]) -> String {
     )
 }
 
-/// What a commit uses and does not have, although it is made.
-pub fn not_there(uses: &str) -> String {
-    if uses.is_empty() {
-        return String::new();
-    }
-    format!("\nNot in it, though it uses that, as it is not committed yet: {uses}")
-}
-
 /// Somebody else committed between the preparation of a landing and its end.
 pub const MOVED: &str = "HEAD moved in the meantime";
+
+/// Somebody took a part of it out of the folder between the two.
+pub const HIDDEN: &str = "something in it was hidden in the meantime";
 
 fn some_lines(all: &[String]) -> String {
     let more = match all.len().saturating_sub(12) {

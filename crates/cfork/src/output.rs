@@ -1,103 +1,106 @@
-//! Runs a command and reads along in what it writes. In a terminal the command must not notice,
-//! so there it writes to a second terminal, from which everything is copied to the real one. Its
-//! input is still the real terminal, and it stays in the session and the process group that it
-//! would be in, so keys, Ctrl-C, Ctrl-Z and `fg` need nothing done here.
+//! Runs a command and reads along in what it writes. Where it would write to a pipe or a file, it
+//! writes to a pipe to here. In a terminal the command must not notice, so there it gets one of
+//! its own, see `terminal`, and everything is copied to the real one.
 
 use crate::dev::clean;
+use crate::keeper::{Event, Keeper};
+use crate::terminal;
+use crate::terminal::{Signals, Terminal, is_same_terminal, poll, settings, translates, write};
 use anyhow::Result;
-use rustix::process::{Signal, getpgid, getpgrp, getppid, kill_process_group};
-use rustix::termios::{Winsize, tcgetpgrp, tcgetwinsize, tcsetwinsize};
 use std::collections::VecDeque;
 use std::fs::File;
-use std::io::{self, ErrorKind, IsTerminal, Read, Write};
-use std::mem::MaybeUninit;
+use std::io::{self, ErrorKind, IsTerminal, Read};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use std::process::{Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// How many lines are kept, and how long one may be.
 const LINES: usize = 10_000;
 const LENGTH: usize = 4000;
-/// How often sizes and settings of terminals are compared.
-const TICK: Duration = Duration::from_millis(50);
+/// How much is written at once, and how much is kept before lines are made of it.
+const PIECE: usize = 1 << 16;
+const RAW: usize = 1 << 22;
+/// How long to read along after the command has ended, if something that it started still has the
+/// output open, such as the `tee` in `cargo test > >(tee log)`: until it says nothing for so long,
+/// and in all.
+const QUIET: Duration = Duration::from_millis(100);
+const REST: Duration = Duration::from_secs(1);
+/// A command that writes line by line without a pause would wake this process for each one. After
+/// so many in a row, each sooner than that after the one before, they are left to gather for as
+/// long.
+const MANY: u32 = 16;
+const GATHER: Duration = Duration::from_micros(200);
+/// And when that is over, see `Terminal::flood`.
+const PAUSE: Duration = Duration::from_millis(1);
 
 /// Runs a command with this process's input and output. Also returns the last lines it wrote,
 /// without colours, the oldest first. What overwrites a line of a progress bar is a line, too. If
 /// there is no terminal to be had, the command writes to the real one itself, and there are none.
-/// So does a shell that somebody types in: it needs the real one to have jobs.
+/// Nor is a shell that somebody types in read along: what is in there is no output of a check.
 pub fn run(command: &mut Command) -> Result<(ExitStatus, Vec<String>)> {
     if io::stdin().is_terminal() && io::stderr().is_terminal() && is_shell(command) {
         return Ok((command.status()?, vec![]));
     }
-    let same = match (rustix::fs::fstat(io::stdout()), rustix::fs::fstat(io::stderr())) {
+    let Ok((ways, terminal)) = ways(command) else {
+        command.stdin(Stdio::inherit()).stdout(Stdio::inherit()).stderr(Stdio::inherit());
+        return Ok((command.status()?, vec![]));
+    };
+    Along::start(command, ways, terminal)?.run()
+}
+
+/// Gives the command its input and output.
+fn ways(command: &mut Command) -> io::Result<(Vec<Way>, Option<Terminal>)> {
+    let (stdin, stdout, stderr) = (io::stdin(), io::stdout(), io::stderr());
+    // The one that keys come from, if there are two.
+    let is_own = |fd: &BorrowedFd| rustix::termios::tcgetpgrp(fd).is_ok();
+    let outputs = [stdout.as_fd(), stderr.as_fd()];
+    let screens = || outputs.into_iter().filter(|fd| fd.is_terminal());
+    let real = screens().find(is_own).or_else(|| screens().next());
+    let (mut ways, mut terminal, mut end) = (vec![], None, None);
+    if let Some(real) = real {
+        let (t, from) = Terminal::new(real)?;
+        ways.push(Way::new(from, real, true)?);
+        end = Some(t.end().try_clone()?);
+        if stdin.is_terminal() && is_same_terminal(stdin.as_fd(), real) {
+            command.stdin(t.end().try_clone()?);
+        }
+        // For the pinentry of GnuPG, which it starts in another session.
+        let name = rustix::termios::ttyname(real, vec![]).ok();
+        let gpg = std::env::var("GPG_TTY").ok();
+        if gpg.is_some() && gpg.as_deref() == name.as_ref().and_then(|n| n.to_str().ok()) {
+            command.env("GPG_TTY", &t.path);
+        }
+        terminal = Some(t);
+    }
+    let is_real =
+        |fd: BorrowedFd| real.is_some_and(|r| is_same_terminal(fd, r)) && fd.is_terminal();
+    let same = match (rustix::fs::fstat(outputs[0]), rustix::fs::fstat(outputs[1])) {
         (Ok(a), Ok(b)) => (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino),
         _ => false,
     };
-    // In one, so that both stay in order.
-    let ways = || -> io::Result<_> {
-        let (out, end) = Way::to(io::stdout().as_fd())?;
-        Ok(if same {
-            let twin = end.try_clone()?;
-            (vec![out], end, twin)
+    let mut last: Option<OwnedFd> = None;
+    let mut ends = vec![];
+    for to in outputs {
+        ends.push(if let Some(end) = end.as_ref().filter(|_| is_real(to)) {
+            end.try_clone()?
+        } else if let Some(last) = last.as_ref().filter(|_| same) {
+            // In one, so that both stay in order.
+            last.try_clone()?
+        } else if to.is_terminal() {
+            let (from, end, _) = terminal::open()?;
+            terminal::apply(&end, &settings(&to)?)?;
+            rustix::termios::tcsetwinsize(&end, rustix::termios::tcgetwinsize(to)?)?;
+            ways.push(Way::new(from, to, false)?);
+            end
         } else {
-            let (err, other) = Way::to(io::stderr().as_fd())?;
-            (vec![out, err], end, other)
-        })
-    };
-    let Ok((ways, out, err)) = ways() else { return Ok((command.status()?, vec![])) };
-    let terminals: Vec<_> = ways.iter().filter_map(|w| w.terminal.clone()).collect();
-    size_at_once(&terminals);
-    let signals = (!terminals.is_empty()).then(Signals::catch);
-    let mut child = command.stdout(out).stderr(err).spawn()?;
-    // Or its ends stay open here.
-    command.stdout(Stdio::null()).stderr(Stdio::null());
-
-    let seen = Arc::new(Seen::default());
-    let copy = |way: Way| {
-        let seen = seen.clone();
-        std::thread::spawn(move || way.copy(&seen))
-    };
-    let copies: Vec<_> = ways.into_iter().map(copy).collect();
-    let ended = Arc::new(AtomicBool::new(false));
-    let watch = signals.is_some().then(|| {
-        let (terminals, seen, ended) = (terminals.clone(), seen.clone(), ended.clone());
-        std::thread::spawn(move || watch(&terminals, &seen, &ended))
-    });
-    let status = child.wait()?;
-    size_at_once(&[]);
-    for t in &terminals {
-        t.close();
+            let (from, end) = io::pipe()?;
+            ways.push(Way::new(OwnedFd::from(from).into(), to, false)?);
+            end.into()
+        });
+        last = Some(ends[ends.len() - 1].try_clone()?);
     }
-    // Something it left running may keep them open for ever.
-    let (end, mut last) = (Instant::now() + Duration::from_secs(5), (0, Instant::now()));
-    while !copies.iter().all(|c| c.is_finished()) && Instant::now() < end {
-        let now = seen.bytes.load(Relaxed);
-        if now != last.0 {
-            last = (now, Instant::now());
-        } else if last.1.elapsed() > Duration::from_millis(300) {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    ended.store(true, Relaxed);
-    if let Some(watch) = watch {
-        watch.thread().unpark();
-        let _ = watch.join();
-    }
-    for t in &terminals {
-        t.restore();
-    }
-    drop(signals);
-    // Ctrl-C ends this process as well, only not before the command has cleaned up.
-    for signal in [libc::SIGINT, libc::SIGQUIT, libc::SIGTERM, libc::SIGTSTP] {
-        if caught(signal) {
-            raise(signal);
-        }
-    }
-    let lines = std::mem::take(&mut *seen.lines.lock().expect("no panic"));
-    Ok((status, lines.iter().flat_map(|l| on_screen(l)).collect()))
+    command.stderr(ends.pop().expect("two")).stdout(ends.pop().expect("two"));
+    Ok((ways, terminal))
 }
 
 /// Whether it is only a shell, with nothing for it to do: `bash`, `sh -c "zsh -l"`.
@@ -114,75 +117,368 @@ fn is_shell(command: &Command) -> bool {
 
 // ---- copying ----
 
-#[derive(Default)]
-struct Seen {
-    bytes: AtomicU64,
-    /// As they were written.
-    lines: Mutex<VecDeque<Vec<u8>>>,
+/// From what the command writes to, to where it would have written.
+pub struct Way {
+    from: Option<File>,
+    to: File,
+    /// Whether there is a byte in front of everything that is read, see `Terminal::new`.
+    packets: bool,
+    /// Whether it ends in a terminal.
+    screen: bool,
+    /// Whether it ends at somebody who reads until nobody can write any more, such as an agent's
+    /// tool. That one is not to wait for what the command left running in the background.
+    awaited: bool,
 }
 
-/// From what the command writes to, to where it would have written.
-struct Way {
-    from: File,
-    to: File,
-    terminal: Option<Arc<Terminal>>,
+/// In the byte in front, if the command discards what was typed. The same on Linux and macOS.
+const FLUSHREAD: u8 = 1;
+
+/// What reading gave, besides the text.
+#[derive(Default)]
+struct Got {
+    end: bool,
+    discard: bool,
 }
 
 impl Way {
-    /// Also returns the end for the command.
-    fn to(to: BorrowedFd) -> io::Result<(Way, OwnedFd)> {
-        let real = File::from(to.try_clone_to_owned()?);
-        if !to.is_terminal() {
-            let (from, end) = io::pipe()?;
-            let from = File::from(OwnedFd::from(from));
-            return Ok((Way { from, to: real, terminal: None }, end.into()));
-        }
-        let (from, end) = open()?;
-        let terminal = Terminal::new(real.try_clone()?, from.try_clone()?, end.try_clone()?)?;
-        Ok((Way { from, to: real, terminal: Some(Arc::new(terminal)) }, end))
+    fn new(from: File, to: BorrowedFd, packets: bool) -> io::Result<Way> {
+        use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
+        fcntl_setfl(&from, fcntl_getfl(&from)? | OFlags::NONBLOCK)?;
+        let screen = to.is_terminal();
+        let kind = rustix::fs::FileType::from_raw_mode(rustix::fs::fstat(to)?.st_mode);
+        let awaited = kind.is_fifo() || kind.is_socket();
+        Ok(Way { from: Some(from), to: to.try_clone_to_owned()?.into(), packets, screen, awaited })
     }
 
-    fn copy(mut self, seen: &Seen) {
-        let (mut buf, mut lines) = (vec![0; 1 << 16], Lines::default());
-        loop {
-            let n = match self.from.read(&mut buf) {
-                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                // A terminal that nobody writes to any more is an error in Linux.
-                Ok(0) | Err(_) => break,
-                Ok(n) => n,
-            };
-            // Whoever hides what is typed does so before asking for it.
-            if let Some(t) = &self.terminal {
-                t.keep_up();
-            }
-            // Whoever reads it has gone. Then the command is to notice, as it would have.
-            if !write(&mut self.to, &buf[..n]) {
-                if let Some(t) = &self.terminal {
-                    t.now.lock().expect("no panic").keys = None;
+    pub fn is_open(&self) -> bool {
+        self.from.is_some()
+    }
+
+    pub fn close(&mut self) {
+        self.from = None;
+    }
+
+    pub fn is_awaited(&self) -> bool {
+        self.awaited
+    }
+
+    /// What is open in all of them.
+    pub fn all(ways: &[Way]) -> Vec<RawFd> {
+        let both = |w: &Way| [w.from.as_ref().map(File::as_raw_fd), Some(w.to.as_raw_fd())];
+        ways.iter().flat_map(both).flatten().collect()
+    }
+
+    /// To wait for something to read, and for that nobody is there any more to read it.
+    pub fn both(&self) -> [libc::pollfd; 2] {
+        let from = self.from.as_ref().map_or(-1, File::as_raw_fd);
+        let to = if self.is_open() { self.to.as_raw_fd() } else { -1 };
+        [(from, libc::POLLIN), (to, 0)].map(|(fd, events)| libc::pollfd { fd, events, revents: 0 })
+    }
+
+    /// Adds what there is, as far as it is for one piece.
+    fn read(&mut self, buf: &mut Vec<u8>) -> Got {
+        let mut got = Got::default();
+        let Some(from) = &mut self.from else { return got };
+        // "\r\n" is not cut in two, see `write`.
+        while buf.len() < PIECE || buf.last() == Some(&b'\r') {
+            // The byte in front of a packet takes the place of the last one before it meanwhile.
+            let (len, over) = (buf.len(), usize::from(self.packets && !buf.is_empty()));
+            let last = buf.last().copied();
+            buf.resize(len + PIECE / 4, 0);
+            let n = from.read(&mut buf[len - over..]);
+            let Ok(n @ 1..) = n else {
+                buf.truncate(len);
+                match n {
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                    // A terminal that nobody has any more is an error in Linux.
+                    _ => got.end = true,
                 }
-                return;
+                break;
+            };
+            let Some(start) = self.packets.then(|| buf[len - over]) else {
+                buf.truncate(len + n);
+                continue;
+            };
+            if over == 1 {
+                buf[len - 1] = last.expect("not empty");
+            } else if start == 0 {
+                buf.copy_within(1..n, 0);
             }
-            seen.bytes.fetch_add(n as u64, Relaxed);
-            lines.add(&buf[..n], &mut seen.lines.lock().expect("no panic"));
+            buf.truncate(if start == 0 { len + n - 1 } else { len });
+            got.discard |= start & FLUSHREAD != 0;
         }
-        lines.end(&mut seen.lines.lock().expect("no panic"));
+        got
+    }
+
+    fn write(&mut self, bytes: &mut Vec<u8>) -> bool {
+        // Both terminals would make "\r\n" of "\n".
+        if self.screen && settings(&self.to).is_ok_and(|set| translates(&set)) {
+            once(bytes);
+        }
+        write(&mut self.to, bytes)
+    }
+
+    /// Returns whether it goes on.
+    pub fn copy(&mut self, buf: &mut Vec<u8>) -> bool {
+        buf.clear();
+        let got = self.read(buf);
+        self.write(buf) && !got.end
     }
 }
 
-fn write(to: &mut File, mut bytes: &[u8]) -> bool {
-    while !bytes.is_empty() {
-        match to.write(bytes) {
-            Ok(0) => return false,
-            Ok(n) => bytes = &bytes[n..],
-            Err(e) if e.kind() == ErrorKind::Interrupted => {}
-            // Set by the command for its input, which is the same open terminal.
-            Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(1));
-            }
-            Err(_) => return false,
+/// Makes "\n" of every "\r\n".
+fn once(bytes: &mut Vec<u8>) {
+    let (mut to, mut from, mut at) = (0, 0, 0);
+    while let Some(n) = memchr::memchr(b'\n', &bytes[at..]) {
+        let end = at + n;
+        at = end + 1;
+        if end > from && bytes[end - 1] == b'\r' {
+            bytes.copy_within(from..end - 1, to);
+            to += end - 1 - from;
+            from = end;
         }
     }
-    true
+    if from > 0 {
+        let rest = bytes.len() - from;
+        bytes.copy_within(from.., to);
+        bytes.truncate(to + rest);
+    }
+}
+
+struct Along {
+    ways: Vec<Way>,
+    terminal: Option<Terminal>,
+    keeper: Keeper,
+    /// Only if there is a terminal. Otherwise they end this process, as ever.
+    signals: Option<Signals>,
+    seen: Seen,
+    buf: Vec<u8>,
+    last: Instant,
+    in_a_row: u32,
+}
+
+impl Along {
+    fn start(
+        command: &mut Command,
+        mut ways: Vec<Way>,
+        terminal: Option<Terminal>,
+    ) -> Result<Along> {
+        let keeper = match &terminal {
+            Some(t) => {
+                Keeper::start(command, &mut ways, t.real(), t.end(), t.shared(), t.is_front())?
+            }
+            None => Keeper::thread(command.spawn()?)?,
+        };
+        // Or its ends stay open here.
+        command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        let signals = terminal.as_ref().map(|t| Signals::catch(t, keeper.command));
+        let seen =
+            Seen { open: ways.iter().map(|_| Lines::default()).collect(), ..Seen::default() };
+        Ok(Along {
+            ways,
+            terminal,
+            keeper,
+            signals,
+            seen,
+            buf: vec![],
+            last: Instant::now(),
+            in_a_row: 0,
+        })
+    }
+
+    fn run(mut self) -> Result<(ExitStatus, Vec<String>)> {
+        let status = loop {
+            let patience = self.terminal.as_ref().map(Terminal::patience);
+            if self.copy(patience) {
+                match self.keeper.event()? {
+                    Event::Ended(status) => break status,
+                    Event::Stopped(signal) => self.stop(signal),
+                }
+            }
+            if let Some(t) = &mut self.terminal {
+                if t.front_changed() || terminal::caught(libc::SIGCONT) {
+                    t.take_again();
+                    self.keeper.set_front(t.is_front());
+                }
+                t.keep_up();
+                if t.wants_keys() {
+                    self.copy_ready(Some(Duration::ZERO));
+                    self.terminal.as_mut().expect("it is there").pass_keys();
+                }
+            }
+        };
+        // All that it wrote can be read now.
+        while self.copy_ready(Some(Duration::ZERO)) {}
+        if let Some(t) = &mut self.terminal {
+            t.close();
+        }
+        let end = Instant::now() + REST;
+        while self.ways.iter().any(Way::is_open) && Instant::now() < end {
+            if !self.copy_ready(Some(QUIET)) {
+                break;
+            }
+        }
+        self.keeper.leave(&mut self.ways);
+        drop(self.signals);
+        // Whoever stops a check doesn't want to go on with what comes after it, whatever the
+        // command made of that.
+        for signal in [libc::SIGINT, libc::SIGQUIT, libc::SIGTERM] {
+            if self.terminal.is_some() && terminal::caught(signal) {
+                terminal::raise(signal);
+            }
+        }
+        Ok((status, self.seen.lines()))
+    }
+
+    /// Waits for something to copy and copies it. Returns whether there is news of the command.
+    fn copy(&mut self, time: Option<Duration>) -> bool {
+        let keys = self.terminal.as_ref().and_then(Terminal::keys);
+        self.wait([Some(self.keeper.as_raw_fd()), keys], time).1
+    }
+
+    fn copy_ready(&mut self, time: Option<Duration>) -> bool {
+        self.wait([None, None], time).0
+    }
+
+    /// Returns whether something was copied, and whether there is something in the first of the
+    /// others.
+    fn wait(&mut self, others: [Option<RawFd>; 2], time: Option<Duration>) -> (bool, bool) {
+        let wait = |fd: RawFd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+        let mut fds = others.map(|fd| wait(fd.unwrap_or(-1))).to_vec();
+        fds.extend(self.ways.iter().map(|w| w.both()[0]));
+        match self.terminal.as_mut().filter(|t| t.is_flooded()) {
+            Some(_) if poll(&mut fds, Some(PAUSE)) => {}
+            Some(t) => {
+                t.flood(false);
+                poll(&mut fds, time);
+            }
+            None => _ = poll(&mut fds, time),
+        }
+        if fds[2..].iter().any(|f| f.revents != 0) {
+            self.in_a_row = if self.last.elapsed() < GATHER { self.in_a_row + 1 } else { 0 };
+            if self.in_a_row >= MANY {
+                std::thread::sleep(GATHER);
+            }
+        }
+        let mut copied = false;
+        for (n, ready) in fds[2..].iter().enumerate() {
+            if ready.revents != 0 {
+                copied = true;
+                self.copy_way(n);
+                self.last = Instant::now();
+            }
+        }
+        (copied, fds[0].revents != 0)
+    }
+
+    fn copy_way(&mut self, n: usize) {
+        let way = &mut self.ways[n];
+        self.buf.clear();
+        let got = way.read(&mut self.buf);
+        let mut later = false;
+        if let Some(t) = self.terminal.as_mut().filter(|_| way.packets) {
+            if got.discard {
+                t.discard();
+            }
+            t.without_echo(&mut self.buf);
+            later = t.keep_up_before();
+            if self.in_a_row >= MANY {
+                t.flood(true);
+            }
+        }
+        let written = way.write(&mut self.buf);
+        if let Some(t) = self.terminal.as_mut().filter(|_| later) {
+            t.keep_up();
+        }
+        self.seen.add(n, &self.buf);
+        if !written {
+            // Whoever reads it has gone. Then the command is to notice, as it would have.
+            self.keeper.close(n);
+        }
+        if !written || got.end {
+            way.close();
+        }
+    }
+
+    /// The command was stopped, so this process stops as well, and goes on with it.
+    fn stop(&mut self, signal: i32) {
+        // A program that uses the whole screen clears it first, maybe after its parent stopped.
+        let end = Instant::now() + REST;
+        while Instant::now() < end && self.copy_ready(Some(terminal::TICK)) {}
+        let Some(t) = &mut self.terminal else { return };
+        t.give_back();
+        let stopped = terminal::stop(signal);
+        t.take_again();
+        self.keeper.set_front(t.is_front());
+        match signal {
+            _ if stopped => self.keeper.go_on(),
+            // Nobody can continue it.
+            libc::SIGTSTP => self.keeper.go_on(),
+            libc::SIGTTIN | libc::SIGTTOU if t.is_front() => self.keeper.go_on(),
+            libc::SIGTTIN | libc::SIGTTOU => self.keeper.hang_up(),
+            _ => {}
+        }
+    }
+}
+
+// ---- lines ----
+
+/// The end of what was written. Lines are only made of it when there is too much of it or when
+/// they are asked for: most of a long output is thrown away again.
+#[derive(Default)]
+struct Seen {
+    raw: VecDeque<Piece>,
+    size: usize,
+    breaks: usize,
+    /// What was too much, and the line that each way is in there.
+    lines: VecDeque<Vec<u8>>,
+    open: Vec<Lines>,
+}
+
+struct Piece {
+    way: usize,
+    bytes: Vec<u8>,
+    /// How many lines end in it at least.
+    breaks: usize,
+}
+
+impl Seen {
+    fn add(&mut self, way: usize, bytes: &[u8]) {
+        let breaks = memchr::memchr_iter(b'\n', bytes).count();
+        match self.raw.back_mut() {
+            Some(last) if last.way == way && last.bytes.len() < PIECE => {
+                last.bytes.extend_from_slice(bytes);
+                last.breaks += breaks;
+            }
+            _ => self.raw.push_back(Piece { way, bytes: bytes.to_vec(), breaks }),
+        }
+        self.size += bytes.len();
+        self.breaks += breaks;
+        while let Some(first) = self.raw.front() {
+            let is_old = self.breaks - first.breaks > LINES;
+            if !is_old && self.size <= RAW {
+                break;
+            }
+            self.size -= first.bytes.len();
+            self.breaks -= first.breaks;
+            let first = self.raw.pop_front().expect("not empty");
+            if is_old {
+                self.lines.clear();
+                self.open.iter_mut().for_each(|l| *l = Lines::default());
+            } else {
+                self.open[first.way].add(&first.bytes, &mut self.lines);
+            }
+        }
+    }
+
+    fn lines(mut self) -> Vec<String> {
+        for piece in self.raw {
+            self.open[piece.way].add(&piece.bytes, &mut self.lines);
+        }
+        self.open.iter_mut().for_each(|l| l.end(&mut self.lines));
+        self.lines.iter().flat_map(|l| on_screen(l)).collect()
+    }
 }
 
 #[derive(Default)]
@@ -257,325 +553,6 @@ fn on_screen(line: &[u8]) -> Vec<String> {
     texts.into_iter().filter(|t| alone || !t.is_empty()).collect()
 }
 
-// ---- terminals ----
-
-/// A new terminal: the end to read from, and the one to write to.
-fn open() -> io::Result<(File, OwnedFd)> {
-    use rustix::fs::{Mode, OFlags};
-    use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
-    let ours = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY)?;
-    // macOS has no flag for it.
-    rustix::io::fcntl_setfd(&ours, rustix::io::FdFlags::CLOEXEC)?;
-    grantpt(&ours)?;
-    unlockpt(&ours)?;
-    let name = ptsname(&ours, vec![])?;
-    let flags = OFlags::RDWR | OFlags::NOCTTY | OFlags::CLOEXEC;
-    Ok((File::from(ours), rustix::fs::open(name, flags, Mode::empty())?))
-}
-
-/// The real terminal, and what is different in the one before it.
-struct Terminal {
-    real: File,
-    /// Its settings before the command, and those that the command found in the other one.
-    before: libc::termios,
-    first: libc::termios,
-    now: Mutex<Now>,
-}
-
-struct Now {
-    /// The command's end. It is open here until the command has ended, so that what was written
-    /// last can be read everywhere.
-    end: Option<OwnedFd>,
-    size: Option<Winsize>,
-    set: libc::termios,
-    /// Whether the real one was ever changed here.
-    changed: bool,
-    keys: Option<Keys>,
-}
-
-/// For programs such as `less`, which read keys from where they write to.
-struct Keys {
-    /// Opened again, so that reading never waits here and still does for everybody else.
-    from: File,
-    to: File,
-    /// Since when there have been some that nobody took.
-    left: Option<Instant>,
-    /// Whether those passed on were taken.
-    wanted: bool,
-}
-
-impl Terminal {
-    fn new(real: File, ours: File, end: OwnedFd) -> io::Result<Terminal> {
-        let before = settings(&real)?;
-        let mut set = before;
-        // The real one makes "\r\n" of "\n".
-        set.c_oflag &= !libc::OPOST;
-        apply(&end, &set)?;
-        let set = settings(&end)?;
-        let size = tcgetwinsize(&real).ok();
-        if let Some(size) = size {
-            tcsetwinsize(&end, size)?;
-        }
-        use std::os::unix::fs::OpenOptionsExt;
-        let flags = libc::O_NONBLOCK | libc::O_NOCTTY;
-        let from = File::options().read(true).custom_flags(flags).open("/dev/tty").ok();
-        let keys = from.map(|from| Keys { from, to: ours, left: None, wanted: false });
-        let now = Now { end: Some(end), size, set, changed: false, keys };
-        Ok(Terminal { real, before, first: set, now: Mutex::new(now) })
-    }
-
-    /// Passes on a new size, and settings that the command makes where it writes.
-    fn keep_up(&self) {
-        let now = &mut *self.now.lock().expect("no panic");
-        let Some(end) = &now.end else { return };
-        let size = tcgetwinsize(&self.real).ok();
-        if let Some(to) = size.filter(|_| size != now.size) {
-            now.size = size;
-            let _ = tcsetwinsize(end, to);
-            // The command may have been told before it was set, see `size_at_once`.
-            if let Ok(front) = tcgetpgrp(&self.real) {
-                let _ = kill_process_group(front, Signal::WINCH);
-            }
-        }
-        if let Ok(set) = settings(end)
-            && !is_same(&set, &now.set)
-            && self.is_in_front()
-        {
-            change(&self.real, &now.set, &set);
-            (now.set, now.changed) = (set, true);
-        }
-    }
-
-    /// Gives the command keys that lie there, if it asks for single keys where it writes and
-    /// doesn't take them from the real terminal. Returns whether it is that kind of program.
-    fn pass_keys(&self) -> bool {
-        let now = &mut *self.now.lock().expect("no panic");
-        let (Some(end), Some(keys)) = (&now.end, &mut now.keys) else { return false };
-        let is_single = |set: &libc::termios| set.c_lflag & libc::ICANON == 0;
-        if is_single(&self.first) || !is_single(&now.set) {
-            (keys.left, keys.wanted) = (None, false);
-            return false;
-        }
-        let waiting = |fd: BorrowedFd| rustix::io::ioctl_fionread(fd).unwrap_or(0);
-        // If nobody takes what came before, those are somebody else's.
-        if waiting(end.as_fd()) > 0 || waiting(keys.from.as_fd()) == 0 {
-            keys.left = None;
-            return keys.wanted;
-        }
-        let left = *keys.left.get_or_insert_with(Instant::now);
-        // Reading from the background would stop this process.
-        let in_front = tcgetpgrp(&keys.from) == Ok(getpgrp());
-        // A program of the other kind may be busy for a while. Its keys would be lost.
-        if in_front && (keys.wanted || left.elapsed() >= 10 * TICK) {
-            let mut buf = [0; 256];
-            if let Ok(n @ 1..) = keys.from.read(&mut buf) {
-                write(&mut keys.to, &buf[..n]);
-                (keys.left, keys.wanted) = (None, true);
-            }
-        }
-        keys.wanted
-    }
-
-    /// In the background, the shell has the terminal. Another group in front may be one that the
-    /// command made.
-    fn is_in_front(&self) -> bool {
-        let Ok(front) = tcgetpgrp(&self.real) else { return true };
-        let shell = getppid().and_then(|p| getpgid(Some(p)).ok());
-        front == getpgrp() || shell != Some(front)
-    }
-
-    fn close(&self) {
-        self.keep_up();
-        let now = &mut *self.now.lock().expect("no panic");
-        (now.end, now.keys) = (None, None);
-    }
-
-    /// What was set here, the command may not have been able to take back. Or a shell in it took it
-    /// for how the terminal was.
-    fn restore(&self) {
-        let now = &mut *self.now.lock().expect("no panic");
-        if now.changed && self.is_in_front() {
-            let _ = apply(&self.real, &self.before);
-            now.changed = false;
-        }
-    }
-}
-
-fn settings(of: &impl AsRawFd) -> io::Result<libc::termios> {
-    let mut set = MaybeUninit::uninit();
-    // SAFETY: it is filled if the call succeeds.
-    match unsafe { libc::tcgetattr(of.as_raw_fd(), set.as_mut_ptr()) } {
-        0 => Ok(unsafe { set.assume_init() }),
-        _ => Err(io::Error::last_os_error()),
-    }
-}
-
-fn apply(to: &impl AsRawFd, set: &libc::termios) -> io::Result<()> {
-    // SAFETY: plain values, and the signal mask is that of this thread and put back. Without it,
-    // a command that has put a group of its own in front would be stopped.
-    unsafe {
-        let (mut block, mut old) = (MaybeUninit::uninit(), MaybeUninit::uninit());
-        libc::sigemptyset(block.as_mut_ptr());
-        libc::sigaddset(block.as_mut_ptr(), libc::SIGTTOU);
-        libc::pthread_sigmask(libc::SIG_BLOCK, block.as_ptr(), old.as_mut_ptr());
-        let done = libc::tcsetattr(to.as_raw_fd(), libc::TCSANOW, set);
-        let error = io::Error::last_os_error();
-        libc::pthread_sigmask(libc::SIG_SETMASK, old.as_ptr(), std::ptr::null_mut());
-        if done == 0 { Ok(()) } else { Err(error) }
-    }
-}
-
-fn is_same(a: &libc::termios, b: &libc::termios) -> bool {
-    let flags = |t: &libc::termios| (t.c_iflag, t.c_oflag, t.c_cflag, t.c_lflag);
-    flags(a) == flags(b) && a.c_cc == b.c_cc
-}
-
-/// Changes only what is different, as the rest may have been set through the input.
-fn change(real: &File, from: &libc::termios, to: &libc::termios) {
-    let Ok(mut set) = settings(real) else { return };
-    type Flags = libc::tcflag_t;
-    let flag = |old: Flags, from: Flags, to: Flags| (old & !(from ^ to)) | (to & (from ^ to));
-    set.c_iflag = flag(set.c_iflag, from.c_iflag, to.c_iflag);
-    set.c_oflag = flag(set.c_oflag, from.c_oflag, to.c_oflag);
-    set.c_cflag = flag(set.c_cflag, from.c_cflag, to.c_cflag);
-    set.c_lflag = flag(set.c_lflag, from.c_lflag, to.c_lflag);
-    for ((set, from), to) in set.c_cc.iter_mut().zip(from.c_cc).zip(to.c_cc) {
-        if from != to {
-            *set = to;
-        }
-    }
-    let _ = apply(real, &set);
-}
-
-// ---- signals ----
-
-static CAUGHT: AtomicU64 = AtomicU64::new(0);
-/// The real terminal and the command's, if there is one for its output and for its errors.
-static SIZES: [[AtomicI32; 2]; 2] = [const { [const { AtomicI32::new(-1) }; 2] }; 2];
-
-extern "C" fn catch(signal: libc::c_int) {
-    CAUGHT.fetch_or(1 << signal, Relaxed);
-    if signal != libc::SIGWINCH {
-        return;
-    }
-    for [real, end] in &SIZES {
-        let (real, end) = (real.load(Relaxed), end.load(Relaxed));
-        if real >= 0 && end >= 0 {
-            // SAFETY: both are open as long as they are in there, and a signal handler may do this.
-            let [real, end] = [real, end].map(|fd: RawFd| unsafe { BorrowedFd::borrow_raw(fd) });
-            let _ = tcgetwinsize(real).and_then(|size| tcsetwinsize(end, size));
-        }
-    }
-}
-
-/// A new size is told to the command in the same moment as to this process. Asked for later than in
-/// the signal handler, it would be too late.
-fn size_at_once(terminals: &[Arc<Terminal>]) {
-    for (n, [real, end]) in SIZES.iter().enumerate() {
-        let fds = terminals.get(n).and_then(|t| {
-            let now = t.now.lock().expect("no panic");
-            Some((t.real.as_raw_fd(), now.end.as_ref()?.as_raw_fd()))
-        });
-        let fds = fds.unwrap_or((-1, -1));
-        real.store(fds.0, Relaxed);
-        end.store(fds.1, Relaxed);
-    }
-}
-
-/// Whether one has come since it was last asked.
-fn caught(signal: libc::c_int) -> bool {
-    let bit = 1 << signal;
-    CAUGHT.fetch_and(!bit, Relaxed) & bit != 0
-}
-
-/// Those that a terminal sends to everybody in it. The command may still write something then, so
-/// this process must not be gone or stopped at once. The old ways are back when it is dropped.
-struct Signals(Vec<(libc::c_int, libc::sigaction)>);
-
-impl Signals {
-    fn catch() -> Signals {
-        CAUGHT.store(0, Relaxed);
-        let all = [libc::SIGINT, libc::SIGQUIT, libc::SIGTERM, libc::SIGTSTP, libc::SIGWINCH];
-        // Where they are ignored, they have to be for the command as well.
-        let old = |&s: &libc::c_int| {
-            Some((s, handle(s, None)?)).filter(|(_, old)| old.sa_sigaction != libc::SIG_IGN)
-        };
-        let old: Vec<_> = all.iter().filter_map(old).collect();
-        for &(signal, _) in &old {
-            handle(signal, Some(&ours()));
-        }
-        Signals(old)
-    }
-}
-
-impl Drop for Signals {
-    fn drop(&mut self) {
-        for (signal, old) in &self.0 {
-            handle(*signal, Some(old));
-        }
-    }
-}
-
-fn ours() -> libc::sigaction {
-    // SAFETY: all of it may be zero, which is an empty mask and no flags.
-    let mut new: libc::sigaction = unsafe { std::mem::zeroed() };
-    new.sa_sigaction = catch as extern "C" fn(libc::c_int) as libc::sighandler_t;
-    new.sa_flags = libc::SA_RESTART;
-    new
-}
-
-/// Returns what was done before.
-fn handle(signal: libc::c_int, new: Option<&libc::sigaction>) -> Option<libc::sigaction> {
-    let mut old = MaybeUninit::uninit();
-    let new = new.map_or(std::ptr::null(), std::ptr::from_ref);
-    // SAFETY: `catch` only does what a signal handler may, and `old` is filled if the call succeeds.
-    unsafe { (libc::sigaction(signal, new, old.as_mut_ptr()) == 0).then(|| old.assume_init()) }
-}
-
-/// What the signal does to a process that doesn't catch it. Not with SIGSTOP for Ctrl-Z: without a
-/// shell that could continue it, it must not stop.
-fn raise(signal: libc::c_int) {
-    // SAFETY: as in `ours`. Zero is the default.
-    let old = handle(signal, Some(&unsafe { std::mem::zeroed() }));
-    unsafe { libc::raise(signal) };
-    if let Some(old) = old {
-        handle(signal, Some(&old));
-    }
-}
-
-/// While the command runs. Ctrl-Z stops this process when the command has nothing more to say: a
-/// program that uses the whole screen clears it first.
-fn watch(terminals: &[Arc<Terminal>], seen: &Seen, ended: &AtomicBool) {
-    let mut waiting: Option<(libc::c_int, Instant)> = None;
-    let (mut last, mut tick) = ((0, Instant::now()), TICK);
-    while !ended.load(Relaxed) {
-        std::thread::park_timeout(tick);
-        let mut wanted = false;
-        for t in terminals {
-            t.keep_up();
-            wanted |= t.pass_keys();
-        }
-        tick = if wanted { TICK / 5 } else { TICK };
-        let bytes = seen.bytes.load(Relaxed);
-        if bytes != last.0 {
-            last = (bytes, Instant::now());
-        }
-        if let Some((signal, since)) = waiting {
-            let quiet = last.1.max(since).elapsed() >= TICK;
-            if quiet || since.elapsed() > Duration::from_secs(1) {
-                waiting = None;
-                if signal == libc::SIGTERM {
-                    terminals.iter().for_each(|t| t.restore());
-                }
-                raise(signal);
-            }
-        } else {
-            let come = [libc::SIGTERM, libc::SIGTSTP].into_iter().find(|&s| caught(s));
-            waiting = come.map(|s| (s, Instant::now()));
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -590,6 +567,46 @@ mod tests {
         assert!(!is("") && !is("bash -e test.sh") && !is("bash < test.sh"));
         assert!(is_shell(&Command::new("bash")));
         assert!(!is_shell(Command::new("bash").arg("test.sh")));
+    }
+
+    #[test]
+    fn a_line_is_ended_once() {
+        let once = |text: &str| {
+            let mut bytes = text.as_bytes().to_vec();
+            super::once(&mut bytes);
+            String::from_utf8(bytes).unwrap()
+        };
+        assert_eq!(once("a\r\nb\r\n\r\nc"), "a\nb\n\nc");
+        // The command wrote "\r\n" itself.
+        assert_eq!(once("1%\r2%\r\r\n\n\r"), "1%\r2%\r\n\n\r");
+        assert_eq!(once(""), "");
+    }
+
+    #[test]
+    fn the_end_of_a_long_output() {
+        let seen = |ways: usize| Seen {
+            open: (0..ways).map(|_| Lines::default()).collect(),
+            ..Seen::default()
+        };
+        let mut all = seen(2);
+        for n in 0..LINES * 3 {
+            all.add(0, format!("{n}\r").as_bytes());
+            all.add(0, b"\n");
+        }
+        // Each in its own line, wherever they were cut.
+        all.add(1, b"err");
+        all.add(0, b"out");
+        all.add(1, b"or\n");
+        let lines = all.lines();
+        assert_eq!(lines.len(), LINES);
+        assert_eq!(lines[LINES - 3..], [&(LINES * 3 - 1).to_string(), "error", "out"]);
+        // Nor is much kept if there are no lines in it.
+        let mut all = seen(1);
+        all.add(0, b"first\n");
+        (0..200).for_each(|_| all.add(0, &[b'x'; PIECE]));
+        assert!(all.size <= RAW && all.raw.len() <= RAW / PIECE + 1);
+        all.add(0, b"\nlast");
+        assert_eq!(all.lines(), ["first", "last"]);
     }
 
     #[test]

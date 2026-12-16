@@ -227,6 +227,8 @@ fn trust_is_saved_for_ours_and_taken_back() {
     assert_eq!(now, ALL);
 
     let said = p.cfork(&["trust", "--undo"]);
+    // Its place for temporary files is in /var/folders on macOS.
+    let said = said.replace(p.root.parent().unwrap().to_str().unwrap(), "");
     assert!(said.contains("7 hooks") && !said.contains("folder"), "{said}");
     assert!(saved(&p).is_empty(), "{}", p.file(CONFIG));
     let same =
@@ -307,7 +309,6 @@ fn only_the_person_can_say_always() {
     assert!(!p.cfork(&init).contains("without asking"));
 }
 
-#[cfg(target_os = "linux")] // Elsewhere nobody looks for it.
 #[test]
 fn a_codex_without_hooks_does_not_go_unnoticed() {
     let p = project();

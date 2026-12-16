@@ -180,3 +180,71 @@ fn needs_of_a_lot_of_work() {
         );
     }
 }
+
+/// Six agents with 120 files that all use each other, and one of them is hidden. The daemon does
+/// nothing else while it finds out what a commit would lack.
+#[test]
+#[ignore = "a measurement"]
+fn refused_landings() {
+    for count in [100, 4000] {
+        let text = |f: usize| -> String {
+            (0..40).map(|l| format!("export const old_{f}_{l} = () => {l};\n")).collect()
+        };
+        let name = |f: usize| format!("src/dir{}/file{f}.ts", f % 50);
+        let files: Vec<(String, String)> = (0..count).map(|f| (name(f), text(f))).collect();
+        let files: Vec<(&str, &str)> = files.iter().map(|(a, b)| (&a[..], &b[..])).collect();
+        println!("\n{count} files");
+        let p = Project::new(&files);
+        let mut all: Vec<_> = (0..6).map(|n| p.agent(&format!("Agent number{n}"))).collect();
+        for f in 0..120 {
+            let uses: String = (1..6)
+                .map(|n| (f + n * 7) % 120)
+                .map(|o| {
+                    format!(
+                        "import {{ new_{o}_1 }} from \"./file{o}\";\nnew_{o}_1(1).part_{o}();\n"
+                    )
+                })
+                .collect();
+            let own: String = (0..20)
+                .map(|l| {
+                    format!("export function new_{f}_{l}(a: number) {{\n  return a + {l};\n}}\n")
+                })
+                .collect();
+            all[f % 6].write(&format!("src/new/file{f}.ts"), &format!("{uses}{own}"));
+        }
+        spent(&p, "cfork status", 10, |_| drop(p.cfork(&["status"])));
+        spent(&p, "refused, all shown", 10, |_| drop(all[0].fails(&["land"])));
+        p.cfork(&["hide", "agent-number1"]);
+        spent(&p, "refused, a branch hidden", 10, |_| drop(all[0].fails(&["land"])));
+        spent(&p, "everybody's, a branch hidden", 10, |_| {
+            drop(p.cfork(&["land", "--all", "--unfinished", "--dry-run"]))
+        });
+        p.cfork(&["hide", "agent-number2"]);
+        p.cfork(&["hide", "agent-number3"]);
+        spent(&p, "refused, three hidden", 10, |_| drop(all[0].fails(&["land"])));
+        for n in 1..4 {
+            p.cfork(&["unhide", &format!("agent-number{n}")]);
+        }
+        p.cfork(&["hide", "e8"]);
+        spent(&p, "refused, an edit hidden", 10, |_| drop(all[0].fails(&["land"])));
+        println!("{}", p.fails(&["land", "agent-number0"]));
+    }
+}
+
+/// Also how long the daemon had a processor for it. On a busy machine that says more.
+fn spent(p: &Project, name: &str, n: usize, what: impl FnMut(usize)) {
+    // In hundredths of a second, of all its threads.
+    let used = || -> Option<u64> {
+        let text = std::fs::read_to_string(format!("/proc/{}/stat", p.pid().trim())).ok()?;
+        let all: Vec<&str> = text.rsplit_once(')')?.1.split_whitespace().collect();
+        Some(all.get(11)?.parse::<u64>().ok()? + all.get(12)?.parse::<u64>().ok()?)
+    };
+    let before = used();
+    time(name, n, what);
+    // A daemon that was started anew counts from nothing.
+    if let (Some(before), Some(after)) = (before, used())
+        && after >= before
+    {
+        println!("  of that the daemon {:.1} ms", (after - before) as f64 * 10.0 / n as f64);
+    }
+}

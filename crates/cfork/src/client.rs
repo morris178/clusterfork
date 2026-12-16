@@ -20,6 +20,9 @@ pub fn environment() -> Value {
         "CFORK_SESSION",
         "CFORK_BRANCH",
         "CFORK_AGENT",
+        "CLAUDE_PID",
+        "CLAUDE_CONFIG_DIR",
+        "AI_AGENT",
         "T3CODE_THREAD_ID",
         "T3CODE_CLI_PATH",
     ];
@@ -28,17 +31,17 @@ pub fn environment() -> Value {
     Value::Object(vars.collect())
 }
 
-/// The same for a command. Claude Code's variables only tell the session, which an agent shares
-/// with its subagents. Which of them it was is in the command line of the shell that it gave to
-/// run, and in `CFORK_AGENT` if the session began with our hook.
+/// The same for a command, with what is around it, see `caller.rs`. That changes, so it is looked
+/// at each time.
 pub fn environment_of_command() -> Value {
-    static SHELLS: std::sync::OnceLock<(Vec<String>, bool)> = std::sync::OnceLock::new();
     let mut env = environment();
-    if !env["CLAUDE_CODE_SESSION_ID"].is_null() && env["CFORK_SESSION"].is_null() {
-        let claude = std::env::var("CLAUDE_PID").ok().and_then(|p| p.parse().ok());
-        let (shells, whole) = SHELLS.get_or_init(|| crate::running::started_by(claude));
-        env["shells"] = json!(shells);
-        env["shells_whole"] = (*whole).into();
+    let has = |name: &str| !env[name].is_null();
+    let terminal = std::fs::File::open("/dev/tty").is_ok();
+    let person = !has("CLAUDE_CODE_SESSION_ID") && (has("CODEX_THREAD_ID") || terminal);
+    if !has("CFORK_SESSION") && !person {
+        let claude = env["CLAUDE_PID"].as_str().and_then(|p| p.parse().ok());
+        env["around"] = json!(crate::running::Around::look(claude));
+        env["terminal"] = terminal.into();
     }
     env
 }
@@ -49,14 +52,24 @@ pub fn begun() -> Instant {
     *BEGUN.get_or_init(Instant::now)
 }
 
+/// How long to ask again if it is not clear who is asking.
+const UNCLEAR: Duration = Duration::from_millis(1500);
+
 pub fn ask(repo: &Repo, name: &str, args: Value) -> Result<Response> {
-    let mut env = environment_of_command();
-    // A CLI invocation (init, for instance) can make multiple requests.
-    // MCP supplies a call field even when the harness omitted its ID.
-    if args.get("call").is_none() && !matches!(name, "dev-note" | "app-health") {
-        env["cli_pid"] = std::process::id().into();
-    }
-    let r = ask_within(repo, name, args, env, Duration::from_secs(120))?;
+    let until = Instant::now() + UNCLEAR;
+    let r = loop {
+        let mut env = environment_of_command();
+        // A CLI invocation (init, for instance) can make multiple requests.
+        // MCP supplies a call field even when the harness omitted its ID.
+        if args.get("call").is_none() && !matches!(name, "dev-note" | "app-health") {
+            env["cli_pid"] = std::process::id().into();
+        }
+        let r = ask_within(repo, name, args.clone(), env, Duration::from_secs(120))?;
+        if !r.unclear || Instant::now() > until {
+            break r;
+        }
+        std::thread::sleep(Duration::from_millis(60));
+    };
     if let Some(warning) = &r.warning {
         eprintln!("{warning}");
     }
@@ -88,7 +101,7 @@ pub fn ask_within(
         let gone = || HungUp(repo.state().join("daemon.log"));
         let mut unsent = &line[..];
         while !unsent.is_empty() {
-            stream.set_write_timeout(Some(remaining()))?;
+            unless_closed(stream.set_write_timeout(Some(remaining())))?;
             match (&stream).write(unsent) {
                 Ok(0) => return Err(gone().into()),
                 Ok(n) => unsent = &unsent[n..],
@@ -96,7 +109,7 @@ pub fn ask_within(
                 Err(_) => return Err(gone().into()),
             }
         }
-        stream.set_read_timeout(Some(remaining()))?;
+        unless_closed(stream.set_read_timeout(Some(remaining())))?;
         let mut text = String::new();
         match BufReader::new(&stream).read_line(&mut text) {
             Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
@@ -117,6 +130,12 @@ pub fn ask_within(
         std::thread::sleep(Duration::from_millis(20));
     }
     bail!("could not replace an outdated daemon")
+}
+
+/// macOS refuses a time limit once the other side has closed, also while its answer is still there
+/// to read. Nothing can block then.
+fn unless_closed(set: std::io::Result<()>) -> std::io::Result<()> {
+    set.or_else(|e| if e.kind() == ErrorKind::InvalidInput { Ok(()) } else { Err(e) })
 }
 
 /// The answers of a subscription, one per line.
@@ -205,6 +224,8 @@ pub fn start(repo: &Repo, create: bool, until: Instant) -> Result<UnixStream> {
             "CFORK_SESSION",
             "CFORK_COPY",
             "CLAUDECODE",
+            "CLAUDE_PID",
+            "AI_AGENT",
         ] {
             command.env_remove(var);
         }
@@ -276,8 +297,8 @@ pub fn hook(codex: bool) {
         && event == "SessionStart"
         && let Some(file) = std::env::var_os("CLAUDE_ENV_FILE")
     {
-        // Without it, `cfork` still finds out who runs it as long as the shell is there.
-        let _ = pass_on(file.as_ref());
+        // Without it the daemon looks at the shells itself.
+        env["CFORK_PASSED_ON"] = pass_on(file.as_ref()).is_ok().into();
     }
     if codex && event == "UserPromptSubmit" {
         // The daemon may have another PATH, or none of the person's settings.

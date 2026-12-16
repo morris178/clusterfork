@@ -1,15 +1,20 @@
-//! A commit that uses others' uncommitted work: whose that is, and the ways to get it in there.
+//! A commit that would be broken without what it uses of others, be it uncommitted or hidden. Whose
+//! that is, and the ways on.
 
 use crate::core::{Core, UNATTRIBUTED};
+use crate::follow::Project;
+use crate::found::{Have, Line, Theirs};
+use crate::hidden::hidden_by;
 use crate::model::{is_below, lead_of};
-use crate::needs::{Works, told};
+use crate::needs::{Lack, Need, Needs};
+use crate::uses::asked;
 use crate::util::quoted;
-use cfork_core::Id;
+use cfork_core::{At, Id, Target};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Of how many others it is worked out whether they use the branch's work in turn.
-const ASKED: usize = 3;
+/// In how many files of others it is looked up whether they use the branch's work in turn.
+const ASKED: usize = 500;
 
 /// Somebody whose work a commit lacks.
 struct Other {
@@ -19,38 +24,81 @@ struct Other {
     follows: bool,
     /// Nobody is there any more who would commit it.
     gone: bool,
-    /// How many of the others it needs itself. Once it has landed, theirs is in, too.
-    needs: usize,
+    /// Those of the others that it needs or builds on itself. Once it has landed, theirs is in,
+    /// too.
+    brings: BTreeSet<String>,
 }
 
 /// What a commit lacks, by who can do something about it.
 #[derive(Default)]
-pub struct Lack {
+pub struct Owners {
     /// The branch's own work, left out with `--without`.
     own: bool,
     /// Files with edits of which nobody knows the author.
     unclear: BTreeSet<String>,
     others: BTreeMap<String, Other>,
+    /// What has to come back into the folder before anybody can commit it.
+    hidden: BTreeSet<Target>,
 }
 
-impl Lack {
+impl Owners {
     /// Whether waiting for this branch could never end well.
     pub fn is_in_vain(&self, after: &str) -> bool {
-        self.own || self.others.get(after).is_some_and(|o| o.both)
+        let both = self.others.get(after).is_some_and(|o| o.both);
+        self.own || both || !self.hidden.is_empty()
     }
 }
 
 impl Core {
+    /// What a commit of these edits and nothing else would lack. `at` is that commit, and
+    /// `project` has its files.
+    pub fn lack_of(
+        &self,
+        project: &Project,
+        set: &BTreeSet<Id>,
+        at: &At,
+        branch: &str,
+    ) -> (Needs, Lack) {
+        let mut needs = self.needs_in(project, set.clone(), branch);
+        let mut lack = std::mem::take(&mut needs.lack);
+        self.needs_hidden(set, at, &mut lack);
+        (needs, lack)
+    }
+
     /// What a branch would lack if it were committed now.
-    fn missing_of(&self, branch: &str) -> Works {
-        let open = self.model.unlanded(branch);
-        let open = open.difference(&self.passing(&open)).copied().collect();
-        self.needs(self.model.land_set_of(open), branch).must
+    fn missing_of(&self, branch: &str) -> Lack {
+        let away = self.model.away();
+        let mut open = self.model.unlanded(branch);
+        open = open.difference(&self.passing(&open)).copied().collect();
+        open.retain(|e| !away.contains(e));
+        let set = self.model.land_set_of(open);
+        let at = At::set(self.model.landed.iter().chain(&set).copied(), self.model.pos());
+        let mut lack = self.lack_of(&self.project(&at), &set, &at, branch).1;
+        lack.retain(|need, _| need.sure);
+        lack
     }
 
     /// What would stop a branch from landing now, in words.
     pub fn lacks_now(&self, branch: &str) -> Option<String> {
-        Some(told(&self.missing_of(branch))).filter(|t| !t.is_empty())
+        let lines = self.told_lack(&self.missing_of(branch), lead_of(branch));
+        Some(some(&lines, 6, ", ", " ")).filter(|t| !t.is_empty())
+    }
+
+    /// Each thing that is lacking in words: "src/a.ts of shop (`total`), hidden by hana".
+    pub fn told_lack(&self, lack: &Lack, me: &str) -> Vec<String> {
+        let hides = match lack.keys().all(|n| n.hidden.is_empty()) {
+            true => vec![],
+            false => self.hides(),
+        };
+        let one = |(need, names): (&Need, &BTreeSet<String>)| {
+            let Need { author, path, hidden, .. } = need;
+            let names = match names.is_empty() {
+                true => String::new(),
+                false => format!(" ({})", listed(names)),
+            };
+            format!("{path} of {author}{names}{}", hidden_by(&hides, hidden, me))
+        };
+        lack.iter().map(one).collect()
     }
 
     /// The uncommitted edits of an author, on whatever branch.
@@ -92,77 +140,186 @@ impl Core {
         branch != self.human && !self.answers_for(branch).is_some_and(there)
     }
 
-    pub fn lack(&self, branch: &str, group: &BTreeSet<String>, must: &Works, me: &str) -> Lack {
-        let mut lack = Lack::default();
-        let is_own = |b: &str| b == branch || group.contains(b);
+    /// Whose business it is. Of hidden work that is first of all whoever may put it back.
+    pub fn owners(
+        &self,
+        project: &Project,
+        branch: &str,
+        all: bool,
+        group: &BTreeSet<String>,
+        lack: &Lack,
+        me: &str,
+    ) -> Owners {
+        let mut out = Owners {
+            hidden: lack.keys().flat_map(|n| n.hidden.iter().cloned()).collect(),
+            ..Owners::default()
+        };
+        if !self.may_unhide_all(&out.hidden, me) {
+            // Nothing else helps before that is decided.
+            return out;
+        }
+        let is_own = |b: &str| all || b == branch || group.contains(b);
         let mut branches: BTreeSet<String> = BTreeSet::new();
-        for (author, path) in must.keys() {
-            match self.branch_behind(author) {
-                Some(b) if is_own(&b) => lack.own = true,
+        for need in lack.keys() {
+            match self.branch_behind(&need.author) {
+                // Back in the folder it comes along by itself.
+                Some(b) if is_own(&b) => out.own |= need.hidden.is_empty(),
                 Some(b) => _ = branches.insert(b),
-                None => _ = lack.unclear.insert(path.clone()),
+                None => _ = out.unclear.insert(need.path.clone()),
             }
         }
-        for (i, b) in branches.iter().enumerate() {
-            let theirs = if i < ASKED { self.missing_of(b) } else { Works::new() };
-            let theirs: BTreeSet<String> =
-                theirs.keys().filter_map(|(author, _)| self.branch_behind(author)).collect();
+        if all || branches.is_empty() {
+            return out;
+        }
+        let users = self.users(project, &branches, &is_own);
+        for b in &branches {
+            let theirs = reach(&users, b);
             let follows = self.waits_behind(b, branch);
+            let along = self.model.land_set(b).into_iter();
+            let along = along.filter_map(|e| Some(self.model.edit(e)?.0.by.branch.clone()));
+            let brings = theirs.iter().cloned().chain(along);
             let other = Other {
                 both: follows || theirs.iter().any(|t| is_own(t)),
                 follows,
                 gone: self.is_gone(b, me),
-                needs: theirs.intersection(&branches).count(),
+                brings: brings.filter(|t| t != b && branches.contains(t)).collect(),
             };
-            lack.others.insert(b.clone(), other);
+            out.others.insert(b.clone(), other);
         }
-        lack
+        out
     }
 
-    /// Why a landing is refused that uses what it does not have. Needs are found by names and may
-    /// be wrong, so there is a way to do it anyway.
+    /// Who could not land without whose work, beginning with these branches. Of whoever
+    /// uses something of `is_own` the rest isn't looked up: it makes no difference any more.
+    fn users(
+        &self,
+        project: &Project,
+        from: &BTreeSet<String>,
+        is_own: &dyn Fn(&str) -> bool,
+    ) -> BTreeMap<String, BTreeSet<String>> {
+        let merged = self.model.merged();
+        let away = self.model.away();
+        let shown = self.model.branches().flat_map(|b| self.model.unlanded(b));
+        let paths = shown.filter(|e| !away.contains(e)).map(|e| self.model.path_of_edit(e));
+        let paths: BTreeSet<String> = paths.collect();
+        let theirs = Theirs::new(self.lines_in(&merged, &paths));
+        let (mut out, mut next) = (BTreeMap::new(), Vec::from_iter(from.iter().cloned()));
+        let mut left = ASKED;
+        while let Some(branch) = next.pop() {
+            if is_own(&branch) || out.contains_key(&branch) {
+                continue;
+            }
+            let at = self.model.branch_at(&branch);
+            let own = self.model.land_set(&branch);
+            let (files, reader) = (self.model.files(&at), self.model.reader(&at));
+            let text = |path: &str| reader.text(path);
+            let mut have = Have::new(&files, &text, project, &theirs, &own);
+            let mut lines: BTreeMap<&str, Vec<&Line>> = BTreeMap::new();
+            // What is hidden isn't among those of the folder.
+            let apart = self.model.is_hidden(&branch);
+            let there = if apart {
+                let paths = own.iter().map(|&e| self.model.path_of_edit(e)).collect();
+                self.lines_in(&at, &paths)
+            } else {
+                vec![]
+            };
+            let all = if apart { &there } else { &theirs.lines };
+            for line in all.iter().filter(|l| own.contains(&l.edit)) {
+                lines.entry(&line.path).or_default().push(line);
+            }
+            let mut uses: BTreeSet<String> = BTreeSet::new();
+            for (path, lines) in lines.into_iter().take(left) {
+                if uses.iter().any(|b| is_own(b)) {
+                    break;
+                }
+                left -= 1;
+                let text = match apart {
+                    true => text(path).unwrap_or_default(),
+                    false => project.text(path).to_string(),
+                };
+                let numbers = lines.iter().map(|l| l.at).collect();
+                let hits = match asked(project, path, &text, &numbers) {
+                    Some(asked) => have.answer(path, &asked),
+                    None => have.by_name(path, &text, &lines),
+                };
+                let sure = hits.into_iter().filter(|h| h.must && h.sure);
+                let of = sure.filter_map(|h| self.model.edit(theirs.lines[h.line].edit));
+                uses.extend(of.map(|(e, _)| e.by.branch.clone()).filter(|b| b != UNATTRIBUTED));
+            }
+            next.extend(uses.iter().cloned());
+            out.insert(branch, uses);
+        }
+        out
+    }
+
+    /// Why a landing is refused that uses what it does not have. Needs are found without a
+    /// compiler and may be wrong, so there is a way to do it anyway. `all` is for everybody's.
     pub fn refuse_lacking(
         &self,
         branch: &str,
-        must: &Works,
+        all: bool,
         lack: &Lack,
+        owners: &Owners,
         args: &Value,
         me: &str,
     ) -> String {
-        let each =
-            must.iter().map(|(whose, names)| told(&Works::from([(whose.clone(), names.clone())])));
-        let more = match must.len().saturating_sub(12) {
-            0 => String::new(),
-            n => format!("\n  and {n} more"),
+        let what = match lack.keys().all(|n| !n.hidden.is_empty()) {
+            true => "what is hidden",
+            false => "what is not committed yet",
         };
+        let ways = self.ways_on(branch, all, owners, args, me);
         format!(
-            "not landed: it uses what is not committed yet, and the commit would be broken \
-             without it:\n  {}{more}\n{}\nIf it works without that, as nothing was compiled to find \
-             it out: add `--lacking`.",
-            each.take(12).collect::<Vec<_>>().join("\n  "),
-            self.ways_on(branch, lack, args, me).join("\n")
+            "not landed: it uses {what}, and the commit would be broken without it:\n  {}\n{}\nIf it works all the same, as nothing was compiled to find it out: \
+             add `--lacking`.",
+            some(&self.told_lack(lack, me), 12, "\n  ", "\n  "),
+            ways.join("\n")
         )
     }
 
     /// What to do about it, with commands that can be run as they are.
-    pub fn ways_on(&self, branch: &str, lack: &Lack, args: &Value, me: &str) -> Vec<String> {
+    fn ways_on(
+        &self,
+        branch: &str,
+        all: bool,
+        owners: &Owners,
+        args: &Value,
+        me: &str,
+    ) -> Vec<String> {
         let lead = lead_of(branch);
         let options = options(args);
         let group = if args["group"] == true { " --with-subagents" } else { "" };
         let mut out = Vec::new();
-        if lack.own {
-            out.push(format!("Some of it is {branch}'s own and was left out: take that along."));
+        if !owners.hidden.is_empty() {
+            out.push(self.way_back(&owners.hidden, me));
+            if !self.may_unhide_all(&owners.hidden, me) {
+                return out;
+            }
+            // Then there is nothing left to ask of others.
+            let what = if all { "--all".into() } else { format!("{branch}{group}") };
+            let whole = all || owners.others.is_empty() && owners.unclear.is_empty();
+            if whole && !owners.own {
+                out.push(format!("Then `cfork land {what}{options}` has it."));
+            }
         }
-        if !lack.unclear.is_empty() {
+        if owners.own {
+            out.push(match all {
+                true => "Some of it was left out: take that along.".into(),
+                false => format!("Some of it is {branch}'s own and was left out: take that along."),
+            });
+        }
+        if all {
+            return out;
+        }
+        if !owners.unclear.is_empty() {
             let with: Vec<String> =
-                lack.unclear.iter().take(6).map(|p| format!("--with {}", quoted(p))).collect();
+                owners.unclear.iter().take(6).map(|p| format!("--with {}", quoted(p))).collect();
             out.push(format!(
                 "Nobody knows who made some of it. If it was {branch}: add `{}`.",
                 with.join(" ")
             ));
         }
         let near = |b: &String| lead_of(b) == lead;
-        let together = !lack.others.is_empty() && lack.others.keys().all(near);
+        let together = !owners.others.is_empty() && owners.others.keys().all(near);
         if together {
             let one = format!("`cfork land {lead} --with-subagents{options}`");
             out.push(if is_below(me, lead) {
@@ -171,40 +328,107 @@ impl Core {
                 format!("In one commit with theirs: {one}.")
             });
         }
-        let free = lack.others.iter().filter(|(_, o)| !o.both && !o.gone);
-        if let Some((after, _)) = free.max_by_key(|(_, o)| o.needs) {
-            let rest = match lack.others.len() {
-                1 => "",
-                _ => " The rest has to be in by then, too.",
+        let free = owners.others.iter().filter(|(_, o)| !o.both && !o.gone);
+        // While something else is wrong, waiting would be in vain.
+        let free = free.filter(|_| !owners.own);
+        if let Some((after, other)) = free.max_by_key(|(_, o)| o.brings.len()) {
+            let rest = match owners.others.len() > other.brings.len() + 1 {
+                true => " The rest has to be in by then, too.",
+                false => "",
             };
             out.push(format!(
                 "To let it land by itself once {after} has: `cfork land {branch}{group} --after {after}{options}`.{rest}"
             ));
         }
-        for (b, other) in lack.others.iter().take(6) {
-            if other.follows {
-                out.push(format!(
+        let names = |of: &dyn Fn(&Other) -> bool| {
+            let found = owners.others.iter().filter(|(_, o)| of(o));
+            found.map(|(b, _)| b.clone()).collect::<Vec<_>>()
+        };
+        let and = |names: &[String]| some(names, 4, ", ", " ");
+        let follow = names(&|o| o.follows);
+        if !follow.is_empty() {
+            out.push(match &follow[..] {
+                [b] => format!(
                     "{b} waits for {branch} and lands right after it, so here `--lacking` is right."
-                ));
-            } else if other.both && !together {
-                out.push(format!(
-                    "{b} uses work of {branch}, too, so neither can wait for the other. Agree who \
-                     goes first, with `--lacking`; the other lands right after. Or everybody's work \
-                     in one commit: `cfork land --all`."
-                ));
-            } else if other.gone && !other.both {
-                out.push(format!(
+                ),
+                all => format!(
+                    "{} wait for {branch} and land right after it, so here `--lacking` is right.",
+                    and(all)
+                ),
+            });
+        }
+        // In one commit with theirs nobody is in the way.
+        let both = names(&|o| o.both && !o.follows && !together);
+        let there = names(&|o| o.both && !o.follows && !o.gone && !together);
+        match &both[..] {
+            [] => {}
+            [b] if there.is_empty() => out.push(format!(
+                "{b} uses work of {branch}, too, and is gone. Both in one commit, with \
+                 everybody's: `cfork land --all`. Or yours with `--lacking`, and right after it \
+                 `cfork land {b}`."
+            )),
+            [b] => out.push(format!(
+                "{b} uses work of {branch}, too, so neither can wait for the other. Agree who goes \
+                 first, with `--lacking`; the other lands right after. Or everybody's work in one \
+                 commit: `cfork land --all`."
+            )),
+            all => out.push(format!(
+                "{} use work of {branch}, too, so none can wait for the others. Everybody's work in \
+                 one commit: `cfork land --all`. Or agree who goes first, with `--lacking`; the \
+                 others land right after.",
+                and(all)
+            )),
+        }
+        let gone = names(&|o| o.gone && !o.both);
+        if !gone.is_empty() {
+            let commands = gone.iter().take(4).map(|b| format!("`cfork land {b}`"));
+            let commands = commands.collect::<Vec<_>>().join(", ");
+            out.push(match &gone[..] {
+                [b] => format!(
                     "{b} is gone and lands nothing by itself. If its work is whole, that first: \
-                     `cfork land {b}`."
-                ));
-            }
+                     {commands}."
+                ),
+                all => format!(
+                    "{} are gone and land nothing by themselves. If their work is whole, that \
+                     first: {commands}.",
+                    and(all)
+                ),
+            });
         }
         out
     }
 }
 
+/// Everybody that somebody needs, also through others.
+fn reach(users: &BTreeMap<String, BTreeSet<String>>, from: &str) -> BTreeSet<String> {
+    let (mut out, mut next) = (BTreeSet::new(), vec![from]);
+    while let Some(at) = next.pop() {
+        for one in users.get(at).into_iter().flatten() {
+            if out.insert(one.clone()) {
+                next.push(one);
+            }
+        }
+    }
+    out
+}
+
+/// The first of several things.
+pub fn some(all: &[String], most: usize, between: &str, before: &str) -> String {
+    let more = match all.len().saturating_sub(most) {
+        0 => String::new(),
+        n => format!("{before}and {n} more"),
+    };
+    format!("{}{more}", all[..all.len().min(most)].join(between))
+}
+
+/// Some names as they are in code.
+pub fn listed(names: &BTreeSet<String>) -> String {
+    let names: Vec<String> = names.iter().take(3).map(|n| format!("`{n}`")).collect();
+    names.join(", ")
+}
+
 /// What a landing was asked for with, to be asked for again.
-fn options(args: &Value) -> String {
+pub fn options(args: &Value) -> String {
     let mut out = String::new();
     for flag in ["unfinished", "leave"] {
         if args[flag] == true {

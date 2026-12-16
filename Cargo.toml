@@ -1,5 +1,7 @@
 [workspace]
 members = ["crates/*"]
+# `cfork-lab` is for working on cfork, and only built when it is named.
+default-members = ["crates/cfork", "crates/cfork-core"]
 resolver = "3"
 
 [workspace.package]

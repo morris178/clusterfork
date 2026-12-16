@@ -204,6 +204,7 @@ impl Native {
         let took = format!("{:.1} s", start.elapsed().as_secs_f64());
         finish(readers);
         drop(group);
+        live.folder.built = SystemTime::now();
         let (dir, files) = (live.folder.root.clone(), &live.folder.files);
         let listed = std::mem::take(&mut *listed.lock().unwrap());
         let made = match status.success() {

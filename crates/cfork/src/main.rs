@@ -2,6 +2,7 @@
 
 mod agents;
 mod builds;
+mod caller;
 mod client;
 mod code;
 mod codex;
@@ -13,11 +14,13 @@ mod follow;
 mod found;
 mod git_out;
 mod health;
+mod hidden;
 mod hooks;
 mod ignores;
 mod imports;
 mod init;
 mod json;
+mod keeper;
 mod kinds;
 mod lacking;
 mod landing;
@@ -34,10 +37,14 @@ mod own;
 mod packages;
 mod patch;
 mod program;
+mod reading;
 mod repo;
 mod running;
 mod shell;
+mod shells;
 mod store;
+mod system;
+mod terminal;
 mod titles;
 mod tree;
 mod trust;
@@ -520,7 +527,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             let held = landing::hold(&repo, &copy, command.last().expect("not empty"))?;
             let dir = &held.path;
             args["dir"] = dir.to_str().context("a path that is not text")?.into();
-            let r = ask("check_prepare", args)?;
+            let r = landing::prepare(&repo, "check_prepare", &args)?;
             eprintln!(
                 "cfork: running on {} in {}{}",
                 r.data["view"].as_str().unwrap_or_default(),
@@ -573,7 +580,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 "dry": dry, "untested": untested,
             });
             if dry {
-                print(&ask("land_prepare", args)?.text);
+                print(&landing::prepare(&repo, "land_prepare", &args)?.text);
                 return Ok(ExitCode::SUCCESS);
             }
             if let Some(after) = after {
@@ -634,7 +641,11 @@ fn land(repo: &Repo, mut args: Value, test: Option<String>) -> Result<String> {
             args["dir"] = copy.path.to_str().context("a path that is not text")?.into();
             held = Some(copy);
         }
-        let plan = ask("land_prepare", args.clone())?.data;
+        let daemon::Response { text, data: plan, .. } =
+            landing::prepare(repo, "land_prepare", &args)?;
+        if !text.is_empty() {
+            eprintln!("cfork: landing{text}");
+        }
         if let (Some(test), Some(copy)) = (&test, &held) {
             let dir = &copy.path;
             give_modules(repo, dir);
@@ -659,7 +670,7 @@ fn land(repo: &Repo, mut args: Value, test: Option<String>) -> Result<String> {
                     "not landed: `{test}` failed on the tree to be committed, in {}{}{}",
                     dir.display(),
                     log.map(|l| landing::end_of(&l)).unwrap_or_default(),
-                    landing::not_there(plan["uses"].as_str().unwrap_or_default())
+                    plan["uses"].as_str().unwrap_or_default()
                 );
             }
         }
@@ -667,6 +678,9 @@ fn land(repo: &Repo, mut args: Value, test: Option<String>) -> Result<String> {
         match ask("land_finish", plan) {
             Err(e) if tries < 10 && e.to_string().contains(landing::MOVED) => {
                 eprintln!("cfork: somebody else committed meanwhile; once more on top of that");
+            }
+            Err(e) if tries < 10 && e.to_string().contains(landing::HIDDEN) => {
+                eprintln!("cfork: something in it was hidden meanwhile; once more without that");
             }
             done => return Ok(done?.text),
         }

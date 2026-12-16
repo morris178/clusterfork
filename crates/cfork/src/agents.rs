@@ -187,6 +187,13 @@ pub struct Agent {
     /// that started it has heard.
     #[serde(default)]
     pub left: Id,
+    /// What its commands start knows whose it is, by `CFORK_AGENT`. Not so in a session that began
+    /// before there was our hook.
+    #[serde(default)]
+    pub passed_on: bool,
+    /// What another hook does to commands of the whole session. Only a main agent has any.
+    #[serde(default)]
+    pub rewrites: Rewrites,
     #[serde(skip)]
     pub knows: BTreeMap<String, Know>,
 }
@@ -227,6 +234,16 @@ impl Agent {
             self.inbox.push(item);
         }
     }
+}
+
+/// What another hook of the person's makes of commands. Of two hooks that change the same one,
+/// Claude Code listens to the last to answer only.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Rewrites {
+    /// The programs of those commands. We leave them to that hook from then on.
+    pub programs: BTreeSet<String>,
+    /// What that hook puts before and after a command.
+    pub around: BTreeSet<(String, String)>,
 }
 
 /// An edit a harness tool is about to make, so that the file watcher does not take it for

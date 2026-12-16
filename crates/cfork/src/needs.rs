@@ -5,8 +5,8 @@
 use crate::code::kind;
 use crate::commands::{Reply, say};
 use crate::core::{Core, UNATTRIBUTED};
-use crate::follow::Project;
-use crate::found::{Have, Hit, Line, Theirs, is_door, reaches};
+use crate::follow::{Project, Step};
+use crate::found::{Have, Hit, Line, Theirs, is_door, lines_of, reaches};
 use crate::health::location;
 use crate::missing::{Missing, missing};
 use crate::model::is_below;
@@ -14,7 +14,7 @@ use crate::names;
 use crate::uses::asked;
 use crate::util;
 use anyhow::{Context, Result};
-use cfork_core::{At, Id, View};
+use cfork_core::{At, Id, Target, View};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -26,6 +26,20 @@ const PLACES: usize = 40;
 /// Work of others by author and file, with the names it is needed for.
 pub type Works = BTreeMap<(String, String), BTreeSet<String>>;
 
+/// Something that work uses and a commit of it would not have.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Need {
+    pub author: String,
+    pub path: String,
+    /// It stops a landing. What is only likely is named.
+    pub sure: bool,
+    /// What was taken out of the folder with `cfork hide` and has it. Empty if the folder has it.
+    pub hidden: BTreeSet<Target>,
+}
+
+/// With the names it is needed for.
+pub type Lack = BTreeMap<Need, BTreeSet<String>>;
+
 #[derive(Default)]
 pub struct Needs {
     /// Everything there was, what it needs of finished work, and what that builds on.
@@ -33,48 +47,22 @@ pub struct Needs {
     pub with: Works,
     /// Not in there, as whoever makes it is still at work.
     pub lacks: Works,
-    /// Of both, what isn't there at all without it: a name or a file. The rest was there before
-    /// and is only different now.
-    pub must: Works,
+    /// What would break a commit that has nothing of both. The rest was there before and is only
+    /// different now.
+    pub lack: Lack,
 }
 
 impl Core {
     /// The uncommitted lines of files as a view has them.
     pub fn lines_in(&self, at: &At, paths: &BTreeSet<String>) -> Vec<Line> {
-        let mut out = Vec::new();
+        let (mut out, reader) = (Vec::new(), self.model.reader(at));
         for path in paths {
-            let Some(text) = self.model.content(at, path).filter(|t| !t.contains(&0)) else {
-                continue;
-            };
-            let mut part_of = None;
-            // The definitions around a line, with their depth and whether others can't see inside.
-            let mut around: Vec<(usize, bool, String)> = Vec::new();
-            let blame = self.model.blame(at, path);
-            for (n, (line, why)) in util::lines(&text).into_iter().zip(blame).enumerate() {
-                if line.len() > 2000 {
-                    continue;
-                }
-                let depth = line.iter().take_while(|c| c.is_ascii_whitespace()).count();
-                let goes_on = |c: &u8| matches!(c, b'{' | b'}' | b')' | b']');
-                let first = line.get(depth);
-                if first.is_some_and(|c| !goes_on(c)) {
-                    around.retain(|a| a.0 < depth);
-                }
-                if let Some(name) = names::defines(path, line) {
-                    around.push((depth, !has_parts(line), name));
-                }
-                if first.is_none_or(|c| !goes_on(c)) {
-                    // A function within a function is nobody else's.
-                    let seen = around.iter().find(|a| a.1).or(around.last());
-                    part_of = seen.filter(|_| first.is_some()).map(|a| a.2.clone());
-                }
-                if why.edit == 0 || self.model.landed.contains(&why.edit) {
-                    continue;
-                }
-                let text = String::from_utf8_lossy(line).into_owned();
-                let (path, part_of) = (path.clone(), part_of.clone());
-                out.push(Line { path, at: n, edit: why.edit, part_of, text });
-            }
+            let found = reader.blame(path).filter(|f| !f.0.contains(&0));
+            let Some((text, blame)) = found else { continue };
+            out.extend(lines_of(path, &text, |n| {
+                let edit = blame.get(n)?.edit;
+                (edit != 0 && !self.model.landed.contains(&edit)).then_some(edit)
+            }));
         }
         out
     }
@@ -103,16 +91,25 @@ impl Core {
         let (merged, at) = (self.model.merged(), at.clone());
         let mut files = self.model.files(&merged);
         files.extend(self.model.files(&at));
-        let read =
-            move |path: &str| self.text_at(&merged, path).or_else(|| self.text_at(&at, path));
+        let (merged, at) = (self.model.reader(&merged), self.model.reader(&at));
+        let read = move |path: &str| merged.text(path).or_else(|| at.text(path));
         Project::new(files, Box::new(read))
     }
 
     /// Adds to edits what they need of others' finished work. An agent whose work uses a function
     /// that another one has just added could not run it without.
     pub fn needs(&self, own: BTreeSet<Id>, me: &str) -> Needs {
+        let at = At::set(self.model.landed.iter().chain(&own).copied(), self.model.pos());
+        self.needs_in(&self.project(&at), own, me)
+    }
+
+    /// The same with a project that knows the files of those edits.
+    pub fn needs_in(&self, project: &Project, own: BTreeSet<Id>, me: &str) -> Needs {
         let open = self.model.branches().filter(|b| !self.model.is_hidden(b));
-        let open: BTreeSet<Id> = open.flat_map(|b| self.model.unlanded(b)).collect();
+        let mut open: BTreeSet<Id> = open.flat_map(|b| self.model.unlanded(b)).collect();
+        // Single edits may be hidden, too, and that is for `needs_hidden`.
+        let away = self.model.away();
+        open.retain(|e| !away.contains(e));
         let paths = |of: &BTreeSet<Id>| of.iter().map(|&e| self.model.path_of_edit(e)).collect();
         let others: BTreeSet<Id> = open.difference(&own).copied().collect();
         let mut needs = Needs { all: own.clone(), ..Needs::default() };
@@ -121,6 +118,10 @@ impl Core {
         }
         let by: BTreeMap<Id, (String, bool)> =
             others.iter().map(|&e| (e, (self.author_of(e), self.is_finished(e, me)))).collect();
+        let mut by_file: BTreeMap<(&str, String), BTreeSet<Id>> = BTreeMap::new();
+        for (&e, (author, _)) in &by {
+            by_file.entry((author, self.model.path_of_edit(e))).or_default().insert(e);
+        }
         let merged = self.model.merged();
         let mut theirs = self.lines_in(&merged, &paths(&others));
         theirs.retain(|l| others.contains(&l.edit));
@@ -131,31 +132,59 @@ impl Core {
         };
         let mut at = view(&needs);
         let mut files = self.model.files(&at);
-        let project = self.project(&at);
         let mut lacks: BTreeMap<Id, (String, BTreeSet<String>)> = BTreeMap::new();
-        let mut must: BTreeSet<(String, String)> = BTreeSet::new();
         let mut new = own;
         while !new.is_empty() {
+            let mut along: BTreeSet<Id> = BTreeSet::new();
             let mut lines = self.lines_in(&at, &paths(&new));
             lines.retain(|l| new.contains(&l.edit));
             let mut by_path: BTreeMap<&str, Vec<&Line>> = BTreeMap::new();
             for line in &lines {
                 by_path.entry(&line.path).or_default().push(line);
             }
-            let own_text = |path: &str| self.text_at(&at, path);
-            let mut have = Have::new(&files, &own_text, &project, &theirs, &needs.all);
+            let reader = self.model.reader(&at);
+            let own_text = |path: &str| reader.text(path);
+            let mut have = Have::new(&files, &own_text, project, &theirs, &needs.all);
             let mut hits: BTreeSet<Hit> = BTreeSet::new();
+            let mut absent: BTreeSet<String> = BTreeSet::new();
             for (path, lines) in by_path {
                 let text = own_text(path).unwrap_or_default();
                 let numbers = lines.iter().map(|l| l.at).collect();
-                match asked(&project, path, &text, &numbers) {
-                    Some(asked) => hits.extend(have.answer(path, &asked)),
+                match asked(project, path, &text, &numbers) {
+                    Some(asked) => {
+                        hits.extend(have.answer(path, &asked));
+                        absent.extend(asked.steps.iter().filter_map(|step| match step {
+                            Step::File(f) | Step::Name(f, _) if !files.contains_key(f) => {
+                                Some(f.clone())
+                            }
+                            _ => None,
+                        }));
+                    }
                     None => hits.extend(have.by_name(path, &text, &lines)),
                 }
             }
+            // A file that others only moved, or that is empty, has no lines of theirs.
+            absent.retain(|path| !theirs.paths().any(|p| p == path));
+            let unseen = by_file.iter().filter(|((_, path), _)| absent.contains(path));
+            for ((author, path), edits) in unseen {
+                let edits: BTreeSet<Id> = edits.difference(&needs.all).copied().collect();
+                if edits.is_empty() {
+                    continue;
+                }
+                let (author, path) = (author.to_string(), path.clone());
+                if edits.iter().all(|e| by[e].1) {
+                    needs.with.entry((author.clone(), path.clone())).or_default();
+                    along.extend(edits);
+                } else {
+                    for edit in edits {
+                        lacks.entry(edit).or_insert_with(|| (path.clone(), BTreeSet::new()));
+                    }
+                }
+                let need = Need { author, path, sure: true, hidden: BTreeSet::new() };
+                needs.lack.entry(need).or_default();
+            }
             // Whose work in which file, and single lines.
             let mut wanted: BTreeSet<(&str, &str)> = BTreeSet::new();
-            let mut along: BTreeSet<Id> = BTreeSet::new();
             for hit in hits {
                 let line = &theirs.lines[hit.line];
                 let (author, finished) = &by[&line.edit];
@@ -169,10 +198,17 @@ impl Core {
                     let entry = lacks.entry(line.edit);
                     &mut entry.or_insert_with(|| (line.path.clone(), BTreeSet::new())).1
                 };
+                let name = Some(hit.name).filter(|n| !n.is_empty());
+                names.extend(name.clone());
                 if hit.must {
-                    must.insert((author.clone(), line.path.clone()));
+                    let need = Need {
+                        author: author.clone(),
+                        path: line.path.clone(),
+                        sure: hit.sure,
+                        hidden: BTreeSet::new(),
+                    };
+                    needs.lack.entry(need).or_default().extend(name);
                 }
-                names.extend(Some(hit.name).filter(|n| !n.is_empty()));
             }
             // All they did there, such as its imports, and how it is made known.
             along.extend(theirs.lines.iter().filter_map(|l| {
@@ -186,6 +222,9 @@ impl Core {
                 let along = wanted.contains(&(&author[..], &l.path[..])) || is_door();
                 (*finished && along).then_some(l.edit)
             }));
+            // What they only took out there has no lines.
+            let all = wanted.iter().filter_map(|&(a, path)| by_file.get(&(a, path.to_string())));
+            along.extend(all.flatten().copied());
             let all = needs.all.iter().copied().chain(along).collect();
             let all = self.model.land_set_of(all);
             new = all.difference(&needs.all).copied().collect();
@@ -200,11 +239,6 @@ impl Core {
         for (edit, (path, names)) in lacks {
             if !needs.all.contains(&edit) {
                 needs.lacks.entry((by[&edit].0.clone(), path)).or_default().extend(names);
-            }
-        }
-        for (whose, names) in needs.with.iter().chain(&needs.lacks) {
-            if must.contains(whose) {
-                needs.must.entry(whose.clone()).or_default().extend(names.iter().cloned());
             }
         }
         needs
@@ -234,7 +268,9 @@ impl Core {
         let at: At = serde_json::from_value(args["at"].clone())?;
         let missing: Vec<Missing> = serde_json::from_value(args["missing"].clone())?;
         let again: Vec<String> = serde_json::from_value(args["again"].clone())?;
-        let missing = self.who_has(&at, &missing, &again, me);
+        let hidden = self.who_hid(&at, &missing, me);
+        let missing = [self.who_has(&at, &missing, &again, me), hidden];
+        let missing = missing.into_iter().filter(|m| !m.is_empty()).collect::<Vec<_>>().join("\n");
         let files = self.model.files(&at);
         let has = |e: &Id| match &at.view {
             View::Set(all) => all.contains(e),
@@ -368,14 +404,6 @@ pub fn told(works: &Works) -> String {
         n => format!(" and {n} more"),
     };
     format!("{}{more}", all.join(", "))
-}
-
-/// Whether a line defines something whose parts others can use, such as the methods of a class.
-fn has_parts(line: &[u8]) -> bool {
-    let line = String::from_utf8_lossy(line);
-    ["class", "struct", "trait", "interface", "enum", "mod", "module"]
-        .iter()
-        .any(|w| line.split_whitespace().take(4).any(|l| l == *w))
 }
 
 // ---- in the command's own process ----

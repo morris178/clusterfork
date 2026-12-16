@@ -112,7 +112,14 @@ proptest! {
                 let resettled = authors.iter().filter(|&&a| a != 0).any(|&a| {
                     e.status(&now, a).unwrap().iter().any(|s| matches!(s, Status::Settled { by } if *by < id))
                 });
-                check!(s, showed || saw(&w.seen) || human && (told || released || resettled), "{l:?} removed unseen by {id}");
+                // Work that builds on what was yielded brings that back, and with it what it had
+                // been yielded to. That may push out a third edit, and an open clash names it.
+                let on = e.dependencies(id).unwrap();
+                let revived = on.iter().any(|&i| {
+                    e.status(&At::merged(id - 1), i).unwrap().contains(&Status::Withdrawn)
+                });
+                let excused = human && (told || released || resettled) || revived && told;
+                check!(s, showed || saw(&w.seen) || excused, "{l:?} removed unseen by {id}");
             }
 
             // What they deleted or replaced is gone from their copy.

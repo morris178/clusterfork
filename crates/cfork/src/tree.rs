@@ -6,12 +6,13 @@ use crate::util;
 use anyhow::{Context, Result};
 use rustix::fs::{CWD, RenameFlags, renameat_with};
 use rustix::io::Errno;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, Metadata};
-use std::io::{self, Read};
+use std::io;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+use unicode_normalization::UnicodeNormalization;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Stamp {
@@ -88,16 +89,62 @@ pub struct Tree {
     pub dirs: BTreeSet<PathBuf>,
     /// An editor still had a displaced file open for writing.
     pub retry: bool,
+    /// Changed, but somebody has them open for writing, so nobody knows yet what they will be.
+    pub busy: BTreeSet<String>,
     /// Closed empty files awaiting an Edit response. Their swap directories
     /// are still intact, so a restart will find them again.
     pub pending_empty: Vec<Replaced>,
+    /// `a.ts` and `A.ts` are the same file here, as on most Macs.
+    folds: bool,
+}
+
+/// The names in directories, to find out how a file is really called where capitals don't count.
+#[derive(Default)]
+struct Listing(HashMap<PathBuf, BTreeSet<String>>);
+
+impl Listing {
+    /// As much of the path as is there with the names it has there.
+    fn real(&mut self, root: &Path, path: &str) -> String {
+        let (mut at, mut out) = (root.to_path_buf(), Vec::new());
+        for name in path.split('/') {
+            let names = self.0.entry(at.clone()).or_insert_with(|| {
+                let all = fs::read_dir(&at).into_iter().flatten().flatten();
+                let all = all.filter_map(|e| e.file_name().into_string().ok());
+                all.map(|n| composed(&n)).collect()
+            });
+            let lower = name.to_lowercase();
+            let same = |n: &&String| n.to_lowercase() == lower;
+            let real = if names.contains(name) { None } else { names.iter().find(same) };
+            let real = real.map_or(name, String::as_str).to_string();
+            at.push(&real);
+            out.push(real);
+        }
+        out.join("/")
+    }
+}
+
+/// "ü" as one letter, as Git has it on macOS. Programs there also write it as "u" with dots, and
+/// both name the same file.
+fn composed(name: &str) -> String {
+    if name.is_ascii() { name.into() } else { name.nfc().collect() }
+}
+
+fn folds(dir: &Path) -> io::Result<bool> {
+    let probe = dir.join("probe-case");
+    fs::write(&probe, "")?;
+    let folds = dir.join("PROBE-CASE").exists();
+    fs::remove_file(probe)?;
+    Ok(folds)
 }
 
 fn stamp(m: &Metadata) -> Option<Stamp> {
     let nanos = |s: i64, n: i64| s as i128 * 1_000_000_000 + n as i128;
     let modified = nanos(m.mtime(), m.mtime_nsec());
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?;
-    (now.as_nanos() as i128 - modified > 20_000_000).then_some(Stamp {
+    // Some file systems have whole seconds, or only every other one.
+    let coarse = m.mtime_nsec() == 0 && m.ctime_nsec() == 0;
+    let sure_after = if coarse { 2_000_000_000 } else { 20_000_000 };
+    (now.as_nanos() as i128 - modified > sure_after).then_some(Stamp {
         size: m.len(),
         modified,
         changed: nanos(m.ctime(), m.ctime_nsec()),
@@ -112,14 +159,17 @@ fn is_exec(m: &Metadata) -> bool {
 impl Tree {
     pub fn new(root: &Path, git: &Path, tmp: PathBuf) -> Result<Tree> {
         fs::create_dir_all(&tmp).with_context(|| tmp.display().to_string())?;
+        let folds = folds(&tmp).with_context(|| tmp.display().to_string())?;
         Ok(Tree {
             root: root.into(),
             tmp,
+            folds,
             ignores: Ignores::new(root, git),
             known: BTreeMap::new(),
             unsaved: BTreeSet::new(),
             dirs: BTreeSet::new(),
             retry: true,
+            busy: BTreeSet::new(),
             pending_empty: Vec::new(),
         })
     }
@@ -175,7 +225,27 @@ impl Tree {
             dir.join(clean.file_name()?).strip_prefix(&self.root).map(Path::to_path_buf).ok()
         })?;
         let text = inside.to_str()?;
-        (!text.is_empty()).then(|| text.into())
+        if text.is_empty() {
+            return None;
+        }
+        let path = self.as_known(text.into());
+        if self.folds && !self.known.contains_key(&path) {
+            return Some(Listing::default().real(&self.root, &path));
+        }
+        Some(path)
+    }
+
+    /// The path with composed letters, unless Git has it otherwise.
+    fn as_known(&self, path: String) -> String {
+        if path.is_ascii() || !(self.folds || cfg!(target_os = "macos")) {
+            return path;
+        }
+        let inside = format!("{path}/");
+        let below = self.known.range(inside.clone()..).next();
+        if self.known.contains_key(&path) || below.is_some_and(|(p, _)| p.starts_with(&inside)) {
+            return path;
+        }
+        composed(&path)
     }
 
     // ---- reading ----
@@ -189,7 +259,8 @@ impl Tree {
         self.walk("", &mut seen, &mut out);
         // Known files in ignored places, and those that are gone.
         let rest: Vec<String> = self.known.keys().filter(|p| !seen.contains(*p)).cloned().collect();
-        out.extend(rest.iter().filter_map(|p| self.look(p)));
+        let mut names = Listing::default();
+        out.extend(rest.iter().filter_map(|p| self.look_for(p, &mut names)));
         out
     }
 
@@ -201,6 +272,7 @@ impl Tree {
             let name = entry.file_name();
             let (Some(name), Ok(kind)) = (name.to_str(), entry.file_type()) else { continue };
             let path = if dir.is_empty() { name.to_string() } else { format!("{dir}/{name}") };
+            let path = self.as_known(path);
             if kind.is_dir() {
                 // A repository of its own is not ours.
                 if !self.ignores.here(&path, true) && !entry.path().join(".git").exists() {
@@ -221,6 +293,7 @@ impl Tree {
             self.ignores.refresh();
         }
         let mut out: BTreeMap<String, Found> = BTreeMap::new();
+        let mut names = Listing::default();
         for path in paths {
             let is_dir = fs::symlink_metadata(self.root.join(path)).is_ok_and(|m| m.is_dir());
             if is_dir {
@@ -230,7 +303,7 @@ impl Tree {
                     out.extend(found.into_iter().map(|f| (f.path.clone(), f)));
                 }
             } else if self.known.contains_key(path) || !self.ignores.ignored(path, false) {
-                out.extend(self.look(path).map(|f| (path.clone(), f)));
+                out.extend(self.look_for(path, &mut names).map(|f| (path.clone(), f)));
             }
             // A directory that went takes its files along.
             let inside = format!("{path}/");
@@ -238,13 +311,24 @@ impl Tree {
                 self.known.range(inside.clone()..).take_while(|(p, _)| p.starts_with(&inside));
             let below: Vec<String> = below.map(|(p, _)| p.clone()).collect();
             if !is_dir {
-                out.extend(below.iter().filter_map(|p| Some((p.clone(), self.look(p)?))));
+                let found = |p: &String| Some((p.clone(), self.look_for(p, &mut names)?));
+                out.extend(below.iter().filter_map(found));
             }
         }
         out.into_values().collect()
     }
 
+    /// Looks at a path that nobody has read in its directory. A file whose name has other capitals
+    /// now is gone under the old one, although it could still be opened.
+    fn look_for(&mut self, path: &str, names: &mut Listing) -> Option<Found> {
+        if self.folds && self.known.contains_key(path) && names.real(&self.root, path) != path {
+            return Some(Found { path: path.into(), now: None });
+        }
+        self.look(path)
+    }
+
     fn look(&mut self, path: &str) -> Option<Found> {
+        self.busy.remove(path);
         let at = self.root.join(path);
         let gone = |known: bool| known.then(|| Found { path: path.into(), now: None });
         let known = self.known.get_mut(path);
@@ -272,7 +356,10 @@ impl Tree {
         }
         let bytes = match settled_read(&at) {
             Ok(Some(bytes)) => bytes,
-            Ok(None) => return None,
+            Ok(None) => {
+                self.busy.insert(path.into());
+                return None;
+            }
             Err(e) if e.kind() == io::ErrorKind::NotFound => return gone(known.is_some()),
             Err(e) => {
                 eprintln!("cannot read {}: {e}", at.display());
@@ -301,6 +388,17 @@ impl Tree {
         through: u64,
     ) -> Result<Option<Replaced>> {
         let at = self.root.join(path);
+        if self.folds && !self.known.contains_key(path) {
+            let other = Listing::default().real(&self.root, path);
+            if other != path && want.is_none() {
+                return Ok(None);
+            }
+            // Only its capitals change. What is put there now would keep the old name.
+            if self.known.contains_key(&other) && self.put(&other, None, through)?.is_some() {
+                // Somebody's bytes, which `sweep` finds.
+                self.retry = true;
+            }
+        }
         let here = match fs::symlink_metadata(&at) {
             Ok(m) if m.is_file() => Some(m),
             Ok(_) => anyhow::bail!("{} is not a regular file; left alone", at.display()),
@@ -437,7 +535,8 @@ impl Tree {
 /// duration of this single read. Closing the descriptor releases the lease.
 pub fn settled_read(at: &Path) -> io::Result<Option<Vec<u8>>> {
     #[cfg(target_os = "linux")]
-    {
+    if !crate::system::like_macos() {
+        use std::io::Read;
         use std::os::fd::AsRawFd;
         use std::sync::{Arc, OnceLock, atomic::AtomicBool};
         // A competing open sends SIGIO. No signal handling work is needed:
@@ -501,5 +600,104 @@ mod tests {
         tree.adopt("a.txt", Some((util::hash(&first), false)));
         let found = tree.check(&BTreeSet::from(["a.txt".to_string()]));
         assert_eq!(found[0].now, Some((b"done\n".to_vec(), false)));
+    }
+    /// A folder where capitals don't count, or `None`: see `tests/like-macos.sh`.
+    fn folding() -> Option<(tempfile::TempDir, PathBuf, Tree)> {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, tmp) = (dir.path().join("project"), dir.path().join("tmp"));
+        fs::create_dir_all(root.join(".git")).unwrap();
+        let tree = Tree::new(&root, &root.join(".git"), tmp).unwrap();
+        tree.folds.then_some((dir, root, tree))
+    }
+
+    /// Records what is found, as the caller does.
+    fn settle(tree: &mut Tree) -> Vec<(String, bool)> {
+        let found = tree.scan();
+        for f in &found {
+            let now = f.now.as_ref().map(|(bytes, exec)| (util::hash(bytes), *exec));
+            tree.adopt(&f.path, now);
+        }
+        let mut found: Vec<_> = found.into_iter().map(|f| (f.path, f.now.is_some())).collect();
+        found.sort();
+        found
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let all = fs::read_dir(dir).unwrap().flatten();
+        let mut all: Vec<_> = all.map(|e| e.file_name().into_string().unwrap()).collect();
+        all.sort();
+        all
+    }
+
+    #[test]
+    fn a_path_is_what_the_folder_calls_it() {
+        let Some((_dir, root, mut tree)) = folding() else { return };
+        fs::create_dir(root.join("Src")).unwrap();
+        fs::write(root.join("Src/App.ts"), "one\n").unwrap();
+        // Both before it is known and after.
+        for _ in 0..2 {
+            for asked in ["Src/App.ts", "src/app.ts", "SRC/../src/APP.ts"] {
+                assert_eq!(tree.relative(&root.join(asked)).unwrap(), "Src/App.ts");
+            }
+            settle(&mut tree);
+        }
+        assert_eq!(tree.relative(&root.join("src/New.ts")).unwrap(), "Src/New.ts");
+        assert_eq!(tree.relative(&root.join("none/A/b")).unwrap(), "none/A/b");
+    }
+
+    #[test]
+    fn other_capitals_are_another_name() {
+        let Some((_dir, root, mut tree)) = folding() else { return };
+        fs::write(root.join("app.ts"), "one\n").unwrap();
+        settle(&mut tree);
+        // In two steps, as Linux does nothing in one.
+        fs::rename(root.join("app.ts"), root.join("x")).unwrap();
+        fs::rename(root.join("x"), root.join("App.ts")).unwrap();
+        let both = BTreeSet::from(["App.ts".to_string(), "app.ts".to_string()]);
+        let found = tree.check(&both);
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert_eq!(settle(&mut tree), [("App.ts".into(), true), ("app.ts".into(), false)]);
+        assert_eq!(settle(&mut tree), []);
+        // And back, by us, in whatever order.
+        tree.put("app.ts", Some((b"one\n", false)), 1).unwrap();
+        tree.put("App.ts", None, 1).unwrap();
+        assert_eq!(names(&root), [".git", "app.ts"]);
+        assert_eq!(fs::read(root.join("app.ts")).unwrap(), b"one\n");
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(settle(&mut tree), []);
+    }
+
+    #[test]
+    fn what_somebody_saved_meanwhile_is_kept_when_capitals_change() {
+        let Some((_dir, root, mut tree)) = folding() else { return };
+        fs::write(root.join("app.ts"), "one\n").unwrap();
+        settle(&mut tree);
+        fs::write(root.join("app.ts"), "by hand\n").unwrap();
+        tree.sweep().unwrap();
+        tree.put("App.ts", Some((b"two\n", false)), 1).unwrap();
+        let found = tree.sweep().unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].found.path, "app.ts");
+        assert_eq!(found[0].found.now.as_ref().unwrap().0, b"by hand\n");
+        assert_eq!(names(&root), [".git", "App.ts"]);
+    }
+
+    #[test]
+    fn an_umlaut_is_one_letter_however_it_is_written() {
+        let Some((_dir, root, mut tree)) = folding() else { return };
+        let (one, two) = ("\u{fc}bung", "u\u{308}bung");
+        fs::create_dir(root.join(two)).unwrap();
+        fs::write(root.join(two).join("a\u{308}.md"), "one\n").unwrap();
+        let path = format!("{one}/\u{e4}.md");
+        assert_eq!(settle(&mut tree), [(path.clone(), true)]);
+        assert_eq!(settle(&mut tree), []);
+        for dir in [one, two] {
+            assert_eq!(tree.relative(&root.join(dir).join("\u{e4}.md")).unwrap(), path);
+        }
+        // Git has it the other way here.
+        let odd = "o\u{308}.md";
+        fs::write(root.join(odd), "two\n").unwrap();
+        tree.adopt(odd, Some((util::hash(b"two\n"), false)));
+        assert_eq!(settle(&mut tree), []);
     }
 }

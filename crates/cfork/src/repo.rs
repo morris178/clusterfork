@@ -54,16 +54,16 @@ impl Repo {
         Ok(paths.map(|s| String::from_utf8_lossy(s).into_owned()).collect())
     }
 
-    /// Unix socket paths are short, project paths are not.
+    /// Unix socket paths are short, project paths are not, and on macOS neither is the folder for
+    /// temporary files.
     pub fn socket(&self) -> PathBuf {
-        let dir = match std::env::var_os("XDG_RUNTIME_DIR") {
-            Some(dir) if Path::new(&dir).is_dir() => PathBuf::from(dir).join("cfork"),
-            _ => std::env::temp_dir().join(format!("cfork-{}", rustix::process::getuid().as_raw())),
-        };
-        dir.join(format!(
-            "{}.sock",
-            &crate::util::hash(self.git.as_os_str().as_encoded_bytes())[..16]
-        ))
+        let hash = crate::util::hash(self.git.as_os_str().as_encoded_bytes());
+        let name = format!("{}.sock", &hash[..16]);
+        let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+        let runtime = runtime.filter(|dir| dir.is_dir()).map(|dir| dir.join("cfork"));
+        let own = format!("cfork-{}", rustix::process::getuid().as_raw());
+        let places = [crate::system::temporary().join(&own), Path::new("/tmp").join(&own)];
+        first_short(runtime.into_iter().chain(places), &name)
     }
 
     /// Where views other than merged live as real directories. Outside the project, so that no
@@ -202,17 +202,26 @@ impl Repo {
         match self.git_commands() {
             Some(running) if !running.is_empty() => running.iter().any(|c| moves_files(c)),
             // A program with a Git of its own, or no way to tell. A lock that stays was left by
-            // a crash.
-            _ => {
-                let made =
-                    std::fs::metadata(self.git.join("index.lock")).and_then(|m| m.modified());
-                made.is_ok_and(|t| t.elapsed().unwrap_or_default() < Duration::from_secs(30))
+            // a crash. Git has one on the index while it writes files, then on what moves with
+            // HEAD. In between are moments without one, which only the list of commands can show.
+            running => {
+                let young = |at: &Path, age: Duration| {
+                    let made = std::fs::metadata(at).and_then(|m| m.modified());
+                    made.is_ok_and(|t| t.elapsed().unwrap_or_default() < age)
+                };
+                let mut locks = ["index.lock", "ORIG_HEAD.lock", "HEAD.lock"].iter();
+                locks.any(|l| young(&self.git.join(l), Duration::from_secs(30)))
+                    // The folder has the time when a lock came or went.
+                    || running.is_none() && young(&self.git, Duration::from_millis(100))
             }
         }
     }
 
     /// The Git commands that are running in this folder. `None` where that cannot be found out.
     fn git_commands(&self) -> Option<Vec<String>> {
+        if crate::system::like_macos() {
+            return None;
+        }
         std::fs::metadata("/proc/self/comm").ok()?;
         let mut out = Vec::new();
         for entry in std::fs::read_dir("/proc").ok()?.flatten() {
@@ -252,6 +261,19 @@ impl Repo {
         let name = name.or_else(|| self.text(&["config", "user.name"]).ok());
         name.and_then(|n| crate::util::slug(&n)).unwrap_or_else(|| "human".into())
     }
+}
+
+/// The first of these directories where the path of a socket is not too long. With the zero at its
+/// end it may have 104 bytes on macOS, and 108 on Linux.
+fn first_short(places: impl IntoIterator<Item = PathBuf>, name: &str) -> PathBuf {
+    let mut last = PathBuf::new();
+    for dir in places {
+        last = dir.join(name);
+        if last.as_os_str().len() < 104 {
+            break;
+        }
+    }
+    last
 }
 
 /// Aliases and unknown commands may.
@@ -334,4 +356,25 @@ pub fn output(command: &mut Command, input: Option<&[u8]>) -> Result<Vec<u8>> {
         bail!("{command:?}: {}", String::from_utf8_lossy(&out.stderr).trim());
     }
     Ok(out.stdout)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_path_of_a_socket_is_short() {
+        let name = "0123456789abcdef.sock";
+        let pick = |dirs: &[&str]| first_short(dirs.iter().map(PathBuf::from), name);
+        // As a program gets it on a Mac, and one of our tests.
+        let mac = "/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000/T";
+        assert!(pick(&[&format!("{mac}/cfork-501"), "/tmp/cfork-501"]).starts_with(mac));
+        let test = format!("/private{mac}/.tmpAbCdEf/home/run/cfork");
+        assert_eq!(pick(&[&test, "/tmp/cfork-501"]), Path::new("/tmp/cfork-501").join(name));
+        let longest = format!("/{}", "x".repeat(103 - 1 - 1 - name.len()));
+        for dir in [longest.clone(), format!("{longest}x")] {
+            let at = Path::new(&dir).join(name);
+            assert_eq!(pick(&[&dir, "/tmp"]) == at, at.as_os_str().len() == 103);
+        }
+    }
 }

@@ -44,6 +44,7 @@ rm -rf "$try"
 
 mkdir -p "$to/$name"
 cp "$cfork" LICENSE-MIT LICENSE-APACHE crates/cfork/README.md "$to/$name"
-tar -czf "$to/$name.tar.gz" -C "$to" "$name"
+# On macOS `tar` would add a file `._cfork` with what the file system notes about it.
+COPYFILE_DISABLE=1 tar -czf "$to/$name.tar.gz" -C "$to" "$name"
 rm -r "${to:?}/$name"
 ls -l "$to/$name.tar.gz"

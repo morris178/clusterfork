@@ -2,7 +2,7 @@
 
 mod harness;
 
-use harness::{Agent, Project, wait_for};
+use harness::{Agent, CFORK, Project, Run, wait_for, without_proc};
 use serde_json::json;
 use std::process::Command;
 use std::time::Duration;
@@ -29,6 +29,14 @@ fn messages(p: &Project) -> Vec<String> {
         .collect();
     all.sort();
     all
+}
+
+/// Each is told of the end of its command when that comes, whatever the others are at.
+fn finish(runs: Vec<(&Agent, Run)>) -> Vec<String> {
+    std::thread::scope(|s| {
+        let all: Vec<_> = runs.into_iter().map(|(a, run)| s.spawn(move || a.finish(run))).collect();
+        all.into_iter().map(|t| t.join().unwrap()).collect()
+    })
 }
 
 #[test]
@@ -131,6 +139,7 @@ fn scripts() -> Project {
         SAY,
         ("outer.sh", "sh say.sh W\n:\n"),
         ("leaves.sh", "nohup sh outer.sh >/dev/null 2>&1 &\n"),
+        ("quits.sh", "setsid sh outer.sh >/dev/null 2>&1 &\nsleep 0.05\n"),
         ("deep.sh", "if [ $1 = 0 ]; then sh say.sh W; else sh deep.sh $(($1 - 1)); fi\n:\n"),
         ("Makefile", "say:\n\t@sh say.sh W\n"),
     ])
@@ -153,7 +162,7 @@ fn a_script_in_several_agents_at_once() {
             }
             let runs: Vec<_> = all.iter().map(|a| (a, a.start(way))).collect();
             go(&p);
-            let said: Vec<String> = runs.into_iter().map(|(a, run)| a.finish(run)).collect();
+            let said = finish(runs);
             assert!(all_said(&p, "W"), "{way}, {before}: {said:?} {:?}", messages(&p));
         }
     }
@@ -188,30 +197,321 @@ fn a_script_that_outlives_its_shell() {
     }
 }
 
-/// Nothing is left then that would tell whose it is. It isn't booked under anybody, and the agent
-/// learns what to do instead.
+fn errors(p: &Project) -> String {
+    std::fs::read_to_string(p.root.join("../errors")).unwrap_or_default()
+}
+
+const REFUSED: &str = "which agent of this session";
+
+/// Has these run the same command at the same moment until each has said its word. A shell that
+/// was gone before anybody saw it is refused, so there may be more than one try. But in none of
+/// them may somebody say what another one has.
+fn each_says(p: &Project, all: &[&Agent], names: &[&str], way: &str) {
+    let of = |name: &str| messages(p).iter().filter(|m| **m == format!("{name}: W")).count();
+    let mut left: Vec<usize> = (0..all.len()).collect();
+    for _ in 0..10 {
+        let before = NAMES.map(of);
+        let many = messages(p).len() + left.len();
+        for file in ["../go", "../errors"] {
+            std::fs::write(p.root.join(file), "").unwrap();
+        }
+        std::fs::remove_file(p.root.join("../go")).unwrap();
+        finish(left.iter().map(|i| (all[*i], all[*i].start(way))).collect());
+        go(p);
+        let refused = || errors(p).matches(REFUSED).count();
+        let until = std::time::Instant::now() + Duration::from_secs(30);
+        while messages(p).len() + refused() < many {
+            assert!(std::time::Instant::now() < until, "{way}: {left:?} {}", errors(p));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        for (name, before) in NAMES.iter().zip(before) {
+            let most = usize::from(left.iter().any(|i| names[*i] == *name));
+            assert!(of(name) <= before + most, "{way}: {name} {:?}", messages(p));
+        }
+        left.retain(|i| {
+            of(names[*i]) == before[NAMES.iter().position(|n| *n == names[*i]).unwrap()]
+        });
+        if left.is_empty() {
+            return;
+        }
+    }
+    // `setsid` at once: what would show whose it is may be gone in less time than anybody needs to
+    // look, again and again. Then it stays refused.
+    let is_lost = way.starts_with("setsid");
+    assert!(is_lost, "{way}: {left:?} {} {:?}", errors(p), messages(p));
+}
+
+/// A session that began before there was anything in front of its commands. The shell of each has
+/// ended by the time its script asks who it is.
 #[test]
 fn a_script_that_outlives_its_shell_in_an_older_session() {
+    if without_proc() {
+        return;
+    }
+    let ways = LEFT.iter().copied().chain([
+        "setsid sh say.sh W >/dev/null 2>&1 &",
+        "setsid -f sh outer.sh >/dev/null 2>&1",
+        "sh quits.sh",
+        "sh say.sh W >/dev/null 2>&1 & disown; cfork status >/dev/null",
+    ]);
+    for way in ways {
+        for at_once in [false, true] {
+            // `cfork status` has only the last few messages, so each has its own project.
+            let p = scripts();
+            let [main, one, two] = three(&p);
+            main.began_before();
+            main.bash("sleep 0.2");
+            if at_once {
+                each_says(&p, &[&main, &one, &two], &NAMES, way);
+                continue;
+            }
+            for (agent, name) in [&main, &one, &two].into_iter().zip(NAMES) {
+                each_says(&p, &[agent], &[name], way);
+            }
+        }
+    }
+}
+
+/// What was seen is still known to the next daemon.
+#[test]
+fn what_outlives_its_shell_outlives_the_daemon() {
+    if without_proc() {
+        return;
+    }
     let p = scripts();
     let all = three(&p);
     all[0].began_before();
+    // The real one is found by its time, but here that file is in no usual place. The first shell
+    // that is seen shows which it is, and the next ones wait there.
+    all[0].bash("sleep 0.2");
     for agent in &all {
         agent.bash(LEFT[0]);
     }
+    p.restart();
     go(&p);
-    let errors = || std::fs::read_to_string(p.root.join("../errors")).unwrap_or_default();
-    wait_for(|| errors().lines().count() == 3, Duration::from_secs(20));
+    let refused = || errors(&p).matches(REFUSED).count();
+    wait_for(|| messages(&p).len() + refused() == 3, Duration::from_secs(30));
+    let said = messages(&p);
+    assert!(NAMES.iter().all(|n| said.iter().filter(|m| **m == format!("{n}: W")).count() <= 1));
+    assert!(said.len() >= 2, "{said:?} {}", errors(&p));
+}
+
+/// Nobody has seen its shell, as it is where there is no `/proc`. It isn't booked under anybody,
+/// and the agent learns what to do instead.
+#[test]
+fn a_script_of_nobody_known() {
+    let p = scripts();
+    let [main, _one, two] = three(&p);
+    // As the shell of an agent has it, but without that shell.
+    let say = |agent: &Agent| {
+        let mut c = agent.claude("sh", "agent");
+        // SAFETY: one system call.
+        unsafe {
+            std::os::unix::process::CommandExt::pre_exec(&mut c, || {
+                Ok(rustix::process::setsid().map(drop)?)
+            });
+        }
+        let mut child = c.args(["-c", "nohup sh say.sh W >/dev/null 2>&1 &"]).spawn().unwrap();
+        child.wait().unwrap();
+    };
+    go(&p);
+    say(&main);
+    wait_for(|| errors(&p).contains(REFUSED), Duration::from_secs(20));
+    assert!(errors(&p).contains("without `&`, `nohup` or `setsid`"), "{}", errors(&p));
     assert_eq!(messages(&p), [""; 0]);
-    assert!(errors().contains("which agent of this session"), "{}", errors());
-    assert!(errors().contains("without `&` or `nohup`"), "{}", errors());
-    all[2].bash("sh say.sh W");
+    two.bash("sh say.sh W");
     assert_eq!(messages(&p), ["build-shop-page/helper-2: W"]);
     // Where there are no subagents there is nothing to mix up.
     let alone = p.agent("write the notes");
-    alone.began_before();
-    alone.bash(LEFT[0]);
+    say(&alone);
     wait_for(|| messages(&p).len() == 2, Duration::from_secs(20));
     assert!(messages(&p).contains(&"write-notes: W".into()), "{:?}", messages(&p));
+}
+
+/// Claude Code starts hooks and servers itself. They have the variables of the session, whoever
+/// they are for.
+#[test]
+fn a_hook_of_the_persons_that_calls_cfork() {
+    let p = scripts();
+    let [main, one, two] = three(&p);
+    let say = |who: Option<&str>| {
+        let mut c = main.claude(CFORK, "harness");
+        c.args(["tell", "human", "W"]).envs(who.map(|w| ("CFORK_SESSION", w)));
+        let out = c.output().unwrap();
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    let said = say(None);
+    assert!(said.contains(REFUSED) && said.contains("CFORK_SESSION"), "{said}");
+    assert_eq!(messages(&p), [""; 0]);
+    say(Some(&one.key()));
+    assert_eq!(messages(&p), ["build-shop-page/helper: W"]);
+    // Nobody else can be meant once they are done.
+    for agent in [&one, &two] {
+        stops(agent, false);
+    }
+    assert_eq!(say(None), "");
+    assert_eq!(messages(&p).len(), 2);
+    assert!(messages(&p).contains(&"build-shop-page: W".into()), "{:?}", messages(&p));
+}
+
+/// As it happened with the real one: a subagent was at work when another agent ran `cfork init`.
+/// What it had begun before was taken for the main agent's.
+#[test]
+fn a_command_that_no_hook_has_told_of() {
+    let p = scripts();
+    go(&p);
+    // Nobody knows of its subagents.
+    let early = p.without_hooks();
+    early.has_had_subagents();
+    early.run_untold("sh say.sh W");
+    assert!(errors(&p).contains("no hook has told of this command"), "{}", errors(&p));
+    // The hooks have come meanwhile.
+    let [main, one, _two] = three(&p);
+    main.began_before();
+    one.run_untold("sh say.sh W");
+    assert_eq!(errors(&p).matches(REFUSED).count(), 2, "{}", errors(&p));
+    assert_eq!(messages(&p), [""; 0]);
+    // With hooks from the start it is the person, who has typed it for the main agent to see.
+    let later = p.agent("write the notes");
+    later.subagent("general-purpose").bash("true");
+    later.run_untold("sh say.sh W");
+    assert_eq!(messages(&p), ["write-notes: W"], "{}", errors(&p));
+}
+
+/// A tool of our server has the call that it is for. Without that it is as with hooks.
+#[test]
+fn a_tool_knows_its_call() {
+    let p = scripts();
+    let [main, one, _two] = three(&p);
+    let mut mcp = p.mcp_of(main.claude(CFORK, "harness"));
+    let (input, tool) = (json!({ "to": "human", "text": "W" }), "mcp__cfork__tell");
+    one.hook(
+        "PreToolUse",
+        json!({ "tool_name": tool, "tool_input": input, "tool_use_id": "toolu_one" }),
+    );
+    let said = mcp.call_for("tell", input.clone(), "toolu_one");
+    assert_eq!(messages(&p), ["build-shop-page/helper: W"], "{said}");
+    let said = mcp.call("tell", input);
+    assert!(said.contains(REFUSED), "{said}");
+    assert_eq!(messages(&p).len(), 1);
+}
+
+/// What an agent looks for is not what it has signed.
+#[test]
+fn a_signature_that_a_command_is_about() {
+    for before in [false, true] {
+        let p = scripts();
+        let [main, one, two] = three(&p);
+        if before {
+            main.began_before();
+        }
+        let id = one.key().split_once('/').unwrap().1.to_string();
+        go(&p);
+        let about = format!("grep -rn '# cfork agent {id}' Makefile; sh say.sh W");
+        main.bash(&about);
+        assert_eq!(messages(&p), ["build-shop-page: W"], "{}", errors(&p));
+        two.bash(&about);
+        assert_eq!(messages(&p), ["build-shop-page/helper-2: W", "build-shop-page: W"]);
+        let left = format!("echo '# cfork agent {id}'; nohup sh say.sh W >/dev/null 2>&1 &");
+        let refused = || errors(&p).matches(REFUSED).count();
+        main.bash(&left);
+        wait_for(|| messages(&p).len() + refused() == 3, Duration::from_secs(20));
+        assert!(!messages(&p).contains(&"build-shop-page/helper: W".into()), "{:?}", messages(&p));
+    }
+}
+
+/// A program that an agent has started in a terminal of its own, such as `tmux`, has the
+/// variables of that agent for as long as it runs, and later a person uses it. On macOS `script`
+/// takes other words, and there is no `setsid`.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_terminal_that_an_agent_has_opened() {
+    if Command::new("script").arg("-V").output().is_err() {
+        return;
+    }
+    let p = scripts();
+    let main = p.agent("build the shop page");
+    let terminal = "setsid -f script -qc 'sh say.sh W' /dev/null >/dev/null 2>&1";
+    main.bash(terminal);
+    // As long as the shell is there, it would be a part of the command.
+    go(&p);
+    wait_for(|| errors(&p).contains(REFUSED), Duration::from_secs(20));
+    assert!(errors(&p).contains("a person may be typing"), "{}", errors(&p));
+    assert_eq!(messages(&p), [""; 0]);
+    // So it is here, where the shell waits for it.
+    main.bash("script -qc 'sh say.sh W' /dev/null");
+    assert_eq!(messages(&p), ["build-shop-page: W"], "{}", errors(&p));
+}
+
+/// `env -i`, `tox` and others start programs without the variables of the agent. Those of its
+/// shell are in `/proc`.
+#[test]
+fn a_command_without_variables() {
+    if without_proc() {
+        return;
+    }
+    for before in [false, true] {
+        let p = scripts();
+        let [main, one, two] = three(&p);
+        if before {
+            main.began_before();
+        }
+        let way = "env -i HOME=\"$HOME\" PATH=\"$PATH\" XDG_CACHE_HOME=\"$XDG_CACHE_HOME\" \
+                   XDG_RUNTIME_DIR=\"$XDG_RUNTIME_DIR\" sh say.sh W";
+        let runs = [&main, &one, &two].map(|a| (a, a.start(way)));
+        go(&p);
+        let said = finish(runs.into());
+        assert!(all_said(&p, "W"), "{before}: {said:?} {} {:?}", errors(&p), messages(&p));
+    }
+}
+
+/// A third command ended while nobody could say which of two the first shell runs. Once the second
+/// one has its own shell, that is clear.
+#[test]
+fn a_shell_that_is_clear_only_later() {
+    if without_proc() {
+        return;
+    }
+    let p = scripts();
+    let [main, one, two] = three(&p);
+    main.began_before();
+    let way = "env -i HOME=\"$HOME\" PATH=\"$PATH\" XDG_CACHE_HOME=\"$XDG_CACHE_HOME\" \
+               XDG_RUNTIME_DIR=\"$XDG_RUNTIME_DIR\" sh say.sh W";
+    let first = main.start(way);
+    let second = two.start_after(way, || drop(one.bash("sleep 0.1")));
+    std::thread::sleep(Duration::from_millis(300));
+    go(&p);
+    let said = finish(vec![(&main, first), (&two, second)]);
+    assert_eq!(messages(&p).len(), 2, "{said:?} {} {:?}", errors(&p), messages(&p));
+    assert!(messages(&p).contains(&"build-shop-page: W".into()), "{:?}", messages(&p));
+}
+
+/// One agent in the shell of another one has the variables of both.
+#[test]
+fn an_agent_in_the_shell_of_another_one() {
+    let p = scripts();
+    let [main, one, _two] = three(&p);
+    go(&p);
+    // Another Claude Code replaces the variables, but not `CFORK_AGENT` where it has no hooks.
+    let inner = p.agent("write the notes");
+    let mut c = inner.claude("bash", "agent");
+    c.env("CFORK_AGENT", one.key()).args(["-c", "eval 'sh say.sh W' < /dev/null && true"]);
+    c.output().unwrap();
+    assert_eq!(messages(&p), ["write-notes: W"], "{}", errors(&p));
+    // Codex, which a subagent has started. The name of the program is all that tells.
+    std::fs::write(p.root.join("../codex"), "#!/bin/sh\nsh -c 'sh say.sh W; true'\n:\n").unwrap();
+    p.cfork(&["status"]);
+    let codex = "export CODEX_SESSION_ID=codex-1 CODEX_THREAD_ID=codex-1; sh ../codex exec";
+    one.bash(codex);
+    let said = messages(&p);
+    assert_eq!(said.len(), 2, "{said:?} {}", errors(&p));
+    assert!(!said.iter().any(|m| m.starts_with("build-shop-page")), "{said:?}");
+    // Those of an outer Codex, in a command of Claude Code.
+    let codex = "export CODEX_SESSION_ID=codex-1 CODEX_THREAD_ID=codex-1; sh say.sh W";
+    finish(vec![(&one, one.start(codex)), (&main, main.start(codex))]);
+    let said = messages(&p);
+    let of = |name: &str| said.iter().filter(|m| **m == format!("{name}: W")).count();
+    assert_eq!((of(NAMES[0]), of(NAMES[1])), (1, 1), "{said:?} {}", errors(&p));
 }
 
 /// Part of what one runs is all that another one runs.
@@ -253,13 +553,13 @@ fn a_script_that_lands() {
         }
         let runs: Vec<_> = all.iter().map(|a| (a, a.start("sh ./land.sh"))).collect();
         go(&p);
-        for ((agent, run), (name, file)) in
-            runs.into_iter().zip(NAMES.iter().zip(["main", "one", "two"]))
+        let all_said = finish(runs);
+        for (said, (name, file)) in
+            all_said.into_iter().zip(NAMES.iter().zip(["main", "one", "two"]))
         {
-            let said = agent.finish(run);
             assert!(said.contains(&format!("Landed {name} as")), "{said}");
-            assert_eq!(said.lines().filter(|l| l.ends_with(".txt")).count(), 1, "{said}");
-            assert!(said.contains(&format!("{file}.txt")), "{said}");
+            // With what others have landed by then, which is no secret.
+            assert!(said.lines().any(|l| l == format!("{file}.txt")), "{said}");
         }
         let log = p.git(&["log", "--name-only", "--format=%b", "-3"]);
         for (name, file) in NAMES.iter().zip(["main", "one", "two"]) {
@@ -271,26 +571,77 @@ fn a_script_that_lands() {
 }
 
 /// Of two hooks that change a command only one gets its way. If that is not ours, the subagent's
-/// command must not pass for one of the main agent.
+/// command must not pass for one of the main agent, the first one included.
 #[test]
 fn a_hook_that_takes_the_signature_off() {
-    let p = scripts();
-    let [main, one, two] = three(&p);
     let (way, other) = ("sh say.sh W", "env sh say.sh W");
-    let runs = [(&main, main.start(way)), (&one, one.start_rewritten(way, other))];
-    go(&p);
-    let said = runs.map(|(agent, run)| agent.finish(run));
-    assert_eq!(messages(&p), ["build-shop-page: W"], "{said:?}");
-    assert!(p.file("../errors").contains("which agent of this session"), "{said:?}");
-    // By now it is known that a signature can be missing. A single one that fits is it.
-    let run = two.start_rewritten(way, other);
-    two.finish(run);
-    assert_eq!(messages(&p), ["build-shop-page/helper-2: W", "build-shop-page: W"]);
-    // Also if that hook leaves the text as it is.
-    let run = one.start_rewritten(way, way);
-    one.finish(run);
-    assert_eq!(messages(&p).len(), 3);
-    assert_eq!(messages(&p)[1], "build-shop-page/helper: W");
+    for before in [false, true] {
+        let p = scripts();
+        let [main, one, two] = three(&p);
+        if before {
+            main.began_before();
+        }
+        // Nobody can know yet what that hook does. Both are at the same thing, so neither of
+        // them may be taken for the other.
+        go(&p);
+        let said = finish(vec![(&main, main.start(way)), (&one, one.start_rewritten(way, other))]);
+        let named = messages(&p);
+        assert!(!named.contains(&"build-shop-page/helper: W".into()), "{named:?} {said:?}");
+        assert!(named.len() <= 1 && errors(&p).contains(REFUSED), "{named:?} {said:?}");
+        // By now it is known what it makes of a command. Who has it alone gets it.
+        let of = |name: &str| messages(&p).iter().filter(|m| **m == format!("{name}: W")).count();
+        let n = named.len();
+        for (i, agent) in [&main, &one, &two].into_iter().enumerate() {
+            agent.finish(agent.start_rewritten(way, other));
+            assert_eq!(messages(&p).len(), n + 1 + i, "{}", errors(&p));
+            assert_eq!(of(NAMES[i]), 1 + if i == 0 { n } else { 0 }, "{:?}", messages(&p));
+        }
+        // Also if that hook leaves the text as it is.
+        one.finish(one.start_rewritten(way, way));
+        assert_eq!(of(NAMES[1]), 2, "{:?}", messages(&p));
+        // Others are at something else meanwhile.
+        let apart = format!("{other}; true");
+        let runs = vec![
+            (&main, main.start_rewritten(way, other)),
+            (&two, two.start_rewritten(&format!("{way}; true"), &apart)),
+        ];
+        let said = finish(runs);
+        let wrong = of(NAMES[0]) > n + 2 || of(NAMES[1]) > 2 || of(NAMES[2]) > 2;
+        assert!(!wrong, "{said:?} {:?}", messages(&p));
+    }
+}
+
+/// The very first command that such a hook has changed, so that nothing in it is as it was.
+#[test]
+fn a_hook_that_makes_something_else_of_a_command() {
+    for before in [false, true] {
+        for other in ["cat say.sh | sh -s W", "eval \"$(echo c2ggc2F5LnNoIFc= | base64 -d)\""] {
+            let p = scripts();
+            let [main, one, two] = three(&p);
+            if before {
+                main.began_before();
+            }
+            go(&p);
+            one.finish(one.start_rewritten("sh say.sh W", other));
+            assert_eq!(messages(&p), [""; 0], "{other}");
+            assert!(errors(&p).contains(REFUSED), "{}", errors(&p));
+            // Commands of that kind are left to that hook from then on.
+            let out = two.hook(
+                "PreToolUse",
+                json!({ "tool_name": "Bash", "tool_input": { "command": "sh outer.sh" },
+                    "tool_use_id": "toolu_left" }),
+            );
+            assert!(out.is_null(), "{out}");
+            two.hook(
+                "PostToolBatch",
+                json!({ "tool_calls": [{ "tool_name": "Bash",
+                "tool_input": { "command": "sh outer.sh" }, "tool_use_id": "toolu_left",
+                "tool_response": "" }] }),
+            );
+            main.bash("sh say.sh W");
+            assert_eq!(messages(&p), ["build-shop-page: W"], "{}", errors(&p));
+        }
+    }
 }
 
 #[test]
@@ -306,10 +657,7 @@ fn a_script_of_hidden_agents() {
         if before {
             all[0].began_before();
         }
-        let runs: Vec<_> = all.iter().map(|a| (a, a.start("sh words.sh"))).collect();
-        for (agent, run) in runs {
-            agent.finish(run);
-        }
+        finish(all.iter().map(|a| (a, a.start("sh words.sh"))).collect());
         assert!(all_said(&p, "W"), "{before}: {:?}", messages(&p));
     }
 }
@@ -428,10 +776,8 @@ fn siblings_land_at_the_same_time() {
         .iter()
         .zip(words)
         .map(|(sub, word)| {
-            let test = format!(
-                "test -e {word}.txt && sleep 0.3 && date +%s%N >> {}/../times",
-                p.root.display()
-            );
+            let test =
+                format!("test -e {word}.txt && sleep 0.3 && date >> {}/../times", p.root.display());
             (sub, sub.start(&wait_then(&format!("cfork land -m 'Land {word}' --test '{test}'"))))
         })
         .collect();

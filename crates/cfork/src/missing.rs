@@ -239,7 +239,7 @@ impl Core {
 
 impl Have<'_> {
     /// Others' lines that have what is missing.
-    fn missing(&mut self, one: &Missing) -> Vec<Hit> {
+    pub fn missing(&mut self, one: &Missing) -> Vec<Hit> {
         let name = last(&one.name);
         let path = &one.name[..one.name.len() - name.len().min(one.name.len())];
         let from =

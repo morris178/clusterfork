@@ -3,6 +3,7 @@
 use crate::core::{Core, ViewName};
 use crate::measure::Measure;
 use crate::repo::Repo;
+use crate::system::like_macos;
 use crate::util;
 use anyhow::{Context, Result, bail};
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher, event::AccessKind};
@@ -13,7 +14,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -39,6 +40,9 @@ pub struct Response {
     /// Set by a daemon that is stopping because the program was replaced.
     #[serde(default)]
     pub outdated: bool,
+    /// It could not tell who was asking. Nothing was done, and a moment later it may know.
+    #[serde(default)]
+    pub unclear: bool,
     #[serde(default)]
     pub text: String,
     #[serde(default)]
@@ -130,6 +134,7 @@ pub fn run(repo: Repo, create: bool) -> Result<()> {
             // With the lock held nothing is half done.
             let mut core = lock(&core);
             core.sync();
+            core.seen.last_look();
             core.save();
             if reachable {
                 let _ = fs::remove_file(&socket);
@@ -188,11 +193,11 @@ pub fn run(repo: Repo, create: bool) -> Result<()> {
         });
     }
     for stream in listener.incoming().flatten() {
-        let (core, stop) = (core.clone(), stop.clone());
-        std::thread::spawn(move || match serve(&core, stream) {
-            Ok(true) => stop(),
-            Ok(false) => {}
-            Err(e) => eprintln!("connection: {e:#}"),
+        let core = core.clone();
+        std::thread::spawn(move || {
+            if let Err(e) = serve(&core, stream) {
+                eprintln!("connection: {e:#}");
+            }
         });
     }
     Ok(())
@@ -235,13 +240,13 @@ fn leave_session() {
 }
 
 /// True if the daemon should stop.
-fn serve(core: &Shared, stream: UnixStream) -> Result<bool> {
+fn serve(core: &Shared, stream: UnixStream) -> Result<()> {
     let begun = Instant::now();
     let mut line = String::new();
     let mut reader = BufReader::new(stream.try_clone()?);
     reader.read_line(&mut line)?;
     if line.trim().is_empty() {
-        return Ok(false);
+        return Ok(());
     }
     let request: Request = serde_json::from_str(&line)?;
     let answer = |r: &Response| -> Result<()> {
@@ -251,16 +256,17 @@ fn serve(core: &Shared, stream: UnixStream) -> Result<bool> {
         Ok(())
     };
     if request.build != build() {
-        lock(core).sync();
-        let _ = fs::remove_file(lock(core).repo.socket());
-        answer(&Response { outdated: true, ..Response::default() })?;
-        return Ok(true);
+        let mut core = lock(core);
+        core.sync();
+        core.seen.last_look();
+        core.save();
+        leave(&core, || answer(&Response { outdated: true, ..Response::default() }));
     }
     if request.name == "dev" {
-        return crate::dev::serve(core, &request.args, &request.env, stream).map(|()| false);
+        return crate::dev::serve(core, &request.args, &request.env, stream);
     }
     if request.name == "subscribe" {
-        return subscribe(core, &request.args, &stream).map(|()| false);
+        return subscribe(core, &request.args, &stream);
     }
     let mut guard = lock(core);
     guard.last_request = util::now_ms();
@@ -269,30 +275,40 @@ fn serve(core: &Shared, stream: UnixStream) -> Result<bool> {
     } else {
         match guard.command(&request.name, &request.args, &request.env) {
             Ok(r) => Response { text: r.text, data: r.data, ..Response::default() },
-            Err(e) => Response { error: Some(format!("{e:#}")), ..Response::default() },
+            Err(e) => {
+                let unclear = e.is::<crate::caller::Unclear>();
+                Response { error: Some(format!("{e:#}")), unclear, ..Response::default() }
+            }
         }
     };
     // Keep diagnostics separate from stdout (JSON, diffs, and so on).
     // Status and doctor already include every affected session.
     if request.env.get("cli_pid").is_some() && !matches!(request.name.as_str(), "status" | "doctor")
     {
-        response.warning = crate::commands::session(&request.env)
+        response.warning = crate::caller::session(&request.env)
             .and_then(|key| guard.agents.get(key))
             .and_then(crate::agents::Agent::hook_warning);
     }
     let stopping = guard.stopping;
+    if stopping {
+        guard.seen.last_look();
+    }
     // Which tools are running must not be lost in a crash: it says whose the next change is.
     guard.save();
+    if stopping {
+        leave(&guard, || answer(&response));
+    }
     drop(guard);
     // A client that stops reading must not hold up everyone else.
     let here = begun.elapsed();
-    let sent = if stopping { Ok(()) } else { answer(&response) };
+    let sent = answer(&response);
     if request.name == "hook" {
         crate::titles::ask(core);
         crate::titles::find(core);
         // The client says how long it all took, its own start included.
         let mut took = String::new();
-        stream.set_read_timeout(Some(Duration::from_millis(500)))?;
+        // macOS refuses this when the client has gone, and then there is nothing to wait for.
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
         let _ = reader.read_line(&mut took);
         let took = took.trim().parse().unwrap_or(here.as_micros() as i64);
         let args = &request.args;
@@ -303,11 +319,17 @@ fn serve(core: &Shared, stream: UnixStream) -> Result<bool> {
         let m = m.detail(args["hook_event_name"].as_str().unwrap_or_default());
         core.measure(Measure { micros: took, size: here.as_micros() as i64, ..m });
     }
-    if stopping {
-        let _ = fs::remove_file(lock(core).repo.socket());
-        answer(&response)?;
-    }
-    sent.map(|()| stopping)
+    sent
+}
+
+/// Ends the daemon with this answer. Whoever gets it takes it that nobody looks any more. A last
+/// look after that would put the next change down to a command that still runs, and it may be while
+/// the next daemon looks, too. So the core stays locked until the end.
+fn leave(core: &Core, answer: impl FnOnce() -> Result<()>) -> ! {
+    let _ = fs::remove_file(core.repo.socket());
+    let _ = answer();
+    eprintln!("stopped");
+    std::process::exit(0);
 }
 
 /// Sends a line per batch until the other side hangs up: first every path of the view, with
@@ -349,6 +371,7 @@ fn watch(core: &Shared) {
     };
     let mut watched: BTreeSet<PathBuf> = BTreeSet::new();
     let mut failed = false;
+    let root = lock(core).repo.root.clone();
     loop {
         if let Some(w) = &mut watcher
             && !update_watches(core, w, &mut watched)
@@ -361,7 +384,7 @@ fn watch(core: &Shared) {
         let wait = Duration::from_secs(if polling { 2 } else { 20 });
         // Git has no event for "done".
         let left = !lock(core).later.is_empty();
-        let found = collect(&rx, if left { Duration::from_millis(50) } else { wait });
+        let found = collect(&rx, &root, if left { Duration::from_millis(50) } else { wait });
         match found {
             Some((paths, false)) => {
                 let mut core = lock(core);
@@ -391,6 +414,7 @@ fn watch(core: &Shared) {
 /// together. The flag says that some events were lost.
 fn collect(
     rx: &Receiver<notify::Result<notify::Event>>,
+    root: &Path,
     wait: Duration,
 ) -> Option<(BTreeSet<PathBuf>, bool)> {
     const SILENCE: Duration = Duration::from_millis(40);
@@ -410,8 +434,8 @@ fn collect(
                 lost |= event.need_rescan();
                 let reading = matches!(event.kind, EventKind::Access(k)
                     if !matches!(k, AccessKind::Close(notify::event::AccessMode::Write)));
-                let git = |p: &PathBuf| p.components().any(|c| c.as_os_str() == ".git");
-                let new: Vec<PathBuf> = event.paths.into_iter().filter(|p| !git(p)).collect();
+                let new: Vec<PathBuf> =
+                    event.paths.into_iter().filter(|p| !is_left(root, p)).collect();
                 if !reading && (lost || !new.is_empty()) {
                     paths.extend(new);
                     first.get_or_insert_with(Instant::now);
@@ -429,11 +453,32 @@ fn collect(
     Some((paths, lost))
 }
 
+/// Whether nothing at this path is of interest. Where a whole folder is watched, every file that an
+/// install writes is reported.
+fn is_left(root: &Path, path: &Path) -> bool {
+    let name = |c: Component| c.as_os_str().to_str().is_some_and(crate::ignores::is_store);
+    path.strip_prefix(root).unwrap_or(path).components().any(name)
+}
+
+/// One watch for each directory that is not ignored. On macOS one for the whole folder: there
+/// each new watch starts the others again, and what happens meanwhile is lost.
 fn update_watches(
     core: &Shared,
     watcher: &mut RecommendedWatcher,
     watched: &mut BTreeSet<PathBuf>,
 ) -> bool {
+    if like_macos() {
+        let root = lock(core).repo.root.clone();
+        let done =
+            watched.contains(&root) || watcher.watch(&root, RecursiveMode::Recursive).is_ok();
+        if done && watched.insert(root) {
+            // What happened before it was watched.
+            let mut core = lock(core);
+            core.sync();
+            core.save();
+        }
+        return done;
+    }
     let dirs = lock(core).tree.dirs.clone();
     let gone: Vec<PathBuf> = watched.iter().filter(|d| !d.is_dir()).cloned().collect();
     for dir in gone {

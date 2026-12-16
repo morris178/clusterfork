@@ -39,6 +39,35 @@ pub struct Model {
     /// Where each file of merged is, at a position. Asked for every edit of a large branch, it took
     /// a second to find out each time anew.
     paths: RefCell<(Id, HashMap<FileId, String>)>,
+    /// Where edits were made whose file merged doesn't have.
+    was: RefCell<HashMap<Id, String>>,
+    /// The files of the views that were asked for last, at a position. One question goes through the
+    /// same few views again and again, and in a large project each costs milliseconds.
+    listed: RefCell<(Id, VecDeque<(At, Files)>)>,
+}
+
+type Files = BTreeMap<String, FileId>;
+/// Of so many views.
+const LISTED: usize = 8;
+
+pub struct Reader<'a> {
+    model: &'a Model,
+    view: cfork_core::Reader<'a>,
+}
+
+impl Reader<'_> {
+    pub fn content(&self, path: &str) -> Option<Vec<u8>> {
+        self.view.text(path).map(|t| self.model.decode(t))
+    }
+
+    pub fn text(&self, path: &str) -> Option<String> {
+        self.content(path).map(|t| String::from_utf8_lossy(&t).into_owned())
+    }
+
+    /// The content, and where each of its lines comes from.
+    pub fn blame(&self, path: &str) -> Option<(Vec<u8>, Vec<Why>)> {
+        self.view.blame(path).map(|(text, why)| (self.model.decode(text), why))
+    }
 }
 
 /// One change to make. `seen` is the copy its author worked from, `None` if they had none.
@@ -134,6 +163,8 @@ impl Model {
             raw: VecDeque::new(),
             edited: HashSet::new(),
             paths: RefCell::default(),
+            was: RefCell::default(),
+            listed: RefCell::default(),
             engine,
         };
         // Base files are numbered in path order.
@@ -251,6 +282,7 @@ impl Model {
                 let log = self.engine.log()[..from as usize].to_vec();
                 self.engine = self.rebuild(log)?;
                 self.paths = RefCell::default();
+                self.listed = RefCell::default();
                 let home = self.home(&by.branch);
                 expected = self.expect(&change, &text, Some(&home), &by.branch);
                 match attempt(&mut self.engine, Some(&home)) {
@@ -259,6 +291,7 @@ impl Model {
                         let log = self.engine.log()[..from as usize].to_vec();
                         self.engine = self.rebuild(log)?;
                         self.paths = RefCell::default();
+                        self.listed = RefCell::default();
                         bail!("the engine cannot record {}", describe(&change));
                     }
                 }
@@ -412,6 +445,11 @@ impl Model {
         At::set(self.landed.iter().copied(), self.pos())
     }
 
+    /// What `content` and `blame` say, for many files of one view.
+    pub fn reader(&self, at: &At) -> Reader<'_> {
+        Reader { model: self, view: self.engine.reader(at) }
+    }
+
     pub fn content(&self, at: &At, path: &str) -> Option<Vec<u8>> {
         self.engine.render(at, path).map(|t| self.decode(t))
     }
@@ -444,8 +482,18 @@ impl Model {
         Ok(all.collect())
     }
 
-    pub fn files(&self, at: &At) -> BTreeMap<String, FileId> {
-        self.engine.files(at)
+    pub fn files(&self, at: &At) -> Files {
+        let mut listed = self.listed.borrow_mut();
+        if listed.0 != self.pos() {
+            *listed = (self.pos(), VecDeque::new());
+        }
+        if let Some((_, files)) = listed.1.iter().find(|l| l.0 == *at) {
+            return files.clone();
+        }
+        let files = self.engine.files(at);
+        listed.1.push_front((at.clone(), files.clone()));
+        listed.1.truncate(LISTED);
+        files
     }
 
     pub fn exec(&self, file: FileId) -> bool {
@@ -523,6 +571,11 @@ impl Model {
         self.engine.would_hide(target)
     }
 
+    /// Uncommitted edits that the folder doesn't show, as they are hidden or build on what is.
+    pub fn away(&self) -> BTreeSet<Id> {
+        self.engine.away().into_iter().filter(|e| !self.landed.contains(e)).collect()
+    }
+
     pub fn path_of(&self, file: FileId) -> Option<String> {
         let mut paths = self.paths.borrow_mut();
         if paths.0 != self.pos() || paths.1.is_empty() {
@@ -535,10 +588,18 @@ impl Model {
     /// Where an edit's file is now, or was when the edit was made.
     pub fn path_of_edit(&self, pos: Id) -> String {
         let Some(e) = self.engine.edit(pos) else { return "?".into() };
-        let was = |at: &At| self.engine.files(at).into_iter().find(|(_, f)| *f == e.file);
-        let found = self.path_of(e.file);
-        let found = found.or_else(|| was(&e.seen.clone().plus(pos)).map(|f| f.0));
-        found.or_else(|| was(&e.seen).map(|f| f.0)).unwrap_or_else(|| "?".into())
+        if let Some(path) = self.path_of(e.file) {
+            return path;
+        }
+        // What an edit was made in doesn't change any more.
+        if let Some(path) = self.was.borrow().get(&pos) {
+            return path.clone();
+        }
+        let found = self.engine.path_in(&e.seen.clone().plus(pos), e.file);
+        let found = found.or_else(|| self.engine.path_in(&e.seen, e.file));
+        let path = found.unwrap_or_else(|| "?".into());
+        self.was.borrow_mut().insert(pos, path.clone());
+        path
     }
 
     pub fn as_written(&self, pos: Id) -> Option<Vec<u8>> {

@@ -590,11 +590,13 @@ fn a_broken_file_of_one_subagent_holds_back_only_that_one() {
     let main = p.agent("First");
     let (mut one, mut two) = (main.subagent("Worker"), main.subagent("Worker"));
     let s = Server::start(p.command("cfork"), &["last-good"], WAIT);
-    one.write("src/one.ts", "export const one = {;\n");
+    // It is told once, with whatever it does next when that is known.
+    let mut told = one.write("src/one.ts", "export const one = {;\n");
     wait_for(|| s.says("last-good held first/worker:"), LONG);
     two.write("src/two.ts", "export const two = 2;\n");
     s.expect("src/two.ts", "export const two = 2;\n");
-    assert!(one.read("src/a.ts").contains("last-good held first/worker"));
+    told += &one.read("src/a.ts");
+    assert!(told.contains("last-good held first/worker"), "{told}");
     assert!(!two.read("src/a.ts").contains("last-good"));
     assert!(!s.root.join("src/one.ts").exists());
     one.edit("src/one.ts", "{;", "{};");

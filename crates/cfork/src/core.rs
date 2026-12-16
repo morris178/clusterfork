@@ -11,6 +11,7 @@ use crate::model::{self, Change, Done, Model};
 use crate::names;
 use crate::repo::Repo;
 use crate::shell::{self, Evidence, Shell};
+use crate::shells::{Seen, Shells};
 use crate::store::{Meta, Store};
 use crate::tree::{Found, Replaced, State, Tree};
 use crate::util;
@@ -18,6 +19,7 @@ use anyhow::{Context, Result};
 use cfork_core::{Actor, At, FileId, Id, Kind, Role, View};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 pub const UNATTRIBUTED: &str = "unattributed";
@@ -32,6 +34,9 @@ pub struct Core {
     pub private: BTreeMap<String, Tree>,
     pub agents: BTreeMap<String, Agent>,
     pub shells: Vec<Shell>,
+    /// Commands that have ended, and files that somebody was still writing then. Once these can be
+    /// read, the commands are as likely as those that run by then.
+    pub ended: Vec<(Shell, BTreeSet<String>)>,
     /// Edits harness tools are making right now, by path; two agents may be at the same file.
     pub pending: BTreeMap<String, Vec<Pending>>,
     /// Which agent made an MCP call, by tool-call id: MCP itself does not tell subagents apart.
@@ -63,8 +68,8 @@ pub struct Core {
     pub silence: crate::trust::Silence,
     /// Sessions that have done nothing so far and leave no trace, with their prompts.
     pub aside: Vec<(String, String)>,
-    /// A hook of the person's has taken our signature off a command.
-    pub rewritten: bool,
+    /// The shells of sessions whose commands don't say whose they are.
+    pub seen: Arc<Shells>,
     /// Whom we told when that somebody else's unfinished work stops their build.
     pub hinted: BTreeMap<(String, String), i64>,
     /// Landings that start when somebody else has landed.
@@ -207,6 +212,7 @@ impl Core {
         // Older daemons kept those that had long ended, and nothing to tell them by.
         let codex = |s: &Shell| agents.get(&s.agent).is_some_and(|a| a.harness == Harness::Codex);
         shells.retain(|s| !s.background || s.running.is_some() || codex(s));
+        let seen = model.store.load::<Vec<Seen>>("shells")?.pop().unwrap_or_default();
         let pending = model.store.load::<BTreeMap<String, Vec<Pending>>>("edits")?.pop();
         let issues = model.store.load::<BTreeMap<String, Issue>>("issues")?.pop();
         let mut tree = Tree::new(&repo.root, &repo.git, dir.join("tmp"))?;
@@ -234,6 +240,7 @@ impl Core {
             private: BTreeMap::new(),
             agents,
             shells,
+            ended: vec![],
             pending: pending.unwrap_or_default(),
             calls,
             human,
@@ -252,7 +259,7 @@ impl Core {
             threads: vec![],
             silence: Default::default(),
             aside: vec![],
-            rewritten: false,
+            seen: Shells::new(seen),
             hinted: BTreeMap::new(),
             waiting: vec![],
             dirty_agents: BTreeSet::new(),
@@ -529,8 +536,24 @@ impl Core {
                 written.remove(&f.path);
             }
         }
+        let (busy, later) = (&self.tree.busy, &self.later);
+        let is_open = |p: &String| !written.contains(p) && (busy.contains(p) || later.contains(p));
+        self.ended.iter_mut().for_each(|(_, paths)| paths.retain(is_open));
+        self.ended.retain(|(_, paths)| !paths.is_empty());
         if self.model.pos() > from || !written.is_empty() {
             self.settle(from, written, "");
+        }
+    }
+
+    /// Keeps a command that has ended for the files that can't be read yet.
+    pub fn keep_for_open_files(&mut self, shell: &Shell) {
+        /// Somebody may have a file open for hours.
+        const MOST: usize = 64;
+        let paths: BTreeSet<String> = self.tree.busy.union(&self.later).cloned().collect();
+        if !paths.is_empty() {
+            self.ended.push((shell.clone(), paths));
+            let more = self.ended.len().saturating_sub(MOST);
+            self.ended.drain(..more);
         }
     }
 
@@ -544,7 +567,9 @@ impl Core {
         self.shells.iter_mut().filter(|s| over.contains(&s.call)).for_each(|s| s.done = true);
         // The last thing they wrote.
         self.sync();
-        self.shells.retain(|s| !over.contains(&s.call));
+        for shell in self.shells.extract_if(.., |s| over.contains(&s.call)).collect::<Vec<_>>() {
+            self.keep_for_open_files(&shell);
+        }
     }
 
     fn ended_commands(&mut self) -> BTreeSet<String> {
@@ -776,7 +801,8 @@ impl Core {
             })
         };
         // Agents of hidden branches work elsewhere.
-        let shells = self.shells.iter().filter(|s| {
+        let ended = self.ended.iter().filter(|(_, paths)| paths.contains(path)).map(|(s, _)| s);
+        let shells = self.shells.iter().chain(ended).filter(|s| {
             self.agents.get(&s.agent).is_some_and(|a| !self.model.is_hidden(&a.branch))
         });
         let old = || self.model.content(&self.model.merged(), path).unwrap_or_default();
@@ -1791,6 +1817,9 @@ impl Core {
             }
             store.save("mcp_calls", &self.calls)?;
             store.save("commands", &self.shells)?;
+            if let Some(seen) = self.seen.unsaved() {
+                store.save("shells", &seen)?;
+            }
             store.save("issues", &self.issues)?;
             store.save("edits", &self.pending)
         };

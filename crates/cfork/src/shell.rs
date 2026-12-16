@@ -68,6 +68,10 @@ pub struct Shell {
     /// Its processes say whose they are.
     #[serde(default)]
     pub signed: bool,
+    /// What the shell was given, without the signature, if that is something else: in the private
+    /// directory of a hidden branch, or with another hook that changes commands.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub given: Option<String>,
 }
 
 /// A change found on disk, as far as it helps to find its author.
@@ -108,10 +112,13 @@ const SIGNED: &str = "\n# cfork agent ";
 /// What Claude Code runs in front of every command of a session, if a hook asks for it when the
 /// session starts. It makes a variable of the comment, which what the command starts inherits,
 /// also when the shell is long gone. Both shells that Claude Code uses know their own command
-/// line. The quotes keep this text itself from looking like a comment of ours.
+/// line. The comment counts where `signer` finds it: as a last line. Elsewhere it is something
+/// that the command is about, such as what it searches for.
 pub const PASSED_ON: &str = r#"CFORK_AGENT=${BASH_EXECUTION_STRING-${ZSH_EXECUTION_STRING-}}
+CFORK_AGENT=${CFORK_AGENT##*"
+# cfork agent "}
 case $CFORK_AGENT in
-*'# cfork'' agent '*) CFORK_AGENT=${CFORK_AGENT##*'# cfork'' agent '}; CFORK_AGENT=${CFORK_AGENT%%[!A-Za-z0-9_-]*} ;;
+"${CFORK_AGENT%%[!A-Za-z0-9_-]*}'"*) CFORK_AGENT=${CFORK_AGENT%%[!A-Za-z0-9_-]*} ;;
 *) CFORK_AGENT= ;;
 esac
 export CFORK_AGENT="$CLAUDE_CODE_SESSION_ID/$CFORK_AGENT"
@@ -151,16 +158,29 @@ pub fn sign(command: &str, id: &str) -> Option<String> {
     (!continues && !inside).then_some(signed)
 }
 
-/// The command as the agent wrote it, and who signed it.
+/// The command as the agent wrote it, and who signed it. A script that it has written may be
+/// about signatures, so only a last line counts.
 pub fn signed(command: &str) -> Option<(&str, &str)> {
-    Some((command.rsplit_once(SIGNED)?.0, signer(command)?))
+    let (before, id) = command.rsplit_once(SIGNED)?;
+    (signer(command) == Some(id)).then_some((before, id))
 }
 
-/// Who signed what a process runs. Where `ps` shows it, the end of a line is something else.
+/// Who signed what a process runs. It is the last line of the command, and so the end of it or
+/// of what Claude Code has put in quotes. `ps` may show another character for the line break.
 pub fn signer(line: &str) -> Option<&str> {
-    let (_, id) = line.rsplit_once(SIGNED.trim_start())?;
+    let (before, id) = line.rsplit_once(SIGNED.trim_start())?;
     let end = id.find(|c: char| !c.is_ascii_alphanumeric() && !"-_".contains(c));
-    Some(&id[..end.unwrap_or(id.len())])
+    let (id, rest) = id.split_at(end.unwrap_or(id.len()));
+    let whole = before.ends_with(['\n', '?']) && (rest.is_empty() || rest.starts_with('\''));
+    (whole && !id.is_empty()).then_some(id)
+}
+
+/// The program that a command is about: the first one that may start others.
+pub fn main_program(command: &str) -> Option<String> {
+    let steps = parse(command, Path::new("/"));
+    let quiet = |s: &&Step| !s.words.is_empty() && !QUIET.contains(&s.program().0);
+    let step = steps.iter().find(quiet).or(steps.first())?;
+    Some(step.program().0.to_string())
 }
 
 /// Whether a process with this command line may be the one that runs a command, whatever quotes
@@ -243,6 +263,11 @@ impl Shell {
     /// Whether it is known to run, or to have run until a moment ago.
     pub fn is_sure(&self, now: i64) -> bool {
         self.running.as_ref().is_none_or(|r| r.is_sure(now))
+    }
+
+    /// Whether it is what `detached` makes.
+    pub fn is_left(&self) -> bool {
+        self.call.ends_with('&')
     }
 
     /// What goes on when the command itself is done.
@@ -649,6 +674,10 @@ impl Step {
         };
         // A formatter is the likely author of a change in format.
         match found {
+            // After `cd "$1"` nobody knows which directory that is.
+            Some(Evidence::Sweep) if self.dir.to_string_lossy().contains('$') => {
+                Some(Evidence::Unclear)
+            }
             Some(Evidence::Sweep) if change.formatted && is_formatter => Some(Evidence::Writes),
             found => found,
         }
@@ -1247,6 +1276,7 @@ impl Shell {
             done: false,
             running: None,
             signed: false,
+            given: None,
         }
     }
 }
@@ -1261,6 +1291,25 @@ mod tests {
         let shell = Shell::new("a", "1", command, Path::new(ROOT), 0);
         let change = Change { path, bytes: Some(bytes.as_bytes()), before: "", formatted: false };
         shell.evidence(Path::new(ROOT), &change)
+    }
+
+    /// As it happened here: an agent changed this file and others with a script that had a
+    /// signature in its text. What came after that was cut off, and somebody else's archive,
+    /// unpacked in a directory that nobody could know, got the edit.
+    #[test]
+    fn a_script_about_signatures_is_whole() {
+        let script = "python3 - <<'E'\np='src/shell.py'\ns='x\n# cfork agent \\'\n\
+                      p='src/agents.py'\nopen(p,'w').write(s)\nE";
+        assert_eq!(signed(script), None);
+        assert_eq!(signed(&sign(script, "a2").unwrap()), Some((script, "a2")));
+        assert_eq!(signed("echo '\n# cfork agent a1' b"), None);
+        assert_eq!(look(script, "src/agents.py", "new"), Some(Evidence::Names));
+        let other = "cat > /tmp/mk.sh <<'E'\ncd \"$1\" && tar xzf a.tgz\nE\n\
+                     bash /tmp/mk.sh /tmp/x &";
+        assert_eq!(look(other, "src/agents.py", "new"), Some(Evidence::Unclear));
+        let shell = Shell::new("a", "1", other, Path::new(ROOT), 0).detached().unwrap();
+        let change = Change { path: "src/a", bytes: Some(b"new"), before: "", formatted: false };
+        assert_eq!(shell.evidence(Path::new(ROOT), &change), None);
     }
 
     #[test]
@@ -1415,6 +1464,7 @@ mod tests {
         assert_eq!(look("S=/work; cat >> $S/shop/a <<E\nx $Y\nE", "a", "x 1\n"), Some(Writes));
         assert_eq!(look("cat >> a <<E\nx\nE", "a", "w\nx\n"), Some(Exact));
         assert_eq!(look("sed -i '' 's/a/b/' src/a.py", "src/a.py", ""), Some(Writes));
+        assert_eq!(look("sed -i '' 's/a/b/' src/a.py", "src/b.py", ""), None);
         assert_eq!(look("cd src && sed -i s/a/b/ a.py", "src/a.py", ""), Some(Writes));
         assert_eq!(look("(cd src; true); sed -i s/a/b/ a.py", "src/a.py", ""), None);
         assert_eq!(look("sed -n 1,5p src/a.py; npm test", "src/a.py", ""), None);

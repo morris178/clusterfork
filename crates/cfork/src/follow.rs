@@ -3,7 +3,7 @@
 //! compiler, the disk or what is installed.
 
 use crate::code::{Kind, kind};
-use crate::imports::{Import, Scan, scan};
+use crate::imports::{Import, Mod, Scan, scan};
 use cfork_core::FileId;
 use serde_json::Value;
 use std::cell::{OnceCell, RefCell};
@@ -512,10 +512,10 @@ impl<'a> Project<'a> {
     /// The file that declares the module a file is, in which line and under what name.
     pub fn rust_parent(&self, file: &str) -> Option<(String, usize, String)> {
         let (dir, stem) = (dir_of(file), name_of(file).trim_end_matches(".rs"));
-        let dir = match stem {
+        let (dir, own) = match stem {
             "lib" | "main" => return None,
-            "mod" => dir_of(dir),
-            _ => dir,
+            "mod" => (dir_of(dir), name_of(dir)),
+            _ => (dir, stem),
         };
         let usual = ["mod.rs", "lib.rs", "main.rs"].iter().filter_map(|f| join(dir, f));
         let usual = usual.chain((!dir.is_empty()).then(|| format!("{dir}.rs")));
@@ -527,7 +527,10 @@ impl<'a> Project<'a> {
             if p == file || !self.has_file(&p) {
                 return None;
             }
-            self.scan(&p).mods.iter().find_map(|m| {
+            // To look up each of them takes long in a large project. Without a path of its own, a
+            // module is in a file that is called like it.
+            let may_be = |m: &&Mod| m.path.is_some() || m.name == own;
+            self.scan(&p).mods.iter().filter(may_be).find_map(|m| {
                 let same = self.rust_child(&p, &m.name).as_deref() == Some(file);
                 same.then(|| (p.clone(), m.line, m.name.clone()))
             })

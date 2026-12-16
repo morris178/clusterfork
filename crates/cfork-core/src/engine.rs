@@ -135,6 +135,21 @@ fn check_path(path: &str) -> Result<(), Error> {
     if valid_path(path) { Ok(()) } else { Err(Error::Blocked(path.to_owned())) }
 }
 
+/// A view whose files can be read one after the other.
+pub struct Reader<'a>(Look<'a>);
+
+impl Reader<'_> {
+    pub fn text(&self, path: &str) -> Option<Vec<u8>> {
+        self.0.locate(path).map(|(f, r)| self.0.content(f, &r))
+    }
+
+    /// The content, and where each of its lines comes from.
+    pub fn blame(&self, path: &str) -> Option<(Vec<u8>, Vec<Why>)> {
+        let (f, r) = self.0.locate(path)?;
+        Some((self.0.content(f, &r), self.0.engine.origins(f, &r)))
+    }
+}
+
 impl Engine {
     pub fn new(base: impl IntoIterator<Item = (String, Vec<u8>)>) -> Self {
         Self::try_new(base).expect("invalid base path")
@@ -670,6 +685,19 @@ impl Engine {
         Look::new(self, self.sel(at))
     }
 
+    /// For many files of one view. To begin with it takes as long as one of them.
+    pub fn reader(&self, at: &At) -> Reader<'_> {
+        Reader(self.look(at))
+    }
+
+    /// Where a file is in a view.
+    pub fn path_in(&self, at: &At, file: FileId) -> Option<String> {
+        let look = self.look(at);
+        let f = self.files.get(file.0 as usize)?;
+        let line = f.path_line(&look.file(file.0 as usize))?;
+        Some(f.path_text(line).to_string())
+    }
+
     /// The content of the file at `path` in a view.
     pub fn render(&self, at: &At, path: &str) -> Option<Vec<u8>> {
         let look = self.look(at);
@@ -753,9 +781,28 @@ impl Engine {
         out
     }
 
+    /// Edits that merged lacks, as they are hidden or build on what is.
+    pub fn away(&self) -> Vec<Id> {
+        let sel = self.sel(&At::merged(self.head()));
+        if sel.hidden.is_empty() {
+            return vec![];
+        }
+        let edited = self.files.iter().filter(|f| !f.edits.is_empty());
+        let mut out: Vec<Id> = edited
+            .flat_map(|f| f.edits.iter().zip(f.active(&sel)))
+            .filter_map(|(e, on)| (!on).then_some(e.id))
+            .collect();
+        out.sort();
+        out
+    }
+
     /// Where each line of a file comes from.
     pub fn blame(&self, at: &At, path: &str) -> Option<Vec<Why>> {
         let (f, r) = self.look(at).locate(path)?;
+        Some(self.origins(f, &r))
+    }
+
+    fn origins(&self, f: usize, r: &Resolved) -> Vec<Why> {
         let file = &self.files[f];
         let why = |l: LineIx| {
             let by: Vec<HunkIx> = file.lines[l].by.iter().copied().filter(|&h| r.kept(h)).collect();
@@ -768,7 +815,7 @@ impl Engine {
                 replaced: replaced.iter().map(|&l| file.text(l).clone()).collect(),
             }
         };
-        Some(file.shown(&r).into_iter().map(why).collect())
+        file.shown(r).into_iter().map(why).collect()
     }
 
     /// Where one line, counted from 1, comes from.
