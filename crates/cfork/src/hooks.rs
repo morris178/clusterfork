@@ -275,6 +275,12 @@ impl Core {
     /// Registers a session, or learns its name from its first prompt.
     pub fn meet(&mut self, session: &str, env: &Value, prompt: Option<&str>) {
         let text = |name: &str| env[name].as_str().filter(|v| !v.is_empty()).map(String::from);
+        // Claude Code reports the end of a subagent as if it were typed. What it says is no task.
+        let notice = |p: &&str| {
+            let starts = ["<task-notification>", "[SYSTEM NOTIFICATION"];
+            starts.iter().any(|s| p.trim_start().starts_with(s))
+        };
+        let prompt = prompt.filter(|p| !notice(p));
         let taken = self.taken();
         let wanted = text("CFORK_BRANCH").and_then(|b| util::slug(&b));
         let others = self.agents.values().filter(|a| a.key != session && a.live());

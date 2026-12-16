@@ -524,3 +524,18 @@ fn an_older_log_with_a_hidden_group() {
     assert!(status.contains("7 edits in a.txt, b.txt and 3 more"), "{status}");
     p.sound();
 }
+
+/// Claude Code tells the main agent in the form of a prompt that a subagent has ended. The report
+/// in it was taken for its task, and would have been the title of its next commit.
+#[test]
+fn the_report_of_a_subagent_is_not_the_task_of_its_main_agent() {
+    let p = Project::new(&[("a.txt", TEXT)]);
+    let mut main = p.agent("build the shop page");
+    let prompt = "<task-notification>\n<status>completed</status>\n<result>I changed it.\n\n\
+                  **Files in the commit**\n- a.txt</result>\n</task-notification>";
+    main.hook("UserPromptSubmit", json!({ "prompt": prompt }));
+    assert!(p.cfork(&["status"]).contains("\"build the shop page\""));
+    main.edit("a.txt", "one\n", "ONE\n");
+    main.bash("cfork land");
+    assert_eq!(p.git(&["log", "-1", "--format=%s"]).trim(), "build the shop page");
+}

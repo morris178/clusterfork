@@ -69,6 +69,28 @@ fn what_the_main_agent_prepared_is_there_for_its_subagents() {
     assert!(said.contains("return 43") && !said.contains("\ntax.py"), "{said}");
 }
 
+/// "money" is a function inside of another one there, and a file here.
+#[test]
+fn what_is_inside_of_a_function_is_nobodys_need() {
+    let p = Project::new(&[("shop/cart.py", CART)]);
+    let main = p.agent("build the shop page");
+    let (mut one, mut two) = (main.subagent("general-purpose"), main.subagent("general-purpose"));
+    one.write(
+        "shop/receipt.py",
+        "def receipt(cart):\n    def money(cents):\n        return cents\n\n    return money(1)\n\n\nclass Roll:\n    def width(self):\n        return 40\n",
+    );
+    two.write("shop/money.py", "def dollars(cents):\n    return cents\n");
+    two.edit("shop/cart.py", "import sys\n", "from shop.money import dollars\n");
+    assert!(!two.bash("cfork land --dry-run").contains("uses"));
+    two.edit("shop/cart.py", "import dollars\n", "import dollars\nfrom shop.receipt import Roll\n");
+    two.edit("shop/cart.py", "len(items)", "Roll().width()");
+    let said = two.bash("cfork land --dry-run");
+    assert!(
+        said.contains("shop/receipt.py of") && said.contains("`Roll`") && !said.contains("`money`"),
+        "{said}"
+    );
+}
+
 #[test]
 fn a_file_that_defines_no_name_comes_by_its_own() {
     let p = Project::new(&[("src/page.ts", "export {};\n"), ("src/ui/index.ts", "export {};\n")]);

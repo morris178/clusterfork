@@ -52,11 +52,23 @@ impl Core {
                 continue;
             };
             let mut part_of = None;
+            // The definitions around a line, with their depth and whether others can't see inside.
+            let mut around: Vec<(usize, bool, String)> = Vec::new();
             for (line, why) in util::lines(&text).into_iter().zip(self.model.blame(at, path)) {
                 if line.len() > 2000 {
                     continue;
                 }
-                part_of = names::defines(path, line).or(part_of);
+                let depth = line.iter().take_while(|c| c.is_ascii_whitespace()).count();
+                let goes_on = |c: &u8| matches!(c, b'{' | b')' | b']');
+                if line.get(depth).is_some_and(|c| !goes_on(c)) {
+                    around.retain(|a| a.0 < depth);
+                }
+                if let Some(name) = names::defines(path, line) {
+                    around.push((depth, !has_parts(line), name));
+                    // A function within a function is nobody else's.
+                    let seen = around.iter().find(|a| a.1).or(around.last());
+                    part_of = seen.map(|a| a.2.clone());
+                }
                 if why.edit == 0 || self.model.landed.contains(&why.edit) {
                     continue;
                 }
@@ -93,7 +105,7 @@ impl Core {
         let mut theirs = self.lines_in(&merged, &paths(&others));
         theirs.retain(|l| others.contains(&l.edit));
         let mut needs = Needs { all: own.clone(), ..Needs::default() };
-        let mut lacks: BTreeMap<Id, (String, String)> = BTreeMap::new();
+        let mut lacks: BTreeMap<Id, (String, BTreeSet<String>)> = BTreeMap::new();
         let mut new = own;
         while !new.is_empty() && !theirs.is_empty() {
             let landed = self.model.landed.iter().copied();
@@ -124,11 +136,14 @@ impl Core {
                         }
                         _ => continue,
                     };
-                    if !reaches(path, &text, &their.path) {
+                    if !reaches(path, &text, &their.path, &name) {
                         continue;
                     }
                     if !self.is_finished(their.edit, me) {
-                        lacks.insert(their.edit, (their.path.clone(), name));
+                        let (_, names) = lacks
+                            .entry(their.edit)
+                            .or_insert_with(|| (their.path.clone(), BTreeSet::new()));
+                        names.extend(Some(name).filter(|n| !n.is_empty()));
                         continue;
                     }
                     let author = self.author_of(their.edit);
@@ -150,10 +165,9 @@ impl Core {
             theirs.retain(|l| !all.contains(&l.edit));
             needs.all = all;
         }
-        for (edit, (path, name)) in lacks {
+        for (edit, (path, names)) in lacks {
             if !needs.all.contains(&edit) {
-                let names = needs.lacks.entry((self.author_of(edit), path)).or_default();
-                names.extend(Some(name).filter(|n| !n.is_empty()));
+                needs.lacks.entry((self.author_of(edit), path)).or_default().extend(names);
             }
         }
         needs
@@ -227,7 +241,7 @@ impl Core {
             let named = |lines: &[Line], also: &dyn Fn(&Line) -> bool| {
                 lines.iter().find_map(|l| {
                     let name = l.part_of.as_ref().filter(|n| used.contains(&n[..]))?;
-                    (also(l) && reaches(&path, &whole, &l.path))
+                    (also(l) && reaches(&path, &whole, &l.path, name))
                         .then(|| (name.clone(), l.path.clone(), l.edit))
                 })
             };
@@ -336,15 +350,45 @@ fn is_door(path: &str, line: &str, to: &str) -> bool {
     is_generic(name) && around && path != to && has_name(line, module(to))
 }
 
-/// Whether code in one file can mean what another one defines. Names alone are no proof: half the
-/// files of a project have a `title`.
-fn reaches(from: &str, text: &str, to: &str) -> bool {
+/// Whether a line defines something whose parts others can use, such as the methods of a class.
+fn has_parts(line: &[u8]) -> bool {
+    let line = String::from_utf8_lossy(line);
+    ["class", "struct", "trait", "interface", "enum", "mod", "module"]
+        .iter()
+        .any(|w| line.split_whitespace().take(4).any(|l| l == *w))
+}
+
+/// Whether a text takes a name from a directory, whose index passes it on:
+/// `import { total } from "./cart"`, `from cart import total`, `cart.total()`.
+fn takes_from(text: &str, dir: &str, name: &str) -> bool {
+    let inside = |c: char| c.is_alphanumeric() || c == '_';
+    !dir.is_empty()
+        && text.match_indices(dir).any(|(i, _)| {
+            let rest = &text[i + dir.len()..];
+            let part = ["::", ".", "/"].iter().find_map(|s| rest.strip_prefix(s));
+            let part = part.map(|p| p.trim_start_matches('{'));
+            let this =
+                part.and_then(|p| p.strip_prefix(name)).is_some_and(|r| !r.starts_with(inside));
+            let list = rest
+                .strip_prefix("::{")
+                .is_some_and(|r| has_name(r.split('}').next().unwrap_or(r), name));
+            !text[..i].ends_with(inside)
+                && (this
+                    || list
+                    || rest.starts_with(['"', '\'', '`'])
+                    || rest.starts_with(" import"))
+        })
+}
+
+/// Whether code in one file can mean a name that another one defines. Names alone are no proof:
+/// half the files of a project have a `title`.
+fn reaches(from: &str, text: &str, to: &str, name: &str) -> bool {
     let split = |path: &str| {
         let (dir, file) = path.rsplit_once('/').unwrap_or(("", path));
         let (name, kind) = file.split_once('.').unwrap_or((file, ""));
         (dir.to_string(), name.to_string(), kind.to_string())
     };
-    let ((from_dir, _, from_kind), (dir, name, kind)) = (split(from), split(to));
+    let ((from_dir, _, from_kind), (dir, file, kind)) = (split(from), split(to));
     let above = |dir: &str| {
         dir.is_empty()
             || from_dir.strip_prefix(dir).is_some_and(|r| r.is_empty() || r.starts_with('/'))
@@ -355,11 +399,10 @@ fn reaches(from: &str, text: &str, to: &str) -> bool {
             && (matches!(&kind[..], "java" | "kt" | "swift" | "cs" | "scala" | "rb" | "php")
                 || kind == "go" && dir == from_dir)
         // `super::` and `from ".."`.
-        || is_generic(&name) && above(&dir)
-        || kind == "rs" && above(&format!("{dir}/{name}"))
+        || is_generic(&file) && above(&dir)
+        || kind == "rs" && above(&format!("{dir}/{file}"))
         || has_name(text, module(to))
-        // What an index passes on.
-        || has_name(text, dir.rsplit('/').next().unwrap_or(&dir))
+        || takes_from(text, dir.rsplit('/').next().unwrap_or(&dir), name)
 }
 
 // ---- in the command's own process ----
@@ -501,10 +544,12 @@ mod tests {
 
     #[test]
     fn what_can_mean_what() {
-        let yes =
-            |from: &str, text: &str, to: &str| assert!(reaches(from, text, to), "{from} {to}");
-        let no =
-            |from: &str, text: &str, to: &str| assert!(!reaches(from, text, to), "{from} {to}");
+        let yes = |from: &str, text: &str, to: &str| {
+            assert!(reaches(from, text, to, "total"), "{from} {to}")
+        };
+        let no = |from: &str, text: &str, to: &str| {
+            assert!(!reaches(from, text, to, "total"), "{from} {to}")
+        };
         yes("src/a.ts", "import { total } from \"./cart\";", "src/cart.ts");
         yes("src/a.ts", "import { total } from \"@/price-list\";", "src/price-list.ts");
         yes("src/a.ts", "import { total } from \"../cart\";", "cart/index.ts");
@@ -516,6 +561,10 @@ mod tests {
         yes("src/cart/sum.rs", "super::total()", "src/cart/mod.rs");
         yes("src/cart/sum.rs", "super::total()", "src/cart.rs");
         yes("app/a.py", "from .cart import total", "app/cart.py");
+        yes("app/a.py", "from shop import total", "shop/cart.py");
+        yes("app/a.py", "import shop\nshop.total()", "shop/cart.py");
+        yes("src/a.rs", "use crate::shop::{other, total};", "src/shop/cart.rs");
+        no("shop/cli.py", "from shop.money import total", "shop/receipt.py");
         yes("A.java", "new Cart()", "shop/Cart.java");
     }
 
