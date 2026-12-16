@@ -11,6 +11,7 @@ use cfork_core::{
     Actor, At, AuditIssue, Clash, Edit, Engine, Event, FileId, Id, Kind, Role, Target, View, Why,
 };
 use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
@@ -35,6 +36,9 @@ pub struct Model {
     edited: HashSet<FileId>,
     /// The last files written that merged never had in that form: path, copy, bytes.
     raw: VecDeque<(String, At, Vec<u8>)>,
+    /// Where each file of merged is, at a position. Asked for every edit of a large branch, it took
+    /// a second to find out each time anew.
+    paths: RefCell<(Id, HashMap<FileId, String>)>,
 }
 
 /// One change to make. `seen` is the copy its author worked from, `None` if they had none.
@@ -129,6 +133,7 @@ impl Model {
             base: hashes,
             raw: VecDeque::new(),
             edited: HashSet::new(),
+            paths: RefCell::default(),
             engine,
         };
         // Base files are numbered in path order.
@@ -245,6 +250,7 @@ impl Model {
                 eprintln!("engine panic on {}; retrying on the current version", describe(&change));
                 let log = self.engine.log()[..from as usize].to_vec();
                 self.engine = self.rebuild(log)?;
+                self.paths = RefCell::default();
                 let home = self.home(&by.branch);
                 expected = self.expect(&change, &text, Some(&home), &by.branch);
                 match attempt(&mut self.engine, Some(&home)) {
@@ -252,6 +258,7 @@ impl Model {
                     Err(_) => {
                         let log = self.engine.log()[..from as usize].to_vec();
                         self.engine = self.rebuild(log)?;
+                        self.paths = RefCell::default();
                         bail!("the engine cannot record {}", describe(&change));
                     }
                 }
@@ -517,8 +524,12 @@ impl Model {
     }
 
     pub fn path_of(&self, file: FileId) -> Option<String> {
-        let files = self.engine.files(&self.merged());
-        files.into_iter().find(|(_, f)| *f == file).map(|(p, _)| p)
+        let mut paths = self.paths.borrow_mut();
+        if paths.0 != self.pos() || paths.1.is_empty() {
+            let files = self.engine.files(&self.merged());
+            *paths = (self.pos(), files.into_iter().map(|(p, f)| (f, p)).collect());
+        }
+        paths.1.get(&file).cloned()
     }
 
     /// Where an edit's file is now, or was when the edit was made.
