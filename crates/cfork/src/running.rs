@@ -141,6 +141,36 @@ impl Process {
     }
 }
 
+/// The command lines of the processes that started this one, nearest first, as far as the harness
+/// if its number is known.
+pub fn started_by(harness: Option<i32>) -> Vec<String> {
+    let mut next = rustix::process::getppid().map(|p| p.as_raw_nonzero().get());
+    let mut out = Vec::new();
+    while let Some(pid) = next.filter(|p| *p > 0 && Some(*p) != harness && out.len() < 12) {
+        let found = match stat(pid) {
+            Some((_, parent)) => {
+                let line = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+                let words = line.split(|b| *b == 0).map(String::from_utf8_lossy);
+                Some((parent, words.collect::<Vec<_>>().join(" ")))
+            }
+            None => ask_ps(pid),
+        };
+        let Some((parent, line)) = found else { break };
+        out.push(line);
+        next = Some(parent);
+    }
+    out
+}
+
+/// Where there is no /proc.
+fn ask_ps(pid: i32) -> Option<(i32, String)> {
+    let pid = pid.to_string();
+    let out = Command::new("ps").args(["-ww", "-o", "ppid=", "-o", "args=", "-p", &pid]).output();
+    let text = String::from_utf8_lossy(&out.ok()?.stdout).into_owned();
+    let (parent, line) = text.trim().split_once(' ')?;
+    Some((parent.parse().ok()?, line.into()))
+}
+
 /// A process that has not ended, and its parent.
 fn stat(pid: i32) -> Option<(Process, i32)> {
     let line = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
@@ -166,6 +196,17 @@ mod tests {
         let (me, _) = stat(std::process::id() as i32).unwrap();
         assert!(me.is_there());
         assert!(!Process { start: me.start - 1, ..me }.is_there());
+    }
+
+    #[test]
+    fn both_ways_find_the_parent() {
+        let [line, ..] = &started_by(None)[..] else { panic!("no parent") };
+        let parent = rustix::process::getppid().unwrap().as_raw_nonzero().get();
+        assert!(started_by(Some(parent)).is_empty());
+        if Command::new("ps").arg("-V").output().is_ok() {
+            let words = |l: &str| l.split_whitespace().map(String::from).collect::<Vec<_>>();
+            assert_eq!(words(&ask_ps(parent).unwrap().1), words(line));
+        }
     }
 
     #[test]

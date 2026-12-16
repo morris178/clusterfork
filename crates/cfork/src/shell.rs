@@ -97,6 +97,30 @@ const FILE_TOOLS: &[&str] =
 const VIEWERS: &[&str] =
     &["cat", "head", "tail", "less", "more", "nl", "bat", "sed", "grep", "rg", "awk", "jq", "tac"];
 
+/// A subagent's commands run with the variables of the agent that started it. This line at the
+/// end of one says whose it is. A variable would do the same, but then the command is another one
+/// to the rules by which the person has allowed it.
+const SIGNED: &str = "\n# cfork agent ";
+
+pub fn sign(command: &str, id: &str) -> String {
+    format!("{command}{SIGNED}{id}")
+}
+
+/// The command as the agent wrote it, and who signed it.
+pub fn signed(command: &str) -> Option<(&str, &str)> {
+    let (command, rest) = command.rsplit_once(SIGNED)?;
+    let end = rest.find(|c: char| !c.is_ascii_alphanumeric() && !"-_".contains(c));
+    Some((command, &rest[..end.unwrap_or(rest.len())]))
+}
+
+/// Whether a process with this command line may be the one that runs a command, whatever quotes
+/// the harness has put around it.
+pub fn runs(line: &str, command: &str) -> bool {
+    let letters = |t: &str| t.chars().filter(|c| c.is_alphanumeric()).collect::<String>();
+    let command = letters(command);
+    !command.is_empty() && letters(line).contains(&command)
+}
+
 impl Shell {
     /// Keep a bounded excerpt in each edit, even for long multi-file scripts.
     pub fn detail(&self) -> String {

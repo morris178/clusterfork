@@ -4,6 +4,7 @@ use crate::agents::{Agent, Copy, Harness, Hooks, Item};
 use crate::core::{Core, UNATTRIBUTED, apply_tool};
 use crate::measure::Measure;
 use crate::model::{self, Change};
+use crate::shell::{self, Shell};
 use crate::store::{Entry, Meta};
 use crate::util::{self, ago, plural, show};
 use anyhow::{Context, Result, anyhow, bail};
@@ -47,6 +48,13 @@ impl Core {
             return say("ok");
         }
         let caller = self.caller(args, env);
+        let looks = ["ping", "status", "why", "doctor", "report", "stop"];
+        if caller.is_none() && !sessions(env).is_empty() && !looks.contains(&name) {
+            bail!(
+                "several agents of this session are running this same script, so it is not clear \
+                 whose `cfork` this is. Run cfork itself as your command, not through a script."
+            );
+        }
         let me = match &caller {
             Some(key) => self.agents[key].branch.clone(),
             None => self.human.clone(),
@@ -144,16 +152,19 @@ impl Core {
         {
             return Some(sub);
         }
-        // A subagent has its parent's session; its running command gives it away. So does that of
-        // an agent in another one's shell, which started last.
-        let shell = self.shells.iter().rev().find(|s| {
-            !s.background
-                && s.command.contains("cfork")
-                && self.agents.get(&s.agent).is_some_and(|a| sessions.contains(&&a.session[..]))
-        });
-        if let Some(key) = shell.map(|s| s.agent.clone()) {
-            self.learn_thread(&key, env);
-            return Some(key);
+        // A subagent has its parent's session; the shell that it runs in gives it away. So does
+        // that of an agent which another one has started in its own.
+        match self.by_shell(&sessions, env)[..] {
+            [] => {}
+            [ref key] => {
+                let key = key.clone();
+                if let Some(agent) = self.agents.get_mut(&key) {
+                    agent.last = util::now_ms();
+                }
+                self.learn_thread(&key, env);
+                return Some(key);
+            }
+            _ => return None,
         }
         if !self.agents.contains_key(&session) {
             self.meet(&session, env, None);
@@ -176,6 +187,32 @@ impl Core {
         Some(session)
     }
 
+    /// The agents that may have started the shell a command runs in. More than one only if they
+    /// run the same script at the same time.
+    fn by_shell(&self, sessions: &[&str], env: &Value) -> Vec<String> {
+        for line in env["shells"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+            if let Some((_, id)) = shell::signed(line) {
+                let mut keys = sessions.iter().map(|s| format!("{s}/{id}"));
+                if let Some(key) = keys.find(|k| self.agents.contains_key(k)) {
+                    return vec![key];
+                }
+            }
+            let of = |s: &&Shell| {
+                self.agents.get(&s.agent).is_some_and(|a| sessions.contains(&&a.session[..]))
+                    && shell::runs(line, &s.command)
+            };
+            let fits: Vec<&Shell> = self.shells.iter().filter(of).collect();
+            // `ls` is in the command line of a longer command, too.
+            let longest = fits.iter().map(|s| s.command.len()).max();
+            let fits = fits.iter().filter(|s| Some(s.command.len()) == longest);
+            let fits: BTreeSet<&String> = fits.map(|s| &s.agent).collect();
+            if !fits.is_empty() {
+                return fits.into_iter().cloned().collect();
+            }
+        }
+        vec![]
+    }
+
     /// T3 Code runs all its Codex threads in one process, so hooks cannot say which one it is.
     /// The agent's own commands can.
     fn learn_thread(&mut self, key: &str, env: &Value) {
@@ -191,6 +228,11 @@ impl Core {
             agent.t3 = agent.t3.take().or_else(|| var("T3CODE_CLI_PATH"));
             self.touch(key);
         }
+    }
+
+    /// The agent of this name; of several, the one at work.
+    fn named(&self, name: &str) -> Option<&Agent> {
+        self.agents.values().filter(|a| a.name == name).max_by_key(|a| (a.live(), a.last))
     }
 
     pub fn branch_named(&self, text: &str, me: &str) -> Result<String> {
@@ -543,7 +585,6 @@ impl Core {
         if text.trim().is_empty() {
             bail!("tell them what? `cfork tell <agent> \"...\"`");
         }
-        let item = Item::Tell { from: from.into(), text: text.into() };
         if to == "human" || to == self.human {
             let to = self.human.clone();
             self.model.store.note(
@@ -560,7 +601,7 @@ impl Core {
                 there && a.name != from && Some(&a.name[..]) != lead
             });
             all.map(|a| a.key.clone()).collect()
-        } else if let Some(a) = self.agents.values().find(|a| a.name == to && a.live()) {
+        } else if let Some(a) = self.named(to).filter(|a| a.live() || a.sub.is_some()) {
             vec![a.key.clone()]
         } else {
             let branch = self.branch_named(to, "")?;
@@ -574,6 +615,17 @@ impl Core {
         }
         let mut said = Vec::new();
         for key in keys {
+            let reached = self.reach(&key);
+            let meant = (reached != key).then(|| self.agents[&key].name.clone());
+            let about = meant.as_ref().map(|m| format!(" for {m}")).unwrap_or_default();
+            let item = Item::Tell { from: from.into(), text: text.into(), to: meant.clone() };
+            let key = reached;
+            if let Some(meant) = &meant {
+                said.push(format!(
+                    "{meant} has finished, so this goes to {}.",
+                    self.agents[&key].name
+                ));
+            }
             let agent = &self.agents[&key];
             if to == "all" && !agent.counts() {
                 // If it is an agent after all, it finds this with its first step.
@@ -592,7 +644,7 @@ impl Core {
                 _ => format!("claude --resume {}", agent.session),
             };
             // Nothing would reach an idle agent before its next prompt. Where its host can do that, this is one.
-            if self.wake(&key, &format!("[clusterfork] message from {from}: {text}")) {
+            if self.wake(&key, &format!("[clusterfork] message from {from}{about}: {text}")) {
                 said.push(if live {
                     format!("{name} was idle, so it gets this as a new turn.")
                 } else {

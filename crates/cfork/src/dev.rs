@@ -247,7 +247,7 @@ fn subscribe(repo: &Repo, args: &Value) -> Result<(Frame, BufReader<UnixStream>)
         build: daemon::build(),
         name: "dev".into(),
         args: args.clone(),
-        env: client::environment(),
+        env: client::environment_of_command(),
     };
     writeln!(stream, "{}", serde_json::to_string(&request)?)?;
     let mut reader = BufReader::new(stream);

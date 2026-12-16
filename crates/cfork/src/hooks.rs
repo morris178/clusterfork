@@ -28,6 +28,13 @@ const EDITS: &[&str] = &["Edit", "Write", "MultiEdit", "NotebookEdit"];
 impl Core {
     /// Returns what the hook should print, or null.
     pub fn hook(&mut self, input: &Value, env: &Value) -> Value {
+        // What we have added to a command is no concern of whatever looks at it here.
+        let command = input["tool_input"]["command"].as_str();
+        if let Some((command, _)) = command.and_then(shell::signed) {
+            let mut input = input.clone();
+            input["tool_input"]["command"] = command.into();
+            return self.hook(&input, env);
+        }
         let event = input["hook_event_name"].as_str().unwrap_or_default().to_string();
         let Some(key) = self.identify(input, env, &event) else { return Value::Null };
         let tool = input["tool_name"].as_str().unwrap_or_default();
@@ -102,19 +109,15 @@ impl Core {
                 let news = self.deliver_after(&key, first, &whole);
                 context(&event, news.into_iter().collect())
             }
-            "Stop" => self.before_stop(&key, input),
-            "SubagentStop" => {
-                self.agents.get_mut(&key).expect("identified").idle = true;
-                Value::Null
-            }
+            "Stop" | "SubagentStop" => self.before_stop(&key, input),
             "SessionEnd" => {
                 self.sync();
                 let session = input["session_id"].as_str().unwrap_or_default();
+                let mut gone: Vec<String> = Vec::new();
                 for a in self.agents.values_mut().filter(|a| a.session == session) {
                     (a.ended, a.idle) = (true, true);
+                    gone.push(a.key.clone());
                 }
-                let gone: Vec<String> =
-                    self.agents.values().filter(|a| a.ended).map(|a| a.key.clone()).collect();
                 gone.iter().for_each(|k| self.touch(k));
                 self.shells.retain(|s| !gone.contains(&s.agent));
                 Value::Null
@@ -146,7 +149,7 @@ impl Core {
                 self.agents.get_mut(&key).expect("identified").push(Item::News(first));
             }
         } else if matches!(event, "Stop" | "SubagentStop") {
-            self.agents.get_mut(&key).expect("identified").idle = true;
+            self.has_stopped(&key);
         }
         self.touch(&key);
     }
@@ -235,11 +238,16 @@ impl Core {
         };
         let agent = self.agents.get_mut(&key)?;
         agent.last = now;
-        if event != "SessionEnd" {
-            agent.ended = false;
+        let back = event != "SessionEnd" && std::mem::replace(&mut agent.ended, false);
+        if event == "SessionEnd" {
+            agent.ended = true;
         }
         if !matches!(event, "Stop" | "SessionStart" | "SubagentStop" | "SessionEnd") {
             agent.idle = false;
+        }
+        if back && sub.is_some() {
+            // Whoever started it has something more for it. It still knows the files as they were.
+            agent.watch.extend(agent.knows.keys().cloned());
         }
         Some(key)
     }
@@ -380,8 +388,16 @@ impl Core {
         if tool == "apply_patch" {
             return self.before_patch(key, input);
         }
+        // Codex tells a subagent's commands which one it is.
+        let id = self.agents[key].sub.clone().filter(|_| !self.is_codex(key) && tool == "Bash");
+        let sign = |args: &mut Value| {
+            let command = args["command"].as_str().filter(|c| c.contains("cfork"))?;
+            args["command"] = shell::sign(command, id.as_ref()?).into();
+            Some(())
+        };
         if self.private.contains_key(&branch) {
-            let Some(args) = self.redirect(&branch, tool, input) else { return Value::Null };
+            let Some(mut args) = self.redirect(&branch, tool, input) else { return Value::Null };
+            sign(&mut args);
             let mut out = json!({ "hookEventName": "PreToolUse", "updatedInput": args });
             if self.is_codex(key) {
                 // Codex wants this with every new input. It asks the person all the same.
@@ -407,6 +423,13 @@ impl Core {
         } else if tool == "Bash" || tool.starts_with("mcp__") {
             self.sync();
             self.start_shell(key, args, input, util::now_ms());
+            let mut args = args.clone();
+            if sign(&mut args).is_some() {
+                return json!({ "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "updatedInput": args,
+                }});
+            }
         }
         Value::Null
     }
@@ -906,7 +929,6 @@ impl Core {
         Some(!lost.is_empty())
     }
 
-    /// Keeps an agent from finishing with a clash or a message it has not seen. Once.
     /// Between two turns none of its tools run, even if the end of one was never reported.
     fn all_done(&mut self, key: &str) {
         let mine = |s: &Shell| s.agent == key && !s.background;
@@ -927,6 +949,7 @@ impl Core {
         });
     }
 
+    /// Keeps an agent from finishing with a clash or a message it has not seen. Once.
     fn before_stop(&mut self, key: &str, input: &Value) -> Value {
         self.all_done(key);
         let agent = self.agents.get_mut(key).expect("identified");
@@ -943,10 +966,42 @@ impl Core {
             && input["stop_hook_active"] != true
             && let Some(news) = self.deliver(key)
         {
-            return json!({ "decision": "block", "reason": news });
+            let reason = match self.agents[key].sub {
+                // Its last message is all that is left of its work for whoever started it.
+                Some(_) => format!("{news}\nThen give your whole final report once more."),
+                None => news,
+            };
+            return json!({ "decision": "block", "reason": reason });
         }
-        self.agents.get_mut(key).expect("identified").idle = true;
+        self.has_stopped(key);
         Value::Null
+    }
+
+    /// A subagent is gone with its turn, unless whoever started it has something more for it.
+    /// What it has not heard yet is theirs to hear.
+    fn has_stopped(&mut self, key: &str) {
+        let agent = self.agents.get_mut(key).expect("identified");
+        agent.idle = true;
+        if agent.sub.is_none() {
+            return;
+        }
+        agent.ended = true;
+        agent.watch.clear();
+        let (inbox, name) = (std::mem::take(&mut agent.inbox), agent.name.clone());
+        let lead = self.reach(key);
+        for item in inbox {
+            let item = match item {
+                Item::Tell { from, text, to: None } => {
+                    Item::Tell { from, text, to: Some(name.clone()) }
+                }
+                Item::News(_) | Item::Presence { .. } | Item::Clash { lost: false, .. } => continue,
+                item => item,
+            };
+            if let Some(agent) = self.agents.get_mut(&lead).filter(|_| lead != key) {
+                agent.push(item);
+            }
+        }
+        self.touch(&lead);
     }
 }
 

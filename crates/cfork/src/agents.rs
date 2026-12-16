@@ -54,19 +54,16 @@ impl Know {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub enum Item {
     /// A clash in which this agent's branch is a side. Skipped if settled before delivery.
-    Clash {
-        loser: Id,
-        lost: bool,
-    },
+    Clash { loser: Id, lost: bool },
     Tell {
         from: String,
         text: String,
+        /// The subagent it was meant for, if that has finished and somebody else gets it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to: Option<String>,
     },
     /// Somebody else is at work in a file it has opened.
-    Presence {
-        branch: String,
-        path: String,
-    },
+    Presence { branch: String, path: String },
     /// Something that happened to the agent's branch. Nothing to do about it.
     News(String),
     /// The same, but the agent has to act on it.

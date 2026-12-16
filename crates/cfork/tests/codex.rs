@@ -394,12 +394,8 @@ fn commands_know_who_calls_them() {
     assert!(codex.sh("true").contains("message from look-around/helper: hello"));
     // Claude Code in Codex's shell has the names of both, and the other way round.
     let claude = p.agent("Help out");
-    let run = claude.start("cfork status");
-    let mut both = claude.command(CFORK);
-    both.env("CODEX_SESSION_ID", &codex.session).env("CODEX_THREAD_ID", &codex.session);
-    let out = both.arg("status").output().unwrap();
-    assert!(you(String::from_utf8(out.stdout).unwrap()).contains("help-out"));
-    claude.finish(run);
+    let codex_is = format!("export CODEX_SESSION_ID={0} CODEX_THREAD_ID={0}", codex.session);
+    assert!(you(claude.bash(&format!("{codex_is}; cfork status"))).contains("help-out"));
     assert!(codex.sh("git add -A && git commit -m x").contains("cfork land look-around"));
 }
 

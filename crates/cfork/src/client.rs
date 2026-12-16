@@ -26,6 +26,19 @@ pub fn environment() -> Value {
     Value::Object(vars.collect())
 }
 
+/// The same for a command. Claude Code's variables only tell the session, which an agent shares
+/// with its subagents. Which of them it was is in the command line of the shell that it gave to
+/// run.
+pub fn environment_of_command() -> Value {
+    static SHELLS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let mut env = environment();
+    if !env["CLAUDE_CODE_SESSION_ID"].is_null() && env["CFORK_SESSION"].is_null() {
+        let claude = std::env::var("CLAUDE_PID").ok().and_then(|p| p.parse().ok());
+        env["shells"] = json!(SHELLS.get_or_init(|| crate::running::started_by(claude)));
+    }
+    env
+}
+
 /// Roughly when this process started.
 pub fn begun() -> Instant {
     static BEGUN: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
@@ -33,7 +46,7 @@ pub fn begun() -> Instant {
 }
 
 pub fn ask(repo: &Repo, name: &str, args: Value) -> Result<Response> {
-    let mut env = environment();
+    let mut env = environment_of_command();
     // A CLI invocation (init, for instance) can make multiple requests.
     // MCP supplies a call field even when the harness omitted its ID.
     if args.get("call").is_none() && !matches!(name, "dev-note" | "app-health") {

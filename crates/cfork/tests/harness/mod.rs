@@ -533,9 +533,11 @@ impl<'a> Agent<'a> {
             Ok(input) => input,
             Err(said) => return Run { id, input: Value::Null, child: None, said },
         };
+        // Claude Code wants to know in which directory a command ends, so its shell outlives it.
+        let command = input["command"].as_str().unwrap().replace('\'', "'\"'\"'");
         let child = self
             .claude("sh")
-            .args(["-c", input["command"].as_str().unwrap()])
+            .args(["-c", &format!("eval '{command}' && pwd -P > /dev/null")])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()

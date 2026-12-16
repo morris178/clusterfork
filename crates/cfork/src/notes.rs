@@ -97,8 +97,9 @@ impl Core {
                         parts.todo.push(issue.told());
                     }
                 }
-                Item::Tell { from, text } => {
-                    parts.messages.push(format!("message from {}: {text}", self.who(from)));
+                Item::Tell { from, text, to } => {
+                    let to = to.as_ref().map(|t| format!(" for {t}")).unwrap_or_default();
+                    parts.messages.push(format!("message from {}{to}: {text}", self.who(from)));
                 }
                 Item::Clash { loser, lost } => {
                     if let Some(c) = open.iter().find(|c| c.loser == *loser) {
@@ -233,6 +234,17 @@ impl Core {
         let gone = gone.map(|(k, i)| (k.clone(), i.text.lines().next().unwrap_or("").to_string()));
         for (key, text) in gone.collect::<Vec<_>>() {
             self.settle_issue(&key, &format!("the server that found this has ended: {text}"));
+        }
+    }
+
+    /// Who hears what is for an agent: itself, or if it is a subagent that has finished, the
+    /// agent that started it.
+    pub fn reach(&self, key: &str) -> String {
+        match self.agents.get(key) {
+            Some(a) if a.sub.is_some() && a.ended && self.agents.contains_key(&a.session) => {
+                a.session.clone()
+            }
+            _ => key.into(),
         }
     }
 
