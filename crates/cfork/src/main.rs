@@ -7,12 +7,15 @@ mod client;
 mod code;
 mod codex;
 mod commands;
+#[cfg(feature = "relay")]
+mod confine;
 mod core;
 mod daemon;
 mod dev;
 mod follow;
 mod found;
 mod git_out;
+mod giving;
 mod health;
 mod hidden;
 mod hooks;
@@ -38,7 +41,10 @@ mod packages;
 mod patch;
 mod program;
 mod reading;
+mod relay;
 mod repo;
+#[cfg(feature = "relay")]
+mod request;
 mod running;
 mod shell;
 mod shells;
@@ -48,11 +54,13 @@ mod terminal;
 mod titles;
 mod tree;
 mod trust;
+mod users;
 mod uses;
 mod util;
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
+use relay::CFORK;
 use repo::Repo;
 use serde_json::{Value, json};
 use std::io::IsTerminal;
@@ -61,7 +69,7 @@ use std::process::{Command, ExitCode};
 use std::time::{Duration, Instant};
 
 #[derive(Parser)]
-#[command(name = "cfork", version, about = "Many coding agents in one worktree")]
+#[command(name = "cfork", version = relay::VERSION, about = "Many coding agents in one worktree")]
 struct Cli {
     /// Act on the repository at this path
     #[arg(short = 'C', global = true, value_name = "DIR")]
@@ -127,7 +135,7 @@ enum Cmd {
     },
     /// Send a message to an agent
     Tell {
-        /// A branch from `cfork status`, `human` or `all`
+        #[arg(help = format!("A branch from `{CFORK} status`, `human` or `all`"))]
         who: String,
         #[arg(required = true, trailing_var_arg = true)]
         text: Vec<String>,
@@ -215,15 +223,20 @@ enum Cmd {
         unfinished: bool,
         #[arg(short, long)]
         message: Option<String>,
-        /// Run this on exactly the tree to be committed. Default: `git config cfork.test`
+        /// Run this on exactly the tree to be committed. Other landings queue while it runs.
+        /// Default: `git config cfork.test`
         #[arg(long)]
         test: Option<String>,
         #[arg(long, conflicts_with = "test")]
         no_test: bool,
         /// Also commit this file or edit (e12), recorded as the person's or as unattributed
-        /// although it is yours
+        /// although it is yours. Or an edit of another agent, with `--ask`
         #[arg(long, value_name = "FILE|EDIT", conflicts_with = "all")]
         with: Vec<String>,
+        /// Ask the agents that have the edits of `--with` to give them to you, without waiting here
+        /// for it. Lands by itself once you have them
+        #[arg(long, requires = "with", conflicts_with_all = ["all", "dry_run", "after"])]
+        ask: bool,
         /// Leave this file, folder or edit (e12) out, and what builds on it. It stays uncommitted
         #[arg(long, value_name = "FILE|EDIT")]
         without: Vec<String>,
@@ -240,13 +253,25 @@ enum Cmd {
         /// Do it as soon as this agent has landed, without waiting here for it
         #[arg(long, value_name = "AGENT", conflicts_with_all = ["all", "dry_run"])]
         after: Option<String>,
-        /// Call off what `--after` started
-        #[arg(long, conflicts_with_all = ["after", "all", "dry_run"])]
+        /// Call off a queued landing, including one started with `--after` or `--ask`
+        #[arg(long, conflicts_with_all = ["after", "dry_run", "ask"])]
         cancel: bool,
         /// Called by the daemon for a landing whose time has come
         #[arg(long, hide = true)]
         waited: Option<String>,
     },
+    /// Give uncommitted edits of yours to another agent, so that it can commit them now
+    Give {
+        /// By number, like e12. `log <FILE>` lists them
+        #[arg(required = true, value_name = "EDIT")]
+        edits: Vec<String>,
+        /// Who gets them. They count as its work from then on
+        #[arg(long, value_name = "AGENT")]
+        to: String,
+    },
+    #[cfg(feature = "relay")]
+    #[command(flatten)]
+    Relay(request::Cmd),
     /// Stop the daemon
     Stop,
     /// How a run went: edits, clashes, notes, reads and waiting, per agent
@@ -317,6 +342,10 @@ fn run(cli: Cli) -> Result<ExitCode> {
         daemon::run(Repo::find(root)?, *create)?;
         return Ok(ExitCode::SUCCESS);
     }
+    #[cfg(feature = "relay")]
+    if let Cmd::Relay(request::Cmd::Confine { root, command }) = &cli.command {
+        return confine::run(root, command);
+    }
     let here = match (&cli.dir, std::env::var_os("CLAUDE_PROJECT_DIR")) {
         (Some(dir), _) => dir.clone(),
         // An agent on a hidden branch runs commands in a copy outside the repository.
@@ -341,6 +370,11 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Ok(repo) => repo,
         Err(e) => origin_of_view(&here).ok_or(e)?,
     };
+    ensure!(
+        !matches!(cli.command, Cmd::Init { .. } | Cmd::Eject) || !relay::is_confined(&repo.root),
+        "this sets up what keeps agents from changing the project, so it is the person's to do. \
+         Ask them to run it in a terminal of their own"
+    );
     let ask = |name: &str, args: Value| client::ask(&repo, name, args);
     match cli.command {
         Cmd::Init { remove: true, .. } => {
@@ -351,18 +385,26 @@ fn run(cli: Cli) -> Result<ExitCode> {
             if client::running(&repo) {
                 ask("stop", json!({}))?;
             }
-            print(
-                "Clusterfork is off here. The log is kept; `cfork init` goes on from it, `cfork eject` puts it aside.",
-            );
+            print(&format!(
+                "Clusterfork is off here. The log is kept; `{CFORK} init` goes on from it, \
+                 `{CFORK} eject` puts it aside."
+            ));
         }
         Cmd::Init { t3, codex, no_codex, mcp, no_instructions, .. } => {
+            #[cfg(feature = "relay")]
+            {
+                ensure!(!codex, "the relay build is for Claude Code only so far");
+                confine::check(&repo.root)
+                    .context("agents can't be kept from writing files on this computer")?;
+            }
             let new = !repo.initialised();
             if new {
                 client::start(&repo, true, Instant::now() + Duration::from_secs(600))?;
             }
             // What changes now is our doing and nobody's work.
             ask("ping", json!({ "init": true }))?;
-            let codex = codex || !no_codex && init::codex_in_use(&repo);
+            let codex = !relay::ON && (codex || !no_codex && init::codex_in_use(&repo));
+            let mcp = mcp || relay::ON;
             let options = init::Options { codex, t3, mcp, instructions: !no_instructions };
             let did = init::install(&repo, &options)?;
             ask("ping", json!({ "init": false }))?;
@@ -371,7 +413,8 @@ fn run(cli: Cli) -> Result<ExitCode> {
             print(&ask("status", json!({}))?.text);
             let on_path = std::env::var_os("PATH")
                 .is_some_and(|p| std::env::split_paths(&p).any(|d| d.join("cfork").is_file()));
-            if !on_path {
+            // There each session finds the cfork that was set up here.
+            if !on_path && !relay::ON {
                 let me = std::env::current_exe()?;
                 print(&format!(
                     "Agents call `cfork` by name, but it is not on your PATH. For example:\n  ln -s {} ~/.local/bin/cfork",
@@ -480,7 +523,8 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Cmd::Check { view, mine, with_subagents: group, branch, without, with, command } => {
             // Without the dashes a command looks like a view.
             let typed = view.join(" ");
-            let dashes = format!("if \"{typed}\" is the command: `cfork check merged -- {typed}`");
+            let dashes =
+                format!("if \"{typed}\" is the command: `{CFORK} check merged -- {typed}`");
             ensure!(view.len() < 2, "{dashes}");
             let known = matches!(&typed[..], "" | "merged" | "me" | "mine");
             let branch = match &typed[..] {
@@ -501,7 +545,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     ensure!(known, "which command? {dashes}");
                     let view = if typed.is_empty() { "merged" } else { &typed };
                     bail!(
-                        "which command? `cfork check {view} -- npm test`, or set one: git config cfork.test \"npm test\""
+                        "which command? `{CFORK} check {view} -- npm test`, or set one: git config cfork.test \"npm test\""
                     );
                 };
                 vec!["sh".into(), "-c".into(), c]
@@ -516,7 +560,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 let which = if b == "me" { "--mine".into() } else { format!("--branch {b}") };
                 let group = if group { " --with-subagents" } else { "" };
                 let with = with.iter().map(|w| format!(" --with {}", util::quoted(w)));
-                let start = format!("cfork check {which}{group}{}", with.collect::<String>());
+                let start = format!("{CFORK} check {which}{group}{}", with.collect::<String>());
                 [start].into_iter().chain(typed_command.clone()).collect::<Vec<_>>()
             });
             let mut args =
@@ -535,7 +579,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 r.text
             );
             give_modules(&repo, dir);
-            let done = needs::run(dir, Command::new(&command[0]).args(&command[1..]));
+            let done = needs::run(dir, Command::new(&command[0]).args(&command[1..]), None);
             let (status, failure) = done.with_context(|| command[0].clone())?;
             needs::tell_whose(&repo, &r.data, &failure, &again.unwrap_or_default());
             return Ok(code(status));
@@ -551,8 +595,8 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 ask("land_failed", json!({ "waited": branch, "text": format!("{e:#}") }))?;
             }
         }
-        Cmd::Land { branch, cancel: true, .. } => {
-            print(&ask("land_cancel", json!({ "branch": branch }))?.text)
+        Cmd::Land { branch, all, cancel: true, .. } => {
+            print(&ask("land_cancel", json!({ "branch": branch, "all": all }))?.text)
         }
         Cmd::Land {
             branch,
@@ -568,6 +612,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             lacking,
             dry_run: dry,
             after,
+            ask: asks,
             ..
         } => {
             let untested = test.is_none() && !no_test && test_command(&repo).is_none();
@@ -583,12 +628,12 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 print(&landing::prepare(&repo, "land_prepare", &args)?.text);
                 return Ok(ExitCode::SUCCESS);
             }
-            if let Some(after) = after {
+            if asks || after.is_some() {
                 let mut args = args.clone();
                 args["after"] = after.into();
                 args["test"] = test.clone().into();
                 args["path"] = std::env::var("PATH").ok().into();
-                let r = ask("land_after", args)?;
+                let r = ask(if asks { "land_ask" } else { "land_after" }, args)?;
                 print(&r.text);
                 if r.data["now"] != true {
                     return Ok(ExitCode::SUCCESS);
@@ -596,6 +641,9 @@ fn run(cli: Cli) -> Result<ExitCode> {
             }
             print(&land(&repo, args, test)?);
         }
+        Cmd::Give { edits, to } => print(&ask("give", json!({ "edits": edits, "to": to }))?.text),
+        #[cfg(feature = "relay")]
+        Cmd::Relay(command) => return request::run(&repo, &here, command),
         Cmd::Stop => {
             if client::running(&repo) {
                 print(&ask("stop", json!({}))?.text);
@@ -626,63 +674,113 @@ fn code(status: std::process::ExitStatus) -> ExitCode {
     ExitCode::from(status.code().and_then(|c| u8::try_from(c).ok()).unwrap_or(1))
 }
 
-/// Tests and commits. If others commit meanwhile, it starts again on top of theirs.
+/// A test reserves the next commit. Git itself can still move HEAD.
 fn land(repo: &Repo, mut args: Value, test: Option<String>) -> Result<String> {
-    let ask = |name: &str, args: Value| client::ask(repo, name, args);
     let waited = args["waited"].is_string();
     let mut held = None;
-    let mut tries = 0;
-    loop {
-        if let Some(test) = test.as_ref().filter(|_| held.is_none()) {
-            let mut which = args.clone();
-            which["land"] = true.into();
-            let copy = ask("copy", which)?.data;
-            let copy = landing::hold(repo, &copy, test)?;
-            args["dir"] = copy.path.to_str().context("a path that is not text")?.into();
-            held = Some(copy);
-        }
+    let mut until = None;
+    let timeout = if test.is_some() { landing::timeout(repo)? } else { Duration::ZERO };
+    args["timeout"] = timeout.as_secs().into();
+    args["test"] = test.clone().into();
+    args["path"] = std::env::var("PATH").ok().into();
+    let mut attempt = || -> Result<String> {
+        args["retry"] = until.is_some().into();
         let daemon::Response { text, data: plan, .. } =
             landing::prepare(repo, "land_prepare", &args)?;
+        if plan["queued"] == true {
+            return Ok(text);
+        }
         if !text.is_empty() {
             eprintln!("cfork: landing{text}");
         }
-        if let (Some(test), Some(copy)) = (&test, &held) {
-            let dir = &copy.path;
-            give_modules(repo, dir);
-            eprintln!("cfork: testing exactly what will be committed: {test}");
-            let mut command = Command::new("sh");
-            command.arg("-c").arg(test);
-            // Nobody sees the output of a landing that waited, so its end goes into the message.
-            let log = waited.then(|| dir.with_extension("log"));
-            let status = if let Some(log) = &log {
-                let file = std::fs::File::create(log)?;
-                command.stdout(file.try_clone()?).stderr(file);
-                landing::run_in(dir, &mut command)?
-            } else {
-                let (status, failure) = needs::run(dir, &mut command)?;
-                let branch = plan["branch"].as_str().filter(|_| args["all"] != true);
-                let again = branch.map(|b| vec![format!("cfork check --branch {b}"), test.clone()]);
-                needs::tell_whose(repo, &plan["view"], &failure, &again.unwrap_or_default());
-                status
-            };
-            if !status.success() {
-                bail!(
-                    "not landed: `{test}` failed on the tree to be committed, in {}{}{}",
-                    dir.display(),
-                    log.map(|l| landing::end_of(&l)).unwrap_or_default(),
-                    plan["uses"].as_str().unwrap_or_default()
-                );
-            }
+        if let Some(done) = plan["done"].as_str() {
+            return Ok(done.into());
         }
+        let test = test.as_deref().context("missing landing test")?;
+        let deadline = *until.get_or_insert_with(|| Instant::now() + timeout);
+        let parent = plan["parent"].as_str();
+        let daemon = plan["daemon"].to_string();
+        let mut next = Instant::now() + Duration::from_secs(1);
+        let mut check = || -> Result<()> {
+            ensure!(
+                Instant::now() < deadline,
+                "not landed: test timed out after {} seconds (cfork.landTimeout)",
+                timeout.as_secs()
+            );
+            if !waited {
+                let pid = std::fs::read_to_string(repo.state().join("pid"))?;
+                ensure!(pid == daemon, "not landed: the daemon restarted while testing");
+            } else if Instant::now() >= next {
+                client::ask(repo, "land_waited", json!({"waited": args["waited"]}))?;
+                next = Instant::now() + Duration::from_secs(1);
+            }
+            ensure!(repo.head()?.as_deref() == parent, "{}", landing::MOVED);
+            Ok(())
+        };
+        check()?;
+        let copy = match &held {
+            Some(copy) => copy,
+            None => {
+                held.insert(landing::hold(repo, &json!({"view":"land", "by":plan["by"]}), test)?)
+            }
+        };
+        let dir = &copy.path;
+        git_out::export(repo, plan["tree"].as_str().context("missing tree")?, dir)?;
+        give_modules(repo, dir);
+        check()?;
+        eprintln!("cfork: testing exactly what will be committed: {test}");
+        // A queued test starts from the daemon, outside the agent's read-only mount.
+        let mut command = if relay::ON && waited && args["agent"] == true {
+            let mut command = Command::new(&daemon::program().0);
+            command.arg("confine").arg(&repo.root).args(["--", "sh"]);
+            command
+        } else {
+            Command::new("sh")
+        };
+        command.arg("-c").arg(test);
+        // Nobody sees the output of a landing that waited, so its end goes into the message.
+        let log = waited.then(|| dir.with_extension("log"));
+        let status = if let Some(log) = &log {
+            let file = std::fs::File::create(log)?;
+            command.stdout(file.try_clone()?).stderr(file);
+            builds::environment(&mut command, dir);
+            output::logged(command.current_dir(dir), &mut check)?
+        } else {
+            let (status, failure) = needs::run(dir, &mut command, Some(&mut check))?;
+            check()?;
+            let branch = plan["branch"].as_str().filter(|_| args["all"] != true);
+            let again =
+                branch.map(|b| vec![format!("{CFORK} check --branch {b}"), test.to_owned()]);
+            needs::tell_whose(repo, &plan["view"], &failure, &again.unwrap_or_default());
+            status
+        };
+        check()?;
+        if !status.success() {
+            bail!(
+                "not landed: `{test}` failed on the tree to be committed, in {}{}{}",
+                dir.display(),
+                log.map(|l| landing::end_of(&l)).unwrap_or_default(),
+                plan["uses"].as_str().unwrap_or_default()
+            );
+        }
+        Ok(client::ask(repo, "land_finish", plan)?.text)
+    };
+    let mut tries = 0;
+    loop {
         tries += 1;
-        match ask("land_finish", plan) {
-            Err(e) if tries < 10 && e.to_string().contains(landing::MOVED) => {
+        match attempt() {
+            Err(e) if tries < 10 && e.to_string().starts_with(landing::MOVED) => {
                 eprintln!("cfork: somebody else committed meanwhile; once more on top of that");
             }
-            Err(e) if tries < 10 && e.to_string().contains(landing::HIDDEN) => {
+            Err(e) if tries < 10 && e.to_string().starts_with(landing::HIDDEN) => {
                 eprintln!("cfork: something in it was hidden meanwhile; once more without that");
             }
-            done => return Ok(done?.text),
+            Err(e) if tries < 10 && e.to_string().starts_with(landing::GIVEN) => {
+                eprintln!(
+                    "cfork: something in it was given away meanwhile; once more without that"
+                );
+            }
+            done => return done,
         }
     }
 }
@@ -733,13 +831,14 @@ fn doctor(repo: &Repo) -> Result<ExitCode> {
         let hooks = groups.filter_map(|g| g["hooks"].as_array()).flatten();
         let mut programs = hooks.filter_map(|h| {
             let program = h["command"].as_str()?.strip_suffix(end)?.trim_matches('\'');
-            program.ends_with("cfork").then(|| program.to_string())
+            let ours = relay::NAMES.iter().any(|name| program.ends_with(name));
+            ours.then(|| program.to_string())
         });
         programs.next()
     };
     match command(".claude/settings.local.json", " hook") {
         Some(c) => line(Path::new(&c).is_file(), format!("Claude Code's hooks call {c}")),
-        None => line(false, "no hooks in .claude/settings.local.json; run `cfork init`".into()),
+        None => line(false, format!("no hooks in .claude/settings.local.json; run `{CFORK} init`")),
     }
     match command(".codex/hooks.json", " hook codex") {
         Some(c) => {
@@ -750,16 +849,25 @@ fn doctor(repo: &Repo) -> Result<ExitCode> {
                 Err(e) => print(&format!("note  {e:#}")),
             }
         }
-        None if init::codex_in_use(repo) => {
+        None if !relay::ON && init::codex_in_use(repo) => {
             print("note  no hooks in .codex/hooks.json; for Codex, run `cfork init --codex`")
         }
         None => {}
     }
+    #[cfg(feature = "relay")]
+    match confine::check(&repo.root) {
+        Ok(()) => line(true, "agents' commands can't write to the project".into()),
+        Err(e) => line(false, format!("agents' commands can't be kept from writing: {e:#}")),
+    }
     let path = std::env::var_os("PATH").unwrap_or_default();
-    let found = std::env::split_paths(&path).map(|d| d.join("cfork")).find(|p| p.is_file());
+    // Agents' commands have the folder of the relay build on their PATH, see `shell::confining`.
+    let own = std::env::current_exe().ok().filter(|_| relay::ON);
+    let own = own.and_then(|me| Some(me.parent()?.to_path_buf()));
+    let mut dirs = own.into_iter().chain(std::env::split_paths(&path));
+    let found = dirs.find_map(|d| Some(d.join(CFORK)).filter(|p| p.is_file()));
     line(
         found.is_some(),
-        found.map_or("cfork is not on PATH, so agents cannot call it".into(), |p| {
+        found.map_or(format!("{CFORK} is not on PATH, so agents cannot call it"), |p| {
             format!("agents find {}", p.display())
         }),
     );

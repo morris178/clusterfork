@@ -6,14 +6,16 @@ use crate::builds::{self, Kept};
 use crate::commands::{Reply, say};
 use crate::core::{Core, UNATTRIBUTED};
 use crate::daemon::Response;
-use crate::git_out::{FileNow, commit_tree, export, land_files, sync_index, write_tree};
+use crate::git_out::{
+    FileNow, clashes_with_head, commit_tree, export, land_files, sync_index, write_tree,
+};
 use crate::hidden::hidden_by;
 use crate::lacking::{options, some};
 use crate::model::{is_below, lead_of};
 use crate::needs::{Lack, Need, Needs, Works, told};
 use crate::notes::ranges;
+use crate::relay::CFORK;
 use crate::repo::Repo;
-use crate::store::Entry;
 use crate::util::{self, plural};
 use anyhow::{Context, Result, bail, ensure};
 use cfork_core::{At, Id, Target, View};
@@ -26,24 +28,45 @@ use std::time::{Duration, Instant};
 
 const EVERYBODY: &str = "everybody";
 
-/// A landing that starts by itself when another branch has landed.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// A foreground test reserves the next commit while its command is alive. A background
+/// landing already has a place in the queue and a process of its own.
+pub struct Reservation {
+    owner: crate::running::Process,
+    until: Instant,
+    branch: String,
+}
+
+fn caller_pid(env: &Value) -> Result<u32> {
+    env["cli_pid"].as_u64().map(|n| n as u32).context("no landing process")
+}
+
+/// A landing that starts by itself once it is ready and it is its turn.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Waiting {
     pub branch: String,
+    /// Empty when it only waits for a turn.
     pub after: String,
+    #[serde(default)]
+    pub all: bool,
+    #[serde(default)]
+    untested: bool,
     /// Who asked: an agent's key, or `None` for the person.
     key: Option<String>,
-    by: String,
+    pub by: String,
     /// The branch's own edits when it was asked for. Later ones are not part of it, so going on
     /// with the work does no harm.
-    edits: BTreeSet<Id>,
+    pub edits: BTreeSet<Id>,
+    /// What was asked for of others. It lands once it has all of that, and then waits for nobody
+    /// to land.
+    #[serde(default)]
+    pub asked: BTreeSet<Id>,
     /// What the other branch had not landed then.
-    theirs: BTreeSet<Id>,
+    pub theirs: BTreeSet<Id>,
     /// Commit it also if it uses what is still not committed when its time comes.
     #[serde(default)]
     lacking: bool,
     message: Option<String>,
-    test: Option<String>,
+    pub test: Option<String>,
     /// Where the asker finds its programs. The daemon may have been started from elsewhere.
     path: Option<String>,
     /// The other branch was committed since.
@@ -95,11 +118,38 @@ struct Plan {
     asked: Vec<String>,
     /// Its subagents' branches with work that stays uncommitted.
     below: Vec<String>,
+    /// Edits in it that others have to give first, and what says so. Never landed like that.
+    consent: Option<(BTreeSet<Id>, String)>,
     /// Why it cannot land as it is.
     stops: Vec<String>,
 }
 
 impl Waiting {
+    fn new(plan: &Plan, args: &Value, key: Option<String>, by: &str) -> Self {
+        let text = |name: &str| args[name].as_str().map(String::from);
+        Self {
+            branch: plan.branch.clone(),
+            all: plan.all,
+            untested: args["untested"] == true,
+            key,
+            by: by.into(),
+            edits: plan.own.clone(),
+            lacking: plan.lacking,
+            message: text("message"),
+            test: text("test"),
+            path: text("path"),
+            ..Self::default()
+        }
+    }
+
+    pub fn queued(&self) -> bool {
+        self.after.is_empty()
+    }
+
+    fn target(&self) -> &str {
+        if self.all { "--all" } else { &self.branch }
+    }
+
     pub fn is_run_by(&self, pid: u32) -> bool {
         self.pid == Some(pid)
     }
@@ -128,15 +178,17 @@ impl Core {
         let waited = args["waited"].as_str().map(|b| self.waited(b)).transpose()?;
         let all = args["all"] == true;
         let named = args["branch"].as_str().unwrap_or_default();
-        let (branch, mut group, own): (String, BTreeSet<String>, BTreeSet<Id>) = if all {
+        let (branch, mut group, own): (String, BTreeSet<String>, BTreeSet<Id>) = if all
+            && waited.is_none()
+        {
             let shown = self.model.branches().filter(|b| !self.model.is_hidden(b));
             let edits = shown.flat_map(|b| self.model.unlanded(b)).collect();
             (EVERYBODY.into(), BTreeSet::new(), edits)
         } else if let Some(w) = waited {
             let open = |e: &Id| !self.model.landed.contains(e);
             let own: BTreeSet<Id> = w.edits.iter().copied().filter(open).collect();
-            let branches = own.iter().filter_map(|&e| Some(&self.model.edit(e)?.0.by.branch));
-            let group = branches.filter(|b| is_below(b, &w.branch)).cloned().collect();
+            let branches = own.iter().filter_map(|&e| self.model.branch_of(e));
+            let group = branches.filter(|b| is_below(b, &w.branch)).map(String::from).collect();
             (w.branch.clone(), group, own)
         } else {
             let branch = self.branch_named(named, me)?;
@@ -150,9 +202,17 @@ impl Core {
         group.insert(branch.clone());
         if self.model.is_hidden(&branch) {
             let group = if args["group"] == true { " --with-subagents" } else { "" };
-            let again = format!("cfork land {branch}{group}{}", options(args));
+            let again = format!("{CFORK} land {branch}{group}{}", options(args));
             bail!("not landed: {}", self.refuse_hidden(&branch, &again, me));
         }
+        // What one of its own group made, and nobody knows which, it may claim.
+        let near = self.unclear_near(&branch);
+        let theirs = own.iter().copied().filter(|&e| {
+            let of = self.model.branch_of(e).unwrap_or_default();
+            let asks = !all && waited.is_none() && !near.contains(&e);
+            asks && !group.contains(of) && self.is_agents(of)
+        });
+        let consent = self.consent(&theirs.collect(), &branch, me, args)?;
         let below = |b: &&String| {
             !all && is_below(b, &branch) && !group.contains(*b) && {
                 let edits = self.model.unlanded(b);
@@ -179,7 +239,8 @@ impl Core {
             };
             let theirs = match below.first() {
                 Some(_) => format!(
-                    ". Its subagents have: {}. `cfork land {branch} --with-subagents` commits that",
+                    ". Its subagents have: {}. `{CFORK} land {branch} --with-subagents` commits \
+                     that",
                     below.join(", ")
                 ),
                 None => String::new(),
@@ -188,13 +249,13 @@ impl Core {
         }
         // A commit that silently lacks some of the agent's files looks finished and is not.
         let (mut left, mut stops) = (Vec::new(), Vec::new());
-        let several = all || group.len() > 1 && waited.is_none();
+        let several = (all || group.len() > 1) && waited.is_none();
         let busy =
             if several && args["unfinished"] != true { self.at_work(&own, me) } else { vec![] };
         if !busy.is_empty() {
             stops.push(format!(
                 "not landed: some are in the middle of a turn, and their files may be half done:\n  \
-                 {}\nOnly your work: `cfork land {me}`. All of it as it is, if they agree: add \
+                 {}\nOnly your work: `{CFORK} land {me}`. All of it as it is, if they agree: add \
                  `--unfinished`.",
                 some_lines(&busy)
             ));
@@ -268,6 +329,7 @@ impl Core {
             hidden,
             asked,
             below,
+            consent,
             stops,
         })
     }
@@ -281,7 +343,8 @@ impl Core {
         let mut files: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for &id in set {
             let Some((e, meta)) = self.model.edit(id) else { continue };
-            let names = match &e.by.branch[..] {
+            let of = self.model.branch_of(id).unwrap_or(&e.by.branch);
+            let names = match of {
                 // One of them may be writing it still.
                 UNATTRIBUTED => meta.may.clone(),
                 branch => vec![branch.to_string()],
@@ -311,12 +374,11 @@ impl Core {
             self.model.files(at).into_iter().map(|(path, file)| (file, path)).collect();
         let mut groups: BTreeMap<(String, String), BTreeSet<Id>> = BTreeMap::new();
         for &e in set.difference(own) {
-            if let Some((edit, _)) =
-                self.model.edit(e).filter(|(e, _)| !group.contains(&e.by.branch))
-            {
+            let of = self.model.branch_of(e).filter(|b| !group.contains(*b));
+            if let Some((of, (edit, _))) = of.zip(self.model.edit(e)) {
                 let path = names.get(&edit.file).cloned();
                 let path = path.unwrap_or_else(|| self.model.path_of_edit(e));
-                groups.entry((edit.by.branch.clone(), path)).or_default().insert(e);
+                groups.entry((of.into(), path)).or_default().insert(e);
             }
         }
         let describe = |((other, path), edits): ((String, String), BTreeSet<Id>)| {
@@ -403,8 +465,8 @@ impl Core {
             }
             let first = &plan.along[0].branch;
             out.push_str(&format!(
-                "\nTo let them commit those first: `cfork land {} --after {first}`. To commit the \
-                 rest now: `--without {}`",
+                "\nTo let them commit those first: `{CFORK} land {} --after {first}`. To commit \
+                 the rest now: `--without {}`",
                 plan.branch, plan.along[0].path
             ));
         }
@@ -434,7 +496,7 @@ impl Core {
             out.push_str(&format!("\nLeft out, as hidden:\n  {}", some_lines(&plan.hidden)));
         }
         out.push_str(&not_below(&plan.branch, &plan.below));
-        for stop in &plan.stops {
+        for stop in plan.consent.iter().map(|c| &c.1).chain(&plan.stops) {
             out.push_str(&format!("\nAs it is, it would not land. {stop}"));
         }
         out
@@ -495,16 +557,19 @@ impl Core {
     }
 
     /// Edits without a known author, or recorded as the person's, that an agent says are its own.
+    /// By number also those of other agents, and whether these agree is for `consent` to find out.
     fn claimed(&self, what: &str, branch: &str) -> Result<Vec<Id>> {
         let open = |by: &str| self.model.unlanded(by);
         let mut loose: BTreeSet<Id> =
             open(UNATTRIBUTED).into_iter().chain(open(&self.human)).collect();
         loose.extend(self.unclear_near(branch));
         if let Some(e) = self.model.parse_label(what).filter(|_| !what.contains(['.', '/'])) {
-            if loose.contains(&e) {
+            ensure!(!self.model.landed.contains(&e), "not landed: {what} is committed already");
+            let of = self.model.branch_of(e).unwrap_or_default();
+            if loose.contains(&e) || self.is_agents(of) {
                 return Ok(vec![e]);
             }
-            bail!("{what} is not an unlanded edit of {} or unattributed", self.human);
+            bail!("{what} is not an unlanded edit of {}, of an agent or unattributed", self.human);
         }
         let path = what.strip_prefix("./").unwrap_or(what);
         let found: Vec<Id> =
@@ -512,7 +577,15 @@ impl Core {
         if found.is_empty()
             && !self.model.unlanded(branch).iter().any(|&e| self.model.path_of_edit(e) == path)
         {
-            bail!("{path} has no unlanded edit of {} or unattributed", self.human);
+            let others = self.model.branches().filter(|b| self.is_agents(b));
+            let theirs = others.flat_map(|b| self.model.unlanded(b));
+            let theirs = theirs.filter(|&e| self.model.path_of_edit(e) == path).collect();
+            let theirs = self.files_of(BTreeSet::iter(&theirs), None).concat();
+            let but = match theirs.is_empty() {
+                true => String::new(),
+                false => format!(". Other agents' edits go by number, `--with e12`: {theirs}"),
+            };
+            bail!("{path} has no unlanded edit of {} or unattributed{but}", self.human);
         }
         Ok(found)
     }
@@ -561,12 +634,12 @@ impl Core {
 
     /// Files that have changed and are not in the log yet: somebody is still writing them, or a
     /// Git command has its hands on the folder.
-    fn unread(&self) -> BTreeSet<String> {
+    pub fn unread(&self) -> BTreeSet<String> {
         self.tree.busy.union(&self.later).cloned().collect()
     }
 
     /// Those of them that can soon be read. A program may have its log open for days.
-    fn unread_yet(&self, unread: &BTreeSet<String>) -> Vec<String> {
+    pub fn unread_yet(&self, unread: &BTreeSet<String>) -> Vec<String> {
         let is_new = |p: &&String| {
             let time = std::fs::metadata(self.repo.root.join(p)).and_then(|m| m.modified());
             self.later.contains(*p)
@@ -575,14 +648,40 @@ impl Core {
         unread.iter().filter(is_new).cloned().collect()
     }
 
-    pub fn land_prepare(&mut self, args: &Value, me: &str) -> Result<Reply> {
+    fn reserved(&self) -> Option<&Reservation> {
+        self.testing.as_ref().filter(|r| Instant::now() < r.until && r.owner.is_there())
+    }
+
+    pub fn check_worker(&self, branch: &str, env: &Value) -> Result<()> {
+        let w = self.waited(branch)?;
+        ensure!(w.is_run_by(caller_pid(env)?), "{branch} is no longer waiting for this landing");
+        Ok(())
+    }
+
+    fn check_turn(&self, branch: &str, pid: u32) -> Result<()> {
+        ensure!(
+            self.reserved().is_some_and(|r| r.owner.pid == pid as i32 && r.branch == branch),
+            "not landed: the reservation ended while testing"
+        );
+        Ok(())
+    }
+
+    pub fn land_prepare(
+        &mut self,
+        args: &Value,
+        me: &str,
+        key: Option<String>,
+        by: &str,
+        env: &Value,
+    ) -> Result<Reply> {
         let unread = self.unread();
         if args["patient"] == true && !self.unread_yet(&unread).is_empty() {
             return Ok(Reply { text: String::new(), data: json!({ "wait": true }) });
         }
         let mut plan = self.plan_landing(args, me)?;
         let soon = self.unread_yet(&unread);
-        if plan.all && !soon.is_empty() && args["unfinished"] != true {
+        if plan.all && !args["waited"].is_string() && !soon.is_empty() && args["unfinished"] != true
+        {
             plan.stops.push(format!(
                 "not landed: these files are just being written, or a Git command is running, and \
                  what is new in them would be left out:\n  {}\nTry again in a moment. Without \
@@ -593,19 +692,38 @@ impl Core {
         if args["dry"] == true {
             return say(format!("{}{}", self.describe_plan(&plan, me), being_written(&unread)));
         }
+        if let Some((_, stop)) = &plan.consent {
+            bail!("{stop}");
+        }
         if let Some(stop) = plan.stops.first() {
             bail!("{stop}");
+        }
+        let pid = caller_pid(env)?;
+        let waited = args["waited"].as_str();
+        if let Some(branch) = waited {
+            self.check_worker(branch, env)?;
+        } else if args["retry"] == true {
+            // A retry must still own its original turn, even after a daemon restart.
+            self.check_turn(&plan.branch, pid)?;
+        } else if self.reserved().is_some()
+            || self.next_landing().is_some()
+            || self.worker().is_some()
+        {
+            return self.queue(args, &plan, key, by);
         }
         let Plan { branch, group, all, own, set, files, .. } = &plan;
         let tree = write_tree(&self.repo, self.model.head.as_deref(), files)?;
         let with: BTreeSet<&str> = if *all {
-            set.iter().filter_map(|&e| Some(&self.model.edit(e)?.0.by.branch[..])).collect()
+            set.iter().filter_map(|&e| self.model.branch_of(e)).collect()
         } else {
             plan.along.iter().map(|a| &a.branch[..]).collect()
         };
         // Of its subagents those that have something in it.
-        let of = |e: &Id| Some(self.model.edit(*e)?.0.by.branch.clone());
+        let of = |e: &Id| self.model.branch_of(*e).map(String::from);
         let from: BTreeSet<String> = own.iter().filter_map(of).collect();
+        let wrote = if *all { BTreeMap::new() } else { self.written_by_others(own, &plan.group) };
+        let owners: BTreeMap<String, &str> =
+            own.iter().filter_map(|&e| Some((e.to_string(), self.model.branch_of(e)?))).collect();
         let group: Vec<&String> =
             group.iter().filter(|b| *b != branch && from.contains(*b)).collect();
         let agent = self.agents.values().find(|a| is_lander(a, branch));
@@ -624,27 +742,60 @@ impl Core {
             message.push_str(&format!("Clusterfork-Branch: {one}\n"));
         }
         let trailer = if *all { "Branch" } else { "Includes" };
-        for other in &with {
+        let named = wrote.keys().map(|b| &b[..]).filter(|b| !with.contains(b));
+        for other in with.iter().copied().chain(named) {
             message.push_str(&format!("Clusterfork-{trailer}: {other}\n"));
         }
         let commit = commit_tree(&self.repo, &tree, self.model.head.as_deref(), &message)?;
-        if args["dir"].is_string() {
-            export(&self.repo, &tree, &self.copy_given(args)?)?;
-        }
         let paths: Vec<&String> = files.iter().map(|f| &f.0).collect();
-        Ok(Reply {
-            text: being_written(&unread),
-            data: json!({
-                "branch": branch, "commit": commit, "parent": self.model.head, "edits": set,
-                "files": paths, "with": with, "along": plan.along, "left": plan.left, "hidden": plan.hidden, "asked": plan.asked,
-                "group": group, "below": plan.below,
-                "waited": args["waited"], "untested": args["untested"],
-                "uses": self.not_there(&plan, me), "view": self.view_told(&plan.at),
-            }),
-        })
+        let mut data = json!({
+            "branch": branch, "commit": commit, "parent": self.model.head, "edits": set,
+            "files": paths, "with": with, "along": plan.along, "wrote": wrote, "owners": owners,
+            "left": plan.left, "hidden": plan.hidden, "asked": plan.asked,
+            "group": group, "below": plan.below,
+            "waited": args["waited"], "untested": args["untested"],
+            "uses": self.not_there(&plan, me), "view": self.view_told(&plan.at),
+        });
+        let text = being_written(&unread);
+        // No test: finish in this same daemon request. A tester cannot get between the two.
+        if !args["test"].is_string() {
+            let landed = self.land_finish(&data, by)?;
+            return Ok(Reply { text, data: json!({ "done": landed.text }) });
+        }
+        if waited.is_none() && args["retry"] != true {
+            let pid = pid as i32;
+            let owner = crate::running::stat(pid).map(|p| p.0).unwrap_or(crate::running::Process {
+                pid,
+                start: 0,
+                session: 0,
+            });
+            let seconds = args["timeout"].as_u64().context("no test timeout")?;
+            self.testing = Some(Reservation {
+                owner,
+                branch: branch.clone(),
+                until: Instant::now()
+                    .checked_add(Duration::from_secs(seconds))
+                    .context("test timeout too long")?,
+            });
+        }
+        data["tree"] = tree.into();
+        data["by"] = by.into();
+        data["daemon"] = std::process::id().into();
+        Ok(Reply { text, data })
     }
 
-    pub fn land_finish(&mut self, args: &Value, by: &str) -> Result<Reply> {
+    pub fn finish_test(&mut self, args: &Value, by: &str, env: &Value) -> Result<Reply> {
+        if let Some(branch) = args["waited"].as_str() {
+            self.check_worker(branch, env)?;
+        } else {
+            self.check_turn(args["branch"].as_str().context("branch")?, caller_pid(env)?)?;
+        }
+        let reply = self.land_finish(args, by)?;
+        self.testing = None;
+        Ok(reply)
+    }
+
+    fn land_finish(&mut self, args: &Value, by: &str) -> Result<Reply> {
         let commit = args["commit"].as_str().context("commit")?;
         let branch = args["branch"].as_str().context("branch")?;
         let waited = args["waited"].as_str().map(|b| self.waited(b).cloned()).transpose()?;
@@ -659,9 +810,24 @@ impl Core {
         if !self.model.away().is_disjoint(&edits) {
             bail!("{HIDDEN}; run it again");
         }
+        // Somebody may have been promised it meanwhile.
+        let owners: BTreeMap<String, String> =
+            serde_json::from_value(args["owners"].clone()).unwrap_or_default();
+        let same = |(e, of): (&String, &String)| {
+            e.parse().is_ok_and(|e| self.model.branch_of(e) == Some(&of[..]))
+        };
+        if !owners.iter().all(same) {
+            bail!("{GIVEN}; run it again");
+        }
         let reason = format!("cfork land {branch}");
         let old = parent.unwrap_or("0000000000000000000000000000000000000000");
-        self.repo.run(&["update-ref", "-m", &reason, "HEAD", commit, old])?;
+        if let Err(e) = self.repo.run(&["update-ref", "-m", &reason, "HEAD", commit, old]) {
+            // Git can still win the race between the check above and update-ref.
+            if self.repo.head()?.as_deref() != parent {
+                bail!("{MOVED}; run it again");
+            }
+            return Err(e);
+        }
         self.model.land(by, &edits, commit)?;
         for w in self.waiting.iter_mut().filter(|w| w.after == branch) {
             w.landed = true;
@@ -696,6 +862,14 @@ impl Core {
                 a.push(Item::News(format!("{by} committed {what}: {short}")));
             }
         }
+        let wrote: BTreeMap<String, String> =
+            serde_json::from_value(args["wrote"].clone()).unwrap_or_default();
+        for (name, edits) in &wrote {
+            let of = |a: &&mut Agent| is_lander(a, name) && a.name != by && a.live();
+            if let Some(a) = self.agents.values_mut().find(of) {
+                a.push(Item::News(format!("{by} committed {edits} of yours: {short}")));
+            }
+        }
         // Whose work it was, if somebody else committed it.
         let group: Vec<String> = serde_json::from_value(args["group"].clone()).unwrap_or_default();
         for name in group.iter().map(|g| &g[..]).chain([branch]) {
@@ -708,6 +882,9 @@ impl Core {
         let mut out = format!("Landed {branch} as {short}: {}", plural(files, "file"));
         if !group.is_empty() {
             out.push_str(&format!(", with {}", group.join(", ")));
+        }
+        for (name, edits) in &wrote {
+            out.push_str(&format!(", with {edits}, written by {name}"));
         }
         if !with.is_empty() {
             let name = |b: &String| {
@@ -729,7 +906,7 @@ impl Core {
         if !left.is_empty() {
             out.push_str(&format!(
                 "\nLeft out, as not yours:\n  {}\nIf a command of yours made one of them, \
-                 `cfork land {branch} --with <file>` commits it.",
+                 `{CFORK} land {branch} --with <file>` commits it.",
                 some_lines(&left)
             ));
         }
@@ -754,18 +931,37 @@ impl Core {
                  landing run that first, on exactly the files to be committed.",
             );
         }
-        if let Some(w) = waited {
+        if let Some(w) = &waited {
             let later = self.model.unlanded(&w.branch);
-            let mut text = format!("{} has landed, and then yours by itself. {out}", w.after);
+            let mut text = if w.queued() {
+                out.clone()
+            } else if w.asked.is_empty() {
+                format!("{}, and then yours by itself. {out}", self.came_by(w))
+            } else {
+                format!("{}. {out}", self.came_by(w))
+            };
             if !later.is_empty() {
                 text.push_str(&format!(
-                    "\nNot in it, as you left it out or made it after you asked:\n  {}\n`cfork land {}` commits \
-                     that too.",
+                    "\nNot in it, as you left it out or made it after you asked:\n  {}\n\
+                     `{CFORK} land {}` commits that too.",
                     some_lines(&self.files_of(later.iter(), None)),
                     w.branch
                 ));
             }
             self.end_wait(&w.branch, &text, !later.is_empty());
+        }
+        // Whoever asked for what somebody else has committed now would wait for nothing.
+        let done = |w: &&Waiting| {
+            let landed = w.edits.iter().all(|e| self.model.landed.contains(e));
+            landed && (w.queued() || !w.asked.is_empty() && w.by != by)
+        };
+        for w in self.waiting.iter().filter(done).cloned().collect::<Vec<_>>() {
+            let text = if w.queued() {
+                format!("{} no longer waits to land: {short} includes its work", w.branch)
+            } else {
+                self.over(&w)
+            };
+            self.end_wait(&w.branch, &text, false);
         }
         // Whoever landed without waiting any longer needs no second commit.
         let model = &self.model;
@@ -775,6 +971,56 @@ impl Core {
     }
 
     // ---- landing after somebody else ----
+
+    fn queue(&mut self, args: &Value, plan: &Plan, key: Option<String>, by: &str) -> Result<Reply> {
+        let branch = &plan.branch;
+        let target = if plan.all { "--all" } else { branch };
+        ensure!(
+            !self.reserved().is_some_and(|r| r.branch == *branch),
+            "{branch} is already testing"
+        );
+        ensure!(
+            !self.waiting.iter().any(|w| w.branch == *branch),
+            "{branch} already waits to land. To call it off: `{CFORK} land {target} --cancel`"
+        );
+        let wait = Waiting::new(plan, args, key, by);
+        let test = wait.test.as_ref().map(|t| format!(", if `{t}` passes")).unwrap_or_default();
+        self.waiting.push(wait);
+        if let Err(e) = self.model.store.save("landings", &self.waiting) {
+            self.waiting.pop();
+            return Err(e);
+        }
+        Ok(Reply {
+            text: format!(
+                "{branch} queued to land{test}. It takes your current edits in {}. You get a \
+                 message with the result. To call it off: `{CFORK} land {target} --cancel`",
+                plural(plan.files.len(), "file")
+            ),
+            data: json!({"queued":true}),
+        })
+    }
+
+    /// A landing that waits for edits of others, if it has to, and how many files it would commit.
+    pub fn plan_asking(
+        &self,
+        args: &Value,
+        me: &str,
+        key: Option<String>,
+        by: &str,
+    ) -> Result<(Option<Waiting>, usize)> {
+        let plan = self.plan_landing(args, me)?;
+        let Some((asked, _)) = &plan.consent else { return Ok((None, 0)) };
+        if let Some(stop) = plan.stops.first() {
+            bail!("{stop}");
+        }
+        let first = asked.first().and_then(|&e| self.model.branch_of(e)).unwrap_or_default();
+        let wait = Waiting {
+            after: first.into(),
+            asked: asked.clone(),
+            ..Waiting::new(&plan, args, key, by)
+        };
+        Ok((Some(wait), plan.files.len()))
+    }
 
     fn waited(&self, branch: &str) -> Result<&Waiting> {
         let found = self.waiting.iter().find(|w| w.branch == branch);
@@ -791,6 +1037,9 @@ impl Core {
         by: &str,
     ) -> Result<Reply> {
         let plan = self.plan_landing(args, me)?;
+        if let Some((_, stop)) = &plan.consent {
+            bail!("{stop}");
+        }
         if let Some(stop) = plan.stops.first() {
             bail!("{stop}");
         }
@@ -800,7 +1049,7 @@ impl Core {
         }
         let theirs = self.model.unlanded(&after);
         if !theirs.is_empty() && self.model.is_hidden(&after) {
-            let again = format!("cfork land {} --after {after}{}", plan.branch, options(args));
+            let again = format!("{CFORK} land {} --after {after}{}", plan.branch, options(args));
             bail!("nothing to wait for: {}", self.refuse_hidden(&after, &again, me));
         }
         if theirs.is_empty() {
@@ -826,23 +1075,7 @@ impl Core {
                  landed, and you are told."
             ),
         };
-        let text = |name: &str| args[name].as_str().map(String::from);
-        let wait = Waiting {
-            branch: plan.branch.clone(),
-            after: after.clone(),
-            key,
-            by: by.into(),
-            edits: plan.own.clone(),
-            theirs,
-            lacking: plan.lacking,
-            message: text("message"),
-            test: text("test"),
-            path: text("path"),
-            landed: false,
-            warned: false,
-            hidden: false,
-            pid: None,
-        };
+        let wait = Waiting { after: after.clone(), theirs, ..Waiting::new(&plan, args, key, by) };
         let test = wait.test.as_ref().map(|t| format!(", if `{t}` passes on it"));
         self.waiting.retain(|w| w.branch != plan.branch);
         self.waiting.push(wait);
@@ -866,7 +1099,7 @@ impl Core {
             "{branch} lands by itself as soon as {after} has{}: {}. You need not wait: you get a \
              message with the result, also after the end of your turn. It commits your work as it \
              is now. You can go on editing; what you change from here on is not part of it and \
-             does not stop it.{rest} To call it off: `cfork land {branch} --cancel`",
+             does not stop it.{rest} To call it off: `{CFORK} land {branch} --cancel`",
             test.unwrap_or_default(),
             plural(plan.files.len(), "file"),
             branch = plan.branch,
@@ -874,7 +1107,11 @@ impl Core {
     }
 
     pub fn land_cancel(&mut self, args: &Value, me: &str) -> Result<Reply> {
-        let branch = self.branch_named(args["branch"].as_str().unwrap_or_default(), me)?;
+        let branch = if args["all"] == true {
+            EVERYBODY.into()
+        } else {
+            self.branch_named(args["branch"].as_str().unwrap_or_default(), me)?
+        };
         self.waited(&branch)?;
         self.waiting.retain(|w| w.branch != branch);
         self.save_waiting();
@@ -882,26 +1119,35 @@ impl Core {
     }
 
     /// What the process that lands a waiting branch has to do.
-    pub fn land_waited(&mut self, branch: &str) -> Result<Reply> {
+    pub fn land_waited(&self, branch: &str, env: &Value) -> Result<Reply> {
+        self.check_worker(branch, env)?;
         let w = self.waited(branch)?;
-        let data = json!({ "message": w.message, "test": w.test, "lacking": w.lacking });
+        let data = json!({
+            "message": w.message, "test": w.test, "lacking": w.lacking, "all": w.all,
+            "untested": w.untested, "agent": w.key.is_some(),
+        });
         Ok(Reply { text: String::new(), data })
     }
 
     pub fn land_failed(&mut self, args: &Value) -> Result<Reply> {
         let branch = args["waited"].as_str().context("waited")?;
-        let after = self.waited(branch)?.after.clone();
+        let w = self.waited(branch)?;
+        let what = if w.queued() {
+            format!("{branch} could not land")
+        } else {
+            format!("{}, but {branch} could not land after it", self.came_by(w))
+        };
         let text = format!(
-            "{after} has landed, but {branch} could not land after it: {}\nIt is not tried again \
-             by itself: put it right, then `cfork land {branch}`.",
-            args["text"].as_str().unwrap_or("no reason given")
+            "{what}: {}\nIt is not tried again by itself: put it right, then `{CFORK} land {}`.",
+            args["text"].as_str().unwrap_or("no reason given"),
+            w.target()
         );
         self.end_wait(branch, &text, true);
         say("told")
     }
 
     /// Takes a landing off the list and tells whoever asked for it how it went.
-    fn end_wait(&mut self, branch: &str, text: &str, todo: bool) {
+    pub fn end_wait(&mut self, branch: &str, text: &str, todo: bool) {
         let Some(i) = self.waiting.iter().position(|w| w.branch == branch) else { return };
         let w = self.waiting.remove(i);
         self.save_waiting();
@@ -909,63 +1155,78 @@ impl Core {
     }
 
     fn tell_asker(&mut self, w: &Waiting, text: &str, todo: bool) {
-        // A subagent may be gone by now.
-        let key = w.key.as_ref().map(|k| self.reach(k));
-        if let Some(key) = &key
-            && self.agents.contains_key(key)
-        {
-            if self.wake(key, &format!("[clusterfork] {text}")) {
-                return;
-            }
-            let agent = self.agents.get_mut(key).expect("just checked");
-            agent.push(if todo { Item::Todo(text.into()) } else { Item::News(text.into()) });
-            let here = agent.live();
-            self.touch(key);
-            if here {
-                return;
-            }
-        }
-        // Nobody else is there to read it.
-        let to = self.human.clone();
-        let entry = Entry::Tell { from: w.branch.clone(), to, text: text.into() };
-        if let Err(e) = self.model.store.note(self.model.pos(), &entry) {
-            eprintln!("noting how {} landed: {e:#}", w.branch);
-        }
+        self.inform(w.key.as_deref(), &w.branch, text, todo);
     }
 
-    fn save_waiting(&self) {
+    pub fn save_waiting(&self) {
         if let Err(e) = self.model.store.save("landings", &self.waiting) {
             eprintln!("saving the landings that wait: {e:#}");
         }
+    }
+
+    fn worker(&self) -> Option<&Waiting> {
+        self.waiting.iter().find(|w| w.pid.is_some_and(is_landing))
+    }
+
+    pub fn testing_branch(&self) -> Option<&str> {
+        self.reserved()
+            .map(|r| r.branch.as_str())
+            .or_else(|| self.worker().filter(|w| w.test.is_some()).map(|w| w.branch.as_str()))
+    }
+
+    /// The oldest ready request goes first. A dependency never holds up its prerequisite.
+    fn next_landing(&self) -> Option<usize> {
+        let open = |e: &Id| !self.model.landed.contains(e);
+        self.waiting.iter().position(|w| {
+            if w.queued() {
+                return true;
+            }
+            if !w.asked.is_empty() {
+                let has = |e: &Id| !open(e) || self.model.branch_of(*e) == Some(&w.branch[..]);
+                return w.asked.iter().all(has);
+            }
+            // Landed in part only, it may still lack what this one builds on.
+            let needed = self.model.land_set_of(w.edits.clone());
+            (w.landed || !w.theirs.iter().any(open))
+                && !needed.iter().any(|&e| self.model.branch_of(e) == Some(&w.after[..]))
+        })
+    }
+
+    /// What a landing waited for is committed, and nothing is left for it.
+    fn over(&self, w: &Waiting) -> String {
+        let why = match w.asked.is_empty() {
+            true => "a commit made by hand has it".into(),
+            false => format!("{} is committed already", self.labels(&w.asked)),
+        };
+        format!("{} no longer waits to be landed: {why}", w.branch)
     }
 
     /// Starts the next waiting landing whose time has come, in a process of its own: a test can
     /// take long, and it outlives a daemon that is replaced. One at a time, as each moves HEAD.
     /// Returns the process to look after.
     pub fn start_landing(&mut self) -> Option<(String, Child)> {
-        if self.waiting.iter().any(|w| w.pid.is_some_and(is_landing)) {
+        if self.reserved().is_some() || self.worker().is_some() {
             return None;
+        }
+        // A dead worker may have run a test with side effects. Even after a restart,
+        // report it once instead of starting it a second time.
+        if let Some(w) = self.waiting.iter().find(|w| w.pid.is_some()) {
+            let args = json!({"waited": w.branch, "text": "its process ended without a result"});
+            let _ = self.land_failed(&args);
         }
         // Committed by hand, with whatever else was in the folder.
         let model = &self.model;
         let done = |w: &&Waiting| w.edits.iter().all(|e| model.landed.contains(e));
-        if let Some(branch) = self.waiting.iter().find(done).map(|w| w.branch.clone()) {
-            let text =
-                format!("{branch} no longer waits to be landed: a commit made by hand has it");
+        if let Some(w) = self.waiting.iter().find(done).cloned() {
+            let branch = w.branch.clone();
+            let text = self.over(&w);
             self.end_wait(&branch, &text, false);
         }
-        let open = |e: &Id| !self.model.landed.contains(e);
-        let ready = self.waiting.iter().position(|w| {
-            // Landed in part only, it may still lack what this one builds on.
-            let needed = self.model.land_set_of(w.edits.clone());
-            (w.landed || !w.theirs.iter().any(open))
-                && !needed
-                    .iter()
-                    .any(|&e| self.model.edit(e).is_some_and(|(e, _)| e.by.branch == w.after))
-        });
+        let ready = self.next_landing();
         let Some(i) = ready else {
             self.warn_of_the_hidden();
             self.warn_of_the_gone();
+            self.warn_of_the_unasked();
             return None;
         };
         let w = &mut self.waiting[i];
@@ -991,7 +1252,9 @@ impl Core {
 
     /// Whoever waits for work that was taken out of the folder hears it, each time that happens.
     fn warn_of_the_hidden(&mut self) {
-        let is = |w: &Waiting| self.model.is_hidden(&w.after) || self.model.is_hidden(&w.branch);
+        let is = |w: &Waiting| {
+            !w.queued() && (self.model.is_hidden(&w.after) || self.model.is_hidden(&w.branch))
+        };
         let changed: Vec<Waiting> =
             self.waiting.iter().filter(|w| w.hidden != is(w)).cloned().collect();
         for w in &changed {
@@ -1008,7 +1271,7 @@ impl Core {
             let text = format!(
                 "{0} waits to land after {1}, but {hidden} is no longer in the folder{2}, and only \
                  what is there can land. Once it is back, {0} goes on waiting. {3}\nNot to wait any \
-                 longer: `cfork land {0} --cancel`.",
+                 longer: `{CFORK} land {0} --cancel`.",
                 w.branch,
                 w.after,
                 hidden_by(&self.hides(), &target, &w.by),
@@ -1020,7 +1283,9 @@ impl Core {
 
     /// An agent whose session is over will not land any more. Said once; it may come back.
     fn warn_of_the_gone(&mut self) {
-        let gone = |w: &&Waiting| !w.warned && self.is_gone(&w.after, &w.by);
+        let gone = |w: &&Waiting| {
+            !w.warned && !w.queued() && w.asked.is_empty() && self.is_gone(&w.after, &w.by)
+        };
         let told: Vec<Waiting> = self.waiting.iter().filter(gone).cloned().collect();
         if told.is_empty() {
             return;
@@ -1035,11 +1300,11 @@ impl Core {
             let whole =
                 || !self.lack_of(&self.project(&at), &set, &at, &w.branch).1.keys().any(|n| n.sure);
             let now = if w.lacking || whole() {
-                format!("`cfork land {}` commits yours now, with what it builds on.", w.branch)
+                format!("`{CFORK} land {}` commits yours now, with what it builds on.", w.branch)
             } else {
                 format!(
-                    "Yours uses work of others, so if theirs is whole: `cfork land {}`, and yours \
-                     follows by itself.",
+                    "Yours uses work of others, so if theirs is whole: `{CFORK} land {}`, and \
+                     yours follows by itself.",
                     w.after
                 )
             };
@@ -1058,9 +1323,9 @@ impl Core {
         if stale {
             for w in std::mem::take(&mut self.waiting) {
                 let text = format!(
-                    "{0} no longer waits for {1}: Clusterfork was replaced and started a new log. \
-                     Run `cfork land {0} --after {1}` again.",
-                    w.branch, w.after
+                    "{} no longer waits to land: Clusterfork was replaced and started a new log. \
+                     Check what is there and ask again.",
+                    w.branch
                 );
                 self.tell_asker(&w, &text, true);
             }
@@ -1078,7 +1343,7 @@ impl Core {
         let on = edits.iter().flat_map(|&e| self.model.builds_on(e));
         let on: BTreeSet<String> = on
             .filter(|e| !self.model.landed.contains(e))
-            .filter_map(|e| Some(self.model.edit(e)?.0.by.branch.clone()))
+            .filter_map(|e| self.model.branch_of(e).map(String::from))
             // Of unclear origin, it may be the agent's own.
             .filter(|b| *b != branch && b != UNATTRIBUTED)
             // In a group that is nothing special, and the landing says it.
@@ -1090,7 +1355,7 @@ impl Core {
         for other in new {
             agent.push(Item::News(format!(
                 "your edit to {path} builds on uncommitted lines of {other}. If you land first, \
-                 they come along; `cfork land {branch} --after {other}` waits for theirs"
+                 they come along; `{CFORK} land {branch} --after {other}` waits for theirs"
             )));
         }
         self.touch(key);
@@ -1098,20 +1363,14 @@ impl Core {
 
     // ---- copies to run something in ----
 
-    /// What a check or a landing runs on, and who asks, so that two do not use one copy at once.
+    /// What a check runs on, and who asks, so that two do not use one copy at once.
     pub fn copy_named(&self, args: &Value, me: &str, by: &str) -> Result<Reply> {
-        let view = if args["land"] == true {
-            // One for all: of two that test at the same time, the second would have to test again
-            // on top of the first one's commit.
-            "land".into()
-        } else {
-            format!("check-{}", self.name_to_check(args, me)?.replace('/', "-"))
-        };
+        let view = format!("check-{}", self.name_to_check(args, me)?.replace('/', "-"));
         Ok(Reply { text: String::new(), data: json!({ "view": view, "by": by }) })
     }
 
     /// The copy that whoever asks has taken for this.
-    fn copy_given(&self, args: &Value) -> Result<PathBuf> {
+    pub fn copy_given(&self, args: &Value) -> Result<PathBuf> {
         let dir = PathBuf::from(args["dir"].as_str().context("no directory")?);
         ensure!(builds::is_kept(&self.repo, &dir), "{} is not a copy of ours", dir.display());
         Ok(dir)
@@ -1175,6 +1434,16 @@ impl Core {
         Ok(work)
     }
 
+    /// Whether landing this file says to commit it by hand, for a branch or for everybody.
+    pub fn only_by_hand(&self, path: &str, branch: &str) -> bool {
+        let landed = self.model.landed_at();
+        let own: Vec<Id> = self.model.unlanded(branch).into_iter().collect();
+        let own = At::set(self.model.landed.iter().chain(&own).copied(), self.model.pos());
+        [self.model.merged(), own]
+            .iter()
+            .any(|at| clashes_with_head(&self.model, &self.repo, &landed, at, path))
+    }
+
     /// The uncommitted edits that a view has.
     fn open_in(&self, at: &At) -> BTreeSet<Id> {
         let open = |e: &Id| !self.model.landed.contains(e);
@@ -1225,7 +1494,7 @@ impl Core {
 }
 
 /// What a view lacks because nobody could read it yet.
-fn being_written(unread: &BTreeSet<String>) -> String {
+pub fn being_written(unread: &BTreeSet<String>) -> String {
     if unread.is_empty() {
         return String::new();
     }
@@ -1273,7 +1542,7 @@ fn not_below(branch: &str, below: &[String]) -> String {
         return String::new();
     }
     format!(
-        "\nStill uncommitted, as subagents have branches of their own: {}. `cfork land {branch} \
+        "\nStill uncommitted, as subagents have branches of their own: {}. `{CFORK} land {branch} \
          --with-subagents` takes them along",
         below.join(", ")
     )
@@ -1284,6 +1553,9 @@ pub const MOVED: &str = "HEAD moved in the meantime";
 
 /// Somebody took a part of it out of the folder between the two.
 pub const HIDDEN: &str = "something in it was hidden in the meantime";
+
+/// The same with an edit that went to another agent.
+pub const GIVEN: &str = "something in it was given to another agent in the meantime";
 
 fn some_lines(all: &[String]) -> String {
     let more = match all.len().saturating_sub(12) {
@@ -1312,10 +1584,19 @@ pub fn hold(repo: &Repo, copy: &Value, command: &str) -> Result<Kept> {
     Kept::take(repo, builds::RUN, copy["view"].as_str().context("no view")?, &who, true)
 }
 
-/// Runs something in a copy and says whether it went well.
-pub fn run_in(dir: &Path, command: &mut Command) -> Result<std::process::ExitStatus> {
-    builds::environment(command, dir);
-    Ok(command.current_dir(dir).status()?)
+/// The whole turn is bounded, including retries.
+pub fn timeout(repo: &Repo) -> Result<Duration> {
+    let Ok(value) = repo.text(&["config", "cfork.landTimeout"]) else {
+        return Ok(Duration::from_secs(30 * 60));
+    };
+    let seconds = value
+        .parse::<u64>()
+        .ok()
+        .filter(|&n| n > 0)
+        .context("cfork.landTimeout must be a positive number of seconds")?;
+    let time = Duration::from_secs(seconds);
+    ensure!(Instant::now().checked_add(time).is_some(), "cfork.landTimeout is too large");
+    Ok(time)
 }
 
 /// The last lines a test wrote, for a message.

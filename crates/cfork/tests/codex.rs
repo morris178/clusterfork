@@ -333,7 +333,7 @@ fn what_it_has_seen_comes_from_what_a_command_printed() {
     codex.post("Bash", &id, &command, &old);
     // It has not seen the new function, so leaving it out means nothing.
     let said = codex
-        .sh("cat > src/a.py <<'E'\ndef one():\n    return 10\n\n\ndef two():\n    return 2\nE");
+        .sh("cat > src/a.py <<'E'\ndef one():\n    return 10\n\n\ndef two(x):\n    return 2\nE");
     assert!(p.file("src/a.py").contains("return 10") && p.file("src/a.py").contains("three"));
     assert!(said.contains("def three"), "{said}");
 

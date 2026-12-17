@@ -272,6 +272,7 @@ fn a_subagents_mcp_edit_keeps_its_author_after_restart() {
 }
 
 #[test]
+#[cfg_attr(feature = "relay", ignore = "the relay build refuses native edits")]
 fn an_unrelated_write_in_the_same_scan_does_not_silence_formatter_notes() {
     let (_dir, repo) = project();
     put(repo.root.join("f"), "foo(a)\n").unwrap();
@@ -332,6 +333,7 @@ fn edit_hook(core: &mut Core, id: &str, old: &str, new: &str, before: Option<&st
 
 #[test]
 #[cfg(target_os = "linux")]
+#[cfg_attr(feature = "relay", ignore = "the relay build refuses native edits")]
 fn a_second_edit_copies_the_truncate_before_its_hook_arrives() {
     if crate::system::like_macos() {
         return; // Only a lease shows that a file is still open.
@@ -395,6 +397,7 @@ fn killed_after_recovering_an_edit_before_replacing_its_empty_copy() {
 }
 
 #[test]
+#[cfg_attr(feature = "relay", ignore = "the relay build refuses native edits")]
 fn a_real_empty_save_displaced_while_an_edit_is_pending_is_kept() {
     let (_dir, repo) = project();
     let file = repo.root.join("f");
@@ -475,6 +478,7 @@ fn overlapping_edits(third: bool, reverse_posts: bool) -> (tempfile::TempDir, Co
 }
 
 #[test]
+#[cfg_attr(feature = "relay", ignore = "the relay build refuses native edits")]
 fn three_tools_in_reverse_order_do_not_invent_a_human_undo() {
     for reverse_posts in [false, true] {
         let (_dir, mut core) = overlapping_edits(true, reverse_posts);
@@ -492,6 +496,7 @@ fn three_tools_in_reverse_order_do_not_invent_a_human_undo() {
 }
 
 #[test]
+#[cfg_attr(feature = "relay", ignore = "the relay build refuses native edits")]
 fn a_person_saves_the_real_intermediate_version_with_an_extra_line() {
     for reverse_posts in [false, true] {
         let (_dir, mut core) = overlapping_edits(false, reverse_posts);
@@ -519,6 +524,7 @@ fn a_person_can_undo_one_of_two_overlapping_edits() {
 }
 
 #[test]
+#[cfg_attr(feature = "relay", ignore = "the relay build refuses native edits")]
 fn the_combined_file_was_displaced_before_the_tools_reported() {
     for late in [false, true] {
         let (_dir, mut core) = write_in_reverse_order(true);
@@ -543,6 +549,7 @@ fn the_combined_file_was_displaced_before_the_tools_reported() {
 }
 
 #[test]
+#[cfg_attr(feature = "relay", ignore = "the relay build refuses native edits")]
 fn five_tools_and_a_restart_before_the_first_response() {
     let (dir, repo) = project();
     let file = dir.path().join("f");

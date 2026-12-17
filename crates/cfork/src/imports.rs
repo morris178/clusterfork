@@ -663,6 +663,23 @@ fn rust_tree(
 
 // ---- names on lines ----
 
+/// Whether a name gets its meaning here: `total, err := …`, `total, tax int`, `cart *Cart`.
+fn go_is_new(all: Tokens, at: usize) -> bool {
+    let mut end = at + 1;
+    while is(all, end, ",") && name_at(all, end + 1).is_some() {
+        end += 2;
+    }
+    let line = all[at].line;
+    // What has a capital may be a field that is called like its type.
+    let is_small = all[at].text.starts_with(char::is_lowercase);
+    let typed = ["*", "[", "."].iter().any(|s| is(all, end, s))
+        && !all[end].close
+        && all.get(end + 1).is_some_and(|t| t.close);
+    is(all, end, ":") && is(all, end + 1, "=")
+        || name_at(all, end).is_some() && all[end].line == line
+        || is_small && typed && all[end].line == line
+}
+
 pub fn uses<'a>(kind: Kind, all: &[Token<'a>]) -> Vec<Use<'a>> {
     const NEW: &[&str] = &[
         "let",
@@ -743,9 +760,7 @@ pub fn uses<'a>(kind: Kind, all: &[Token<'a>]) -> Vec<Use<'a>> {
             at = sign + 2;
         }
         let set = is(all, at, "=") && !is(all, at + 1, "=") && !is(all, at + 1, ">");
-        let go = kind == Kind::Go
-            && (is(all, at, ":") && is(all, at + 1, "=")
-                || name_at(all, at).is_some() && all[at].line == token.line);
+        let go = kind == Kind::Go && go_is_new(all, at - 1);
         one.is_new = single && one.members.is_empty() && (is_new || set || go);
         out.push(one);
     }

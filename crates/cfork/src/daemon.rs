@@ -204,15 +204,23 @@ pub fn run(repo: Repo, create: bool) -> Result<()> {
 }
 
 /// A landing reports its own result. If its process is killed, somebody else has to.
-fn look_after(core: &Shared, branch: String, mut child: std::process::Child) {
-    let core = core.clone();
+fn look_after(core: &Shared, mut branch: String, mut child: std::process::Child) {
+    let shared = core.clone();
     std::thread::spawn(move || {
-        let _ = child.wait();
-        let mut core = lock(&core);
-        if core.waiting.iter().any(|w| w.branch == branch && w.is_run_by(child.id())) {
-            let text = "its process ended without a result";
-            let _ = core.land_failed(&json!({ "waited": branch, "text": text }));
-            core.save();
+        loop {
+            let _ = child.wait();
+            let mut core = lock(&shared);
+            if core.waiting.iter().any(|w| w.branch == branch && w.is_run_by(child.id())) {
+                let text = "its process ended without a result";
+                let _ = core.land_failed(&json!({ "waited": branch, "text": text }));
+                core.save();
+            }
+            // Drain ready requests without making each one wait a second for the next sweep.
+            if core.stopping || core.waiting.is_empty() {
+                break;
+            }
+            let Some(next) = core.start_landing() else { break };
+            (branch, child) = next;
         }
     });
 }
@@ -256,6 +264,10 @@ fn serve(core: &Shared, stream: UnixStream) -> Result<()> {
         Ok(())
     };
     if request.build != build() {
+        // Who asks from inside a command of the relay build can't start another one.
+        if !request.env[crate::relay::CONFINED].is_null() {
+            return answer(&Response { outdated: true, ..Response::default() });
+        }
         let mut core = lock(core);
         core.sync();
         core.seen.last_look();

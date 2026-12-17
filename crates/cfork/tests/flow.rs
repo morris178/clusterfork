@@ -2,6 +2,7 @@
 
 mod harness;
 use harness::{Project, wait_for};
+use std::process::Command;
 use std::time::Duration;
 
 const PRICE: &str = "def total(items):\n    s = 0\n    for i in items:\n        s += i.price\n    return s\n\n\ndef label(item):\n    return item.name\n";
@@ -146,9 +147,17 @@ fn presence_and_messages() {
     let (mut a, mut b) = (p.agent("Change pricing"), p.agent("Build checkout"));
     a.read("src/price.py");
     a.edit("src/price.py", "    s = 0\n", "    s = 0.0\n");
-    let seen = b.read("src/price.py");
-    assert!(seen.contains("change-pricing is also changing src/price.py"), "{seen}");
+    assert!(!b.read("src/price.py").contains("also changing"), "it only reads");
+    let seen = b.edit("src/price.py", "    return item.name\n", "    return item.title\n");
+    let note =
+        "change-pricing is also changing src/price.py (line 2). Their task: \"Change pricing\"";
+    assert!(seen.contains(note), "{seen}");
     assert!(!b.read("src/price.py").contains("also changing"), "once is enough");
+    let mut c = p.agent("Round totals");
+    c.read("src/price.py");
+    c.edit("src/price.py", "    return s\n", "    return round(s)\n");
+    let seen = b.edit("src/price.py", "    return item.title\n", "    return item.label\n");
+    assert!(!seen.contains("round-totals"), "also for somebody else: {seen}");
     a.bash_as_agent(&["tell", "build-checkout", "total() returns a float now"]);
     let seen = b.bash("true");
     assert!(seen.contains("message from change-pricing: total() returns a float now"), "{seen}");
@@ -557,7 +566,7 @@ fn landing_names_what_it_leaves_out() {
     let failed = p.fails(&["land", "first", "--with", "src/other.py"]);
     assert!(failed.contains("src/other.py has no unlanded edit"), "{failed}");
     let failed = p.fails(&["land", "first", "--with", "e2"]);
-    assert!(failed.contains("e2 is not an unlanded edit"), "{failed}");
+    assert!(failed.contains("e2 of second is not first's to commit yet"), "{failed}");
     let said = p.cfork(&["land", "second", "--with", "src/made.py"]);
     assert!(said.contains("2 files") && said.contains("docs/note.md"), "{said}");
     let show = p.git(&["show", "--format=", "--name-only", "HEAD"]);
@@ -818,6 +827,57 @@ fn a_person_can_empty_a_file() {
     assert_eq!(batch["files"][0]["removed"], false);
     p.restart();
     assert_eq!(p.file("f"), "");
+}
+
+/// It has read that somebody took it back, and writes it again all the same.
+#[test]
+fn an_older_version_written_again() {
+    let p = shop();
+    let mut a = p.agent("First");
+    let old = p.file("src/price.py");
+    let new = format!("{old}\nmore = 1\n");
+    a.read("src/price.py");
+    a.write("src/price.py", &new);
+    p.put("src/price.py", &old);
+    a.read("src/price.py");
+    a.write("src/price.py", &new);
+    assert_eq!(p.file("src/price.py"), new, "{}", p.cfork(&["log"]));
+    p.sound();
+}
+
+/// A session keeps its server of these tools until it ends.
+#[test]
+fn the_tools_go_on_when_cfork_is_updated() {
+    let p = shop();
+    let program = p.root.parent().unwrap().join("home/bin/cfork-copy");
+    let install = || {
+        let new = program.with_extension("new");
+        let mut copy = Command::new("cp");
+        copy.args([env!("CARGO_BIN_EXE_cfork").as_ref(), new.as_os_str()]);
+        assert!(copy.status().unwrap().success());
+        std::fs::rename(&new, &program).unwrap();
+    };
+    install();
+    let mut command = p.command(program.to_str().unwrap());
+    command.env("CLAUDE_CODE_SESSION_ID", "some-session");
+    let mut m = p.mcp_of(command);
+    let mut edit = |old: &str, new: &str| {
+        let args =
+            serde_json::json!({ "path": "src/price.py", "old_string": old, "new_string": new });
+        m.call("edit", args)
+    };
+    let said = edit("s = 0", "s = 1");
+    assert!(p.file("src/price.py").contains("s = 1"), "{said}");
+    for n in 2..4 {
+        install();
+        let said = edit(&format!("s = {}", n - 1), &format!("s = {n}"));
+        assert!(p.file("src/price.py").contains(&format!("s = {n}")), "{said}");
+    }
+    let log = p.cfork(&["log"]);
+    let by = |l: &str| l.split_whitespace().any(|w| w == "hana");
+    assert!(log.lines().filter(|l| l.contains("src/price.py")).count() == 3, "{log}");
+    assert!(!log.lines().any(by), "{log}");
+    p.sound();
 }
 
 #[test]
@@ -1453,6 +1513,10 @@ fn what_one_of_two_subagents_made() {
     assert!(!p.cfork(&["status"]).contains("  unattributed"), "{}", p.cfork(&["status"]));
     let said = p.fails(&["land", "first/worker"]);
     assert!(said.contains("nothing that is not committed"), "{said}");
+    // For one of another group it is somebody else's all the same.
+    p.agent("Third");
+    let said = p.fails(&["land", "third", "--with", "e1"]);
+    assert!(said.contains("e1 of first is not third's to commit yet"), "{said}");
     let said = p.cfork(&["land", "first/worker", "--with", "src/made.py"]);
     assert!(said.contains("1 file"), "{said}");
     p.sound();

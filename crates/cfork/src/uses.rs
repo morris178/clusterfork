@@ -38,11 +38,28 @@ struct Asking<'a, 'p> {
 /// What the given lines of a file need. `text` is all of the file, which may be another version
 /// of it than the project has.
 pub fn asked(project: &Project, path: &str, text: &str, lines: &BTreeSet<usize>) -> Option<Asked> {
+    asked_about(project, path, text, lines, None)
+}
+
+/// The same for some names only, as the file calls them. To follow all others takes longer. `text`
+/// is the one that the project has.
+pub fn asked_about(
+    project: &Project,
+    path: &str,
+    text: &str,
+    lines: &BTreeSet<usize>,
+    names: Option<&BTreeSet<String>>,
+) -> Option<Asked> {
     let kind = kind(path)?;
-    let mut one = Asking { project, path, kind, scan: scan(path, text), out: Asked::default() };
+    let matters = |name: &str| names.is_none_or(|all| all.contains(name));
+    let scan = match names {
+        Some(_) => (*project.scan(path)).clone(),
+        None => scan(path, text),
+    };
+    let mut one = Asking { project, path, kind, scan, out: Asked::default() };
     // Every line may have to do with the types of what the file imports.
     let imports = std::mem::take(&mut one.scan.imports);
-    for import in &imports {
+    for import in imports.iter().filter(|_| names.is_none()) {
         if let Found::Here(place) = project.resolve(path, import) {
             one.out.direct.extend(project.files_at(&place));
         }
@@ -61,7 +78,8 @@ pub fn asked(project: &Project, path: &str, text: &str, lines: &BTreeSet<usize>)
             one.file(import);
         }
         for name in &import.names {
-            if lines.contains(&name.line) && !name.of.is_empty() {
+            let asks = matters(&name.of) || matters(&name.local);
+            if asks && lines.contains(&name.line) && !name.of.is_empty() {
                 one.take(import, &name.of, &[]);
             }
             let mut local = name.local.clone();
@@ -78,7 +96,9 @@ pub fn asked(project: &Project, path: &str, text: &str, lines: &BTreeSet<usize>)
         }
     }
     let in_import = |line: usize| imports.iter().any(|i| (i.lines.0..=i.lines.1).contains(&line));
-    for used in all.iter().filter(|u| lines.contains(&u.line) && !in_import(u.line)) {
+    let asks = |u: &&Use| u.path.iter().chain(&u.members).any(|n| matters(n));
+    let used = all.iter().filter(|u| lines.contains(&u.line) && !in_import(u.line));
+    for used in used.filter(asks) {
         let Some(&first) = used.path.first() else {
             one.members(&used.members, false);
             continue;
@@ -228,17 +248,20 @@ impl Asking<'_, '_> {
             }
             Kind::Python | Kind::Rust => {
                 let found = self.project.look(&here, name);
-                if found.0 {
+                // `format!` is no use of a function `format`.
+                let makes = format!("macro_rules! {name}");
+                let is_made = |f: &str| {
+                    self.project.text(f).contains(&makes)
+                        && self.project.scan(f).defines.contains(name)
+                };
+                let fits = |s: &Step| matches!(s, Step::Name(f, _) if is_made(f));
+                if found.0 && (!used.is_macro || found.1.iter().any(fits)) {
                     self.add(&found.1);
-                }
-                if used.is_macro && !found.0 {
+                } else if used.is_macro {
                     // A macro needs no import.
-                    let files = self.project.of_kind(Kind::Rust);
-                    let files = files.filter(|f| self.project.text(f).contains("macro_rules!"));
-                    let files: Vec<Step> = files
-                        .filter(|f| self.project.scan(f).defines.contains(name))
-                        .map(|f| Step::Name(f.into(), name.into()))
-                        .collect();
+                    let files = self.project.macro_files().into_iter().filter(|f| is_made(f));
+                    let files: Vec<Step> =
+                        files.map(|f| Step::Name(f.into(), name.into())).collect();
                     self.add(&files);
                 }
             }

@@ -13,6 +13,7 @@
 
 use crate::agents::{Harness, Hooks};
 use crate::core::Core;
+use crate::relay::{self, cfork};
 use crate::running::{Around, Given, Process, session_of};
 use crate::shell::{self, Shell};
 use crate::shells::Seen;
@@ -38,36 +39,44 @@ impl std::fmt::Display for Unclear {
 
 impl std::error::Error for Unclear {}
 
-const GONE: Unclear = Unclear(
-    "the shell that started it has ended. Run `cfork` itself as your command. If it has to be a \
-     script, start it without `&`, `nohup` or `setsid`; `run_in_background` is fine.",
-);
-const SEVERAL: Unclear = Unclear(
+const GONE: Unclear = Unclear(concat!(
+    "the shell that started it has ended. Run `",
+    cfork!(),
+    "` itself as your command. If it has to be a script, start it without `&`, `nohup` or \
+     `setsid`; `run_in_background` is fine.",
+));
+const SEVERAL: Unclear = Unclear(concat!(
     "several have a command under way that this can be, and a hook that changes commands may have \
-     taken away what tells them apart. Run `cfork` itself as your command, or wait until the \
-     others' are done.",
-);
+     taken away what tells them apart. Run `",
+    cfork!(),
+    "` itself as your command, or wait until the others' are done.",
+));
 const HOOK: Unclear = Unclear(
     "Claude Code itself has started it, as a hook or a server, and that doesn't say for whom. In a \
      hook, set CFORK_SESSION to the `session_id` of its input, for a subagent to \
      `session_id/agent_id`.",
 );
-const TERMINAL: Unclear = Unclear(
+const TERMINAL: Unclear = Unclear(concat!(
     "an agent has started this terminal, or the program that it is in, but a person may be typing \
-     here. As yourself, run `env -u CLAUDE_CODE_SESSION_ID cfork ...`. An agent runs `cfork` as a \
-     command of its own.",
-);
+     here. As yourself, run `env -u CLAUDE_CODE_SESSION_ID ",
+    cfork!(),
+    " ...`. An agent runs `",
+    cfork!(),
+    "` as a command of its own.",
+));
 
 /// By how many milliseconds the start of a process and what a hook takes for now may differ. A
 /// command's shell never starts before its hook has answered.
 const CLOCKS: i64 = 20;
 
-const UNTOLD: Unclear = Unclear(
+const UNTOLD: Unclear = Unclear(concat!(
     "no hook has told of this command, and this session has had subagents. An agent whose command \
-     began before `cfork init` can try again with a new one. If that doesn't help, the session \
-     runs without the hooks of Clusterfork: restart it. A person who has typed this after `!` can \
-     run it in a terminal instead.",
-);
+     began before `",
+    cfork!(),
+    " init` can try again with a new one. If that doesn't help, the session runs without the hooks \
+     of Clusterfork: restart it. A person who has typed this after `!` can run it in a terminal \
+     instead.",
+));
 
 type Who = Result<Option<String>, Unclear>;
 
@@ -118,10 +127,7 @@ fn has_subagents(session: &str, env: &Value) -> bool {
 
 /// Whether these settings have a hook before commands that is not ours.
 fn has_other_hook(settings: &Value) -> bool {
-    let is_ours = |h: &Value| {
-        let command = h["command"].as_str().unwrap_or_default();
-        command.ends_with("cfork hook") || command.ends_with("cfork' hook")
-    };
+    let is_ours = |h: &Value| relay::is_hook(h["command"].as_str().unwrap_or_default());
     let for_commands = |entry: &&Value| {
         let tools = entry["matcher"].as_str().unwrap_or_default();
         tools.is_empty() || tools.contains("Bash") || tools.contains('*')
@@ -141,7 +147,15 @@ impl Core {
             return Ok(Some(key.clone()));
         }
         let sessions = sessions(env);
-        let around = serde_json::from_value::<Around>(env["around"].clone()).ok();
+        let mut around = serde_json::from_value::<Around>(env["around"].clone()).ok();
+        if relay::ON
+            && let Some(around) = &mut around
+        {
+            // A command in a namespace of its own can't look at the variables of other shells.
+            for other in around.others.iter_mut().filter(|o| o.session.is_none()) {
+                other.session = session_of(other.process.pid);
+            }
+        }
         let Some(&first) = sessions.first() else {
             return around.map_or(Ok(None), |a| self.without_variables(&a));
         };

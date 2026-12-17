@@ -785,10 +785,13 @@ fn siblings_land_at_the_same_time() {
     for (sub, run) in runs {
         let said = sub.finish(run);
         assert!(
-            said.contains("Landed build-shop-page/helper") && said.contains("2 files"),
+            (said.contains("Landed build-shop-page/helper") || said.contains("queued to land"))
+                && said.contains("2 files"),
             "{said}"
         );
     }
+    wait_for(|| p.git(&["rev-list", "--count", "HEAD"]).trim() == "4", Duration::from_secs(30));
+    p.sound();
     let log = p.git(&["log", "--format=%s %b"]);
     for (word, n) in words.iter().zip(["", "-2", "-3"]) {
         let want = format!("Land {word} Clusterfork-Branch: build-shop-page/helper{n}\n");

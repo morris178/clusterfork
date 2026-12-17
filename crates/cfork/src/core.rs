@@ -2,6 +2,7 @@
 //! the agents and subscribers it concerns.
 
 use crate::agents::{Agent, Copy, Harness, Issue, Item, Know, Pending};
+use crate::code;
 use crate::health::Apps;
 use crate::json;
 use crate::kinds;
@@ -9,11 +10,13 @@ use crate::landing::Waiting;
 use crate::measure::Measure;
 use crate::model::{self, Change, Done, Model};
 use crate::names;
+use crate::relay::CFORK;
 use crate::repo::Repo;
 use crate::shell::{self, Evidence, Shell};
 use crate::shells::{Seen, Shells};
 use crate::store::{Meta, Store};
 use crate::tree::{Found, Replaced, State, Tree};
+use crate::users::Users;
 use crate::util;
 use anyhow::{Context, Result};
 use cfork_core::{Actor, At, FileId, Id, Kind, Role, View};
@@ -50,10 +53,8 @@ pub struct Core {
     pub later: BTreeSet<String>,
     /// The index when no Git command was halfway through.
     index: Option<(i64, i64, u64, u64)>,
-    /// Words in the lines each branch wrote, to find users of a changed definition.
-    words: BTreeMap<String, BTreeSet<String>>,
-    /// Names defined by edits: in which file, by which branch.
-    defs: BTreeMap<String, BTreeSet<(FileId, String)>>,
+    /// What each branch's own files import and mention, to find users of a changed definition.
+    pub users: Users,
     subscribers: Vec<(ViewName, At, Sender<Batch>)>,
     batches: u64,
     /// Suppress one compiler diagnostic echoed by several live views.
@@ -72,7 +73,9 @@ pub struct Core {
     pub seen: Arc<Shells>,
     /// Whom we told when that somebody else's unfinished work stops their build.
     pub hinted: BTreeMap<(String, String), i64>,
-    /// Landings that start when somebody else has landed.
+    /// Only a live foreground test can reserve a commit. Never saved with the queue.
+    pub testing: Option<crate::landing::Reservation>,
+    /// Landings waiting for a turn, a commit or a handover.
     pub waiting: Vec<Waiting>,
     dirty_agents: BTreeSet<String>,
     dirty_knows: BTreeSet<(String, String)>,
@@ -153,7 +156,7 @@ impl Core {
         let mut stale = false;
         let mut model = match epoch {
             None if create => Model::create(&repo, store, 0)?,
-            None => anyhow::bail!("Clusterfork is not set up here; run `cfork init`"),
+            None => anyhow::bail!("Clusterfork is not set up here; run `{CFORK} init`"),
             Some(epoch) if epoch.current => Model::load(&repo, store)?,
             Some(epoch) => match Model::load(&repo, store) {
                 Ok(model) if same_as_written(&model)? => {
@@ -248,8 +251,7 @@ impl Core {
             stuck: BTreeMap::new(),
             later: BTreeSet::new(),
             index: None,
-            words: BTreeMap::new(),
-            defs: BTreeMap::new(),
+            users: Users::default(),
             subscribers: vec![],
             batches: 0,
             dev_notes: BTreeMap::new(),
@@ -261,6 +263,7 @@ impl Core {
             aside: vec![],
             seen: Shells::new(seen),
             hinted: BTreeMap::new(),
+            testing: None,
             waiting: vec![],
             dirty_agents: BTreeSet::new(),
             dirty_knows: BTreeSet::new(),
@@ -594,7 +597,8 @@ impl Core {
     fn half_written(&self, f: &Found) -> bool {
         let Some((bytes, _)) = &f.now else { return false };
         let root = &self.repo.root;
-        if self.shells.iter().any(|s| !s.done && s.is_writing(root, &f.path, bytes)) {
+        let mut shells = self.shells.iter().filter(|s| !s.done && !s.confined);
+        if shells.any(|s| s.is_writing(root, &f.path, bytes)) {
             return true;
         }
         let young = || {
@@ -634,7 +638,7 @@ impl Core {
         let file = self.model.files(&merged).get(path).copied();
         let right = file.is_some_and(|f| self.model.hash(&merged, path, f) == hash);
         if right || self.tree.known(path).is_some_and(|k| k.0 == hash) {
-            self.model.set_exec(&source.actor.author, path, *exec)?;
+            self.model.set_exec(&source.actor.author, &merged, path, *exec)?;
         } else {
             let seen = self.copy_for(source, path, bytes, through);
             let change = Change::Write { path, bytes, exec: Some(*exec) };
@@ -750,7 +754,7 @@ impl Core {
 
     /// Somebody's own last edit of a file. They work from no version before it: what it added and
     /// is gone now was taken out.
-    fn last_edit(&self, by: &Actor, path: &str, through: Id) -> Id {
+    pub fn last_edit(&self, by: &Actor, path: &str, through: Id) -> Id {
         let file = self.model.files(&self.model.merged()).get(path).copied();
         let of = |e: &Id| {
             *e <= through
@@ -800,10 +804,11 @@ impl Core {
                 since: s.since,
             })
         };
-        // Agents of hidden branches work elsewhere.
+        // Agents of hidden branches work elsewhere, and some commands can't have written here.
         let ended = self.ended.iter().filter(|(_, paths)| paths.contains(path)).map(|(s, _)| s);
         let shells = self.shells.iter().chain(ended).filter(|s| {
-            self.agents.get(&s.agent).is_some_and(|a| !self.model.is_hidden(&a.branch))
+            !s.confined
+                && self.agents.get(&s.agent).is_some_and(|a| !self.model.is_hidden(&a.branch))
         });
         let old = || self.model.content(&self.model.merged(), path).unwrap_or_default();
         let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
@@ -1035,7 +1040,8 @@ impl Core {
         {
             let text = self.model.content(&seen, path).unwrap_or_default();
             let last = self.last_edit(&model::agent(&name, &branch), path, self.model.pos());
-            let copies = know.copies().filter(|c| c.at.pos >= last || c.at.plus.contains(&last));
+            let copies =
+                know.bases(bytes).filter(|c| c.at.pos >= last || c.at.plus.contains(&last));
             let copies = copies.map(|c| (c.at.clone(), c.text.clone().into_bytes()));
             let copies = std::iter::once((seen.clone(), text)).chain(copies).collect();
             seen = self.closest(copies, path, bytes).unwrap_or(seen);
@@ -1091,8 +1097,18 @@ impl Core {
         }
         let (Some(key), Some(&edit)) = (key, done.edits.last()) else { return };
         self.note_dependence(key, path, &done.edits);
-        let Some(agent) = self.agents.get_mut(key) else { return };
         let now = self.model.merged();
+        // What this imports may have changed since the agent read it. Until now that was none of
+        // its business, so nobody has told it.
+        let mut changed = self.imports_of(path);
+        let Some(agent) = self.agents.get_mut(key) else { return };
+        changed.retain(|p| {
+            let know = agent.knows.get(p).filter(|k| !k.unread);
+            know.is_some_and(|k| {
+                self.model.content(&now, p).as_deref() != Some(k.mind.text.as_bytes())
+            })
+        });
+        agent.watch.append(&mut changed);
         let copy = match (tool, agent.knows.get(path)) {
             // The model knows its copy and what it did to that, not what others did.
             (Some((tool @ ("Edit" | "MultiEdit" | "Patch"), input)), Some(know)) => {
@@ -1688,6 +1704,8 @@ impl Core {
             authors.entry(e.file).or_default().insert(e.by.author.clone());
         }
         let files = [self.model.files(&then), self.model.files(&now)];
+        // New lines of code, which may begin to import something.
+        let mut added: Vec<u8> = Vec::new();
         for path in paths {
             // Who changed this file, as several agents' edits may be recorded together.
             let by: BTreeSet<&String> =
@@ -1697,8 +1715,13 @@ impl Core {
             if old.contains(&0) || new.contains(&0) || kinds::is_lock(path) {
                 continue;
             }
+            let before = String::from_utf8_lossy(&old);
             let (a, b) = (util::lines(&old), util::lines(&new));
             let hunks = util::hunks(&a, &b);
+            if code::kind(path).is_some() {
+                let lines = hunks.iter().flat_map(|h| &b[h.new.clone()]);
+                lines.for_each(|l| added.extend(l.iter().chain(b"\n")));
+            }
             // Whose lines were changed, or are right next to a change?
             let blame = self.model.blame(&then, path);
             let mut owners: BTreeSet<String> = BTreeSet::new();
@@ -1716,6 +1739,9 @@ impl Core {
                 hunks.iter().flat_map(|h| a[h.old.clone()].iter().chain(&b[h.new.clone()]));
             let defined: BTreeSet<String> =
                 changed.filter_map(|l| names::defines(path, l)).collect();
+            // Moved or deleted. That concerns everybody who has changed it or imports it.
+            let gone = files[0].get(path).filter(|_| !files[1].contains_key(path)).copied();
+            let importers = gone.map(|_| self.importers(path)).unwrap_or_default();
             let concerned: Vec<String> = self
                 .agents
                 .values()
@@ -1724,8 +1750,9 @@ impl Core {
                 .filter(|a| !by.iter().all(|n| model::is_below(n, &a.name)))
                 .filter(|a| {
                     owners.contains(&a.name)
-                        || defined.iter().any(|d| self.uses(&a.branch, d))
-                        || (!defined.is_empty() && a.knows.contains_key(path))
+                        || !self.uses(&a.branch, path, &defined, Some(&before)).is_empty()
+                        || importers.contains(&a.branch)
+                        || gone.is_some_and(|f| self.has_written(a, f))
                 })
                 .map(|a| a.key.clone())
                 .collect();
@@ -1743,6 +1770,7 @@ impl Core {
                 self.touch(&key);
             }
         }
+        self.tell_helpers(&files[0], &String::from_utf8_lossy(&added));
         let open = self.model.clashes();
         self.measure_clashes(&open);
         for c in &open {
@@ -1750,8 +1778,14 @@ impl Core {
                 continue;
             }
             let authors = |ids: &[Id]| -> BTreeSet<(String, String)> {
-                let edits = ids.iter().filter_map(|&w| self.model.edit(w));
-                edits.map(|(e, _)| (e.by.author.clone(), e.by.branch.clone())).collect()
+                let own = ids.iter().filter(|&&w| self.model.given_to(w).is_none());
+                let edits = own.filter_map(|&w| self.model.edit(w));
+                let given = ids.iter().filter_map(|&w| self.model.given_to(w));
+                let given = given.map(|to| (to.to_string(), to.to_string()));
+                edits
+                    .map(|(e, _)| (e.by.author.clone(), e.by.branch.clone()))
+                    .chain(given)
+                    .collect()
             };
             let lost = authors(&[c.loser]);
             let won = authors(&c.winners);
@@ -1768,30 +1802,6 @@ impl Core {
             }
         }
         self.open = open.into_iter().map(|c| (c.loser, c.winners)).collect();
-    }
-
-    /// Whether a branch's edits use a definition from elsewhere. Names that several files have for
-    /// themselves, as every page of a site has its `Page`, say nothing about who depends on whom.
-    pub fn uses(&self, branch: &str, name: &str) -> bool {
-        self.words.get(branch).is_some_and(|w| w.contains(name))
-            && self.defs.get(name).is_none_or(|at| {
-                let files: BTreeSet<FileId> = at.iter().map(|d| d.0).collect();
-                files.len() < 2 && at.iter().all(|d| d.1 != branch)
-            })
-    }
-
-    fn learn_words(&mut self, edit: Id, path: &str) {
-        let Some((e, _)) = self.model.edit(edit) else { return };
-        let mut words = BTreeSet::new();
-        for line in e.ops.iter().flat_map(|o| &o.insert).filter(|l| l.len() < 2000) {
-            if let Some(name) = names::defines(path, line) {
-                self.defs.entry(name).or_default().insert((e.file, e.by.branch.clone()));
-            }
-            let text = String::from_utf8_lossy(line);
-            words.extend(names::used(path, &text).map(String::from));
-        }
-        let branch = e.by.branch.clone();
-        self.words.entry(branch).or_default().extend(words);
     }
 
     // ---- saving ----
@@ -1899,7 +1909,12 @@ fn undo_tool(tool: &str, input: &serde_json::Value, text: &[u8]) -> Option<Vec<u
 pub fn apply_tool(tool: &str, input: &serde_json::Value, text: &[u8]) -> Option<Vec<u8>> {
     let one = |text: &[u8], e: &serde_json::Value| {
         let (old, new) = (e["old_string"].as_str()?, e["new_string"].as_str()?);
-        util::apply_edit(text, old.as_bytes(), new.as_bytes(), e["replace_all"] == true)
+        let (old, new, all) = (old.as_bytes(), new.as_bytes(), e["replace_all"] == true);
+        #[cfg(feature = "relay")]
+        if e["lines"] == true {
+            return crate::request::replace_lines(text, old, new, all);
+        }
+        util::apply_edit(text, old, new, all)
     };
     match tool {
         "Edit" => one(text, input),
@@ -1926,7 +1941,7 @@ pub fn same_text(a: &[u8], b: &[u8]) -> bool {
 
 /// Takes pairs of a file that went and one that came out of the list, where they are the same
 /// file in another place.
-fn moves(found: &mut Vec<Found>, tree: &Tree) -> Vec<(Found, Found)> {
+pub fn moves(found: &mut Vec<Found>, tree: &Tree) -> Vec<(Found, Found)> {
     let mut out = Vec::new();
     let gone: Vec<Found> = found.extract_if(.., |f| f.now.is_none()).collect();
     for g in gone {

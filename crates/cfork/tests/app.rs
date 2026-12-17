@@ -1,12 +1,12 @@
 //! A team runs its app: data of one's own, who broke it, and a daemon that comes and goes.
 mod harness;
-use harness::{Project, kill, wait_for};
+use harness::{Agent, Project, kill, wait_for};
 use rusqlite::Connection;
 use std::io::{BufRead, BufReader, Read};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const LONG: Duration = Duration::from_secs(20);
 
@@ -583,6 +583,16 @@ fn what_is_missing_is_for_whoever_imports_it() {
     assert!(!two.read("src/a.ts").contains("last-good"));
 }
 
+/// The server says it a moment before the agent is told, and the agent is told only once.
+fn hears(agent: &mut Agent, told: &mut String, what: &str) {
+    let end = Instant::now() + LONG;
+    while !told.contains(what) {
+        assert!(Instant::now() < end, "no {what:?} in {told:?}");
+        std::thread::sleep(Duration::from_millis(20));
+        *told += &agent.bash("true");
+    }
+}
+
 /// What one of them breaks held back all, as they had one branch.
 #[test]
 fn a_broken_file_of_one_subagent_holds_back_only_that_one() {
@@ -595,8 +605,7 @@ fn a_broken_file_of_one_subagent_holds_back_only_that_one() {
     wait_for(|| s.says("last-good held first/worker:"), LONG);
     two.write("src/two.ts", "export const two = 2;\n");
     s.expect("src/two.ts", "export const two = 2;\n");
-    told += &one.read("src/a.ts");
-    assert!(told.contains("last-good held first/worker"), "{told}");
+    hears(&mut one, &mut told, "last-good held first/worker");
     assert!(!two.read("src/a.ts").contains("last-good"));
     assert!(!s.root.join("src/one.ts").exists());
     one.edit("src/one.ts", "{;", "{};");
@@ -642,10 +651,11 @@ fn modules_that_import_each_other_are_held_if_that_cannot_load() {
     // The page loads play.ts first, that loads all.ts, and there is no `play` yet.
     let bad = all
         .replace("export function all() {\n  return { play };\n}", "export const all = { play };");
-    a.write("src/all.ts", &bad);
+    // It is told once, with whatever it does next when that is known.
+    let mut told = a.write("src/all.ts", &bad);
     wait_for(|| held("src/all.ts:4: uses play from ./play before that is ready"), LONG);
     s.expect("src/all.ts", all);
-    assert!(a.bash("true").contains("and src/page.ts loads that one first"));
+    hears(&mut a, &mut told, "and src/page.ts loads that one first");
     // A file of its own for what both need.
     a.write("src/no.ts", "export class No extends Error {}\n");
     let fine = fine.replace("{ No } from './all'", "{ No } from './no'");

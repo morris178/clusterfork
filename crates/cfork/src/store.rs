@@ -6,6 +6,7 @@
 //! has read, undelivered notes and a checkpoint of the working tree for process restarts.
 
 use crate::measure::Measure;
+use crate::relay::CFORK;
 use crate::util;
 use anyhow::{Context, Result, bail};
 use cfork_core::{Event, Id};
@@ -21,9 +22,9 @@ const FORMAT: i64 = 1;
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Meta {
     pub time: i64,
-    /// edit, write, mcp, shell, recovered, disk, git, cli.
+    /// edit, write, mcp, shell, recovered, disk, git, cli; in the relay build request and run.
     pub how: String,
-    /// The shell command, for `shell`.
+    /// The shell command, for `shell` and `run`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
     /// The harness's id of the tool call.
@@ -52,6 +53,12 @@ pub enum Entry {
     Landed {
         edits: Vec<Id>,
         commit: String,
+        by: String,
+    },
+    /// These edits are the work of another branch from here on.
+    Given {
+        edits: Vec<Id>,
+        to: String,
         by: String,
     },
     Head {
@@ -252,7 +259,7 @@ impl Store {
             if last != sum || pos as usize != out.len() + 1 {
                 bail!(
                     "the log is damaged at event {pos} of epoch {}. The files in the project \
-                     are untouched; `cfork eject` keeps them and puts the log aside",
+                     are untouched; `{CFORK} eject` keeps them and puts the log aside",
                     self.epoch
                 );
             }

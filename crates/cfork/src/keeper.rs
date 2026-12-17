@@ -6,13 +6,13 @@
 //! It is a copy of cfork made with `fork`, and does nothing but system calls.
 
 use crate::output::Way;
-use crate::terminal::{Shared, poll, without_stopping};
+use crate::terminal::{Terminal, poll, without_stopping};
 use anyhow::{Context, Result, bail};
 use rustix::process::{Pid, Signal, getpid, kill_process_group, setpgid, setsid};
 use rustix::termios::{tcgetpgrp, tcsetpgrp};
 use std::fs::File;
 use std::io::{self, Read, Write};
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Command, ExitStatus};
@@ -42,25 +42,25 @@ const IN_BACKGROUND: u8 = b'b';
 const GO_ON: u8 = b'c';
 const HANG_UP: u8 = b'h';
 const PASS_ON: u8 = b'p';
+const KILL: u8 = b'k';
 const DONE: u8 = b'q';
 
 impl Keeper {
-    /// Starts the command in a session with that terminal.
+    /// Starts the command in its own session. For a landing, also watch for the death
+    /// of the client when there is no terminal, so a test cannot keep writing in the copy.
     pub fn start(
         command: &mut Command,
         ways: &mut [Way],
-        real: &File,
-        end: &OwnedFd,
-        shared: &Shared,
-        front: bool,
+        terminal: Option<&Terminal>,
+        testing: bool,
     ) -> Result<Keeper> {
         let (talk, theirs) = UnixStream::pair()?;
         // SAFETY: the new process only makes system calls, apart from what `exec` does.
         let process = match unsafe { libc::fork() } {
             -1 => return Err(io::Error::last_os_error().into()),
             0 => {
-                let work = Keep { talk: theirs, command: None, shared, real, front: None };
-                work.keep(command, ways, end.as_fd(), front);
+                let work = Keep { talk: theirs, command: None, terminal, front: None };
+                work.keep(command, ways, testing);
                 unsafe { libc::_exit(0) }
             }
             process => process,
@@ -114,6 +114,10 @@ impl Keeper {
 
     pub fn go_on(&mut self) {
         self.tell(GO_ON);
+    }
+
+    pub fn cancel(&mut self) {
+        self.tell(KILL);
     }
 
     pub fn hang_up(&mut self) {
@@ -180,8 +184,7 @@ fn pass_on(ways: &mut [Way]) {
 struct Keep<'a> {
     talk: UnixStream,
     command: Option<Pid>,
-    shared: &'a Shared,
-    real: &'a File,
+    terminal: Option<&'a Terminal>,
     /// Who was in front in the session before it went to the background.
     front: Option<Pid>,
 }
@@ -229,9 +232,13 @@ fn close_range(from: RawFd, to: RawFd) {
 }
 
 impl Keep<'_> {
-    fn keep(mut self, command: &mut Command, ways: &mut [Way], end: BorrowedFd, front: bool) {
-        let _ = setsid();
-        let _ = rustix::process::ioctl_tiocsctty(end);
+    fn keep(mut self, command: &mut Command, ways: &mut [Way], testing: bool) {
+        if let Err(e) = setsid() {
+            return say(&mut self.talk, FAILED, e.raw_os_error());
+        }
+        if let Some(t) = self.terminal {
+            let _ = rustix::process::ioctl_tiocsctty(t.end());
+        }
         let Ok((mut woken, waker)) = io::pipe() else { return };
         WAKE.store(waker.as_raw_fd(), SeqCst);
         // SAFETY: `wake` only does what a signal handler may.
@@ -245,8 +252,8 @@ impl Keep<'_> {
             0 => {
                 unsafe { libc::signal(libc::SIGCHLD, libc::SIG_DFL) };
                 let _ = setpgid(None, None);
-                if front {
-                    let _ = without_stopping(|| tcsetpgrp(end, getpid()));
+                if let Some(t) = self.terminal.filter(|t| t.is_front()) {
+                    let _ = without_stopping(|| tcsetpgrp(t.end(), getpid()));
                 }
                 let error = command.exec();
                 say(&mut self.talk, FAILED, error.raw_os_error().unwrap_or(libc::EINVAL));
@@ -260,7 +267,10 @@ impl Keep<'_> {
         use libc::{SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGTSTP, SIGTTIN, SIGTTOU};
         ignore(&[SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGTSTP, SIGTTIN, SIGTTOU]);
         let mut keep = Way::all(ways);
-        keep.extend([&self.talk as &dyn AsRawFd, self.real, &woken, &waker].map(|f| f.as_raw_fd()));
+        keep.extend([self.talk.as_raw_fd(), woken.as_raw_fd(), waker.as_raw_fd()]);
+        if let Some(t) = self.terminal {
+            keep.push(t.real().as_raw_fd());
+        }
         close_all_but(&keep);
         say(&mut self.talk, STARTED, child);
 
@@ -299,8 +309,10 @@ impl Keep<'_> {
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 // It was killed, or its terminal was closed.
                 _ => {
-                    self.shared.restore(self.real);
-                    self.told(HANG_UP, ended);
+                    if let Some(t) = self.terminal {
+                        t.shared().restore(t.real());
+                    }
+                    self.told(if testing { KILL } else { HANG_UP }, ended);
                     break;
                 }
             }
@@ -327,6 +339,7 @@ impl Keep<'_> {
             IN_FRONT => self.set_front(true),
             IN_BACKGROUND => self.set_front(false),
             GO_ON => self.send(Signal::CONT),
+            KILL => self.send(Signal::KILL),
             _ => {
                 self.send(Signal::HUP);
                 self.send(Signal::CONT);
@@ -343,6 +356,9 @@ impl Keep<'_> {
     }
 
     fn set_front(&mut self, front: bool) {
+        if self.terminal.is_none() {
+            return;
+        }
         let Ok(terminal) = File::open("/dev/tty") else { return };
         let now = tcgetpgrp(&terminal).ok();
         if front && now == Some(getpid()) {

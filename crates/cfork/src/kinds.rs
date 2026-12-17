@@ -52,6 +52,16 @@ fn is_generated(path: &str) -> bool {
         || path.ends_with(".snap")
 }
 
+/// Whether a file has tests in it, going by its name.
+pub fn is_test(path: &str) -> bool {
+    let file = name(path);
+    let stem = file.split('.').next().unwrap_or(file);
+    [".test.", ".spec.", "_test.", "_spec."].iter().any(|p| file.contains(p))
+        || matches!(stem, "test" | "tests" | "conftest")
+        || stem.starts_with("test_")
+        || path.split('/').any(|dir| dir == "__tests__")
+}
+
 /// Whether a file's name or its first lines say that a program writes it. The marker has to be in
 /// a comment: code that handles generated files talks about them too.
 pub fn says_generated(path: &str, text: &[u8]) -> bool {
@@ -179,9 +189,10 @@ pub fn reach(part: &str) -> Reach {
         | "printf" | "sleep" | "which" | "type" | "tree" | "file" | "stat" | "du" | "df"
         | "diff" | "cmp" | "sort" | "uniq" | "cut" | "tr" | "jq" | "cd" | "export" | "set"
         | "true" | "false" | "test" | "[" | "ps" | "pgrep" | "kill" | "pkill" | "lsof" | "curl"
-        | "date" | "awk" | "basename" | "dirname" | "realpath" | "wait" | "cfork" | "for"
-        | "do" | "done" | "case" | "esac" | "if" | "then" | "else" | "fi" | "while" | "read"
-        | "open" | "agent-browser" | "mkdir" | "more" | "nl" | "bat" | "tac" => Reach::Nothing,
+        | "date" | "awk" | "basename" | "dirname" | "realpath" | "wait" | "cfork"
+        | "cfork-relay" | "for" | "do" | "done" | "case" | "esac" | "if" | "then" | "else"
+        | "fi" | "while" | "read" | "open" | "agent-browser" | "mkdir" | "more" | "nl" | "bat"
+        | "tac" => Reach::Nothing,
         "t3" if rest.starts_with(&["thread", "send"]) => Reach::Nothing,
         "find" if !has(&["-delete", "-exec"]) => Reach::Nothing,
         "sed" if !has(&[" -i", " --in-place"]) => Reach::Nothing,
@@ -323,6 +334,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn tests() {
+        for path in ["lib/a.test.ts", "lib/a.spec.tsx", "util/a_test.go", "lib/test_a.py"] {
+            assert!(is_test(path), "{path}");
+        }
+        assert!(is_test("src/lib/tests.rs") && is_test("lib/__tests__/a.ts"));
+        assert!(!is_test("lib/latest.ts") && !is_test("tests/helpers/shop.ts"));
+    }
+
+    #[test]
     fn commands() {
         let covers = |command: &str, path: &str| reach(command).covers(path);
         assert!(!covers("git status --short", "src/a.ts"));
@@ -340,6 +360,8 @@ mod tests {
         assert!(covers("pnpm run format:all", "src/a.ts"));
         assert!(covers("npx prisma generate", "src/a.ts"));
         assert!(covers("cargo fmt", "src/a.rs"));
+        assert_eq!(reach("cfork check merged -- pnpm install"), Reach::Nothing);
+        assert_eq!(reach("cfork-relay check merged -- pnpm install"), Reach::Nothing);
         assert_eq!(reach("put lib/format.ts"), Reach::Unclear);
         assert_eq!(reach("put src/generate.ts app/page.tsx"), Reach::Unclear);
         assert_eq!(reach("node scripts/format.mjs"), Reach::Everything);

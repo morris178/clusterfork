@@ -147,6 +147,10 @@ impl Project {
             std::fs::write(&at, format!("#!/bin/sh\n{script}\n")).unwrap();
             std::fs::set_permissions(&at, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
+        if cfg!(feature = "relay") {
+            // As `install-relay.sh` makes it.
+            std::os::unix::fs::symlink(CFORK, home.join("bin/cfork-relay")).unwrap();
+        }
         let p = Project { _dir: dir, root, home, replaced: Mutex::default() };
         p.git(&["init", "-q", "-b", "main"]);
         p.git(&["config", "user.name", "Test"]);
@@ -268,9 +272,8 @@ impl Project {
     fn agent_with(&self, prompt: &str, t3: Option<(String, String)>) -> Agent<'_> {
         let session = format!("session-{}", COUNT.fetch_add(1, Ordering::Relaxed));
         let a = Agent { p: self, session, sub: None, t3, read: BTreeMap::new() };
-        a.hook("SessionStart", json!({ "source": "startup" }));
-        let hello = a.hook("UserPromptSubmit", json!({ "prompt": prompt }));
-        assert!(note(&hello).contains("Your edits are recorded as branch"), "{hello}");
+        let hello = a.introduced(prompt);
+        assert!(hello.contains("Your edits are recorded as branch"), "{hello}");
         a
     }
 
@@ -506,6 +509,11 @@ impl<'a> Agent<'a> {
         }
         let new = &out["hookSpecificOutput"]["updatedInput"];
         Ok(if new.is_null() { input } else { new.clone() })
+    }
+
+    /// What it is told if a hook keeps this tool from running.
+    pub fn refusal(&self, tool: &str, input: Value) -> Option<String> {
+        self.pre(&self.id(), tool, input).err()
     }
 
     fn full(&self, path: &str) -> String {
@@ -755,6 +763,12 @@ impl<'a> Agent<'a> {
         let said = self.bash(&format!("cfork {} || echo FAILED", quoted.join(" ")));
         assert!(said.contains("FAILED"), "cfork {args:?} should have failed: {said}");
         said
+    }
+
+    /// What it is told with its first prompt. For a session without hooks so far.
+    pub fn introduced(&self, prompt: &str) -> String {
+        self.hook("SessionStart", json!({ "source": "startup" }));
+        note(&self.hook("UserPromptSubmit", json!({ "prompt": prompt })))
     }
 
     pub fn stop(&self) -> String {

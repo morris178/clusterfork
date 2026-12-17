@@ -8,6 +8,10 @@ repository.workspace = true
 keywords = ["agents", "ai", "git", "version-control", "worktree"]
 categories = ["command-line-utilities", "development-tools"]
 
+[features]
+# A test build in which agents can't write files themselves but ask cfork to, see `src/relay.rs`.
+relay = []
+
 [dependencies]
 anyhow = "1"
 blake3 = { version = "1", default-features = false, features = ["std"] }
@@ -20,7 +24,7 @@ memchr = "2"
 notify = { version = "8", default-features = false, features = ["macos_fsevent"] }
 rmp-serde = "1"
 rusqlite = { version = "0.37", features = ["bundled", "backup"] }
-rustix = { version = "1", features = ["fs", "net", "process", "pty", "termios"] }
+rustix = { version = "1", features = ["fs", "mount", "net", "process", "pty", "termios", "thread"] }
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 signal-hook = { version = "0.3", default-features = false, features = ["iterator"] }

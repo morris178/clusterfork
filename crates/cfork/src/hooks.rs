@@ -24,6 +24,7 @@ use crate::core::{Core, apply_tool, same_text};
 use crate::kinds;
 use crate::measure::Measure;
 use crate::model::{self, Change};
+use crate::relay::{self, CFORK, cfork};
 use crate::running::Running;
 use crate::shell::{self, Shell};
 use crate::store::Meta;
@@ -33,7 +34,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-const EDITS: &[&str] = &["Edit", "Write", "MultiEdit", "NotebookEdit"];
+pub const EDITS: &[&str] = &["Edit", "Write", "MultiEdit", "NotebookEdit"];
 
 impl Core {
     /// Returns what the hook should print, or null.
@@ -286,6 +287,7 @@ impl Core {
                         watch: BTreeSet::new(),
                         shown: BTreeSet::new(),
                         leans: BTreeSet::new(),
+                        helpers: BTreeSet::new(),
                         knows: Default::default(),
                         ..lead
                     };
@@ -378,6 +380,7 @@ impl Core {
                 watch: BTreeSet::new(),
                 shown: BTreeSet::new(),
                 leans: BTreeSet::new(),
+                helpers: BTreeSet::new(),
                 hooks: Hooks::Unknown,
                 acted: false,
                 introduced: false,
@@ -390,6 +393,7 @@ impl Core {
             };
             self.agents.insert(session.into(), agent);
         } else if prompt.is_some() {
+            let used = self.is_used(&self.agents[session].branch);
             let agent = self.agents.get_mut(session).expect("checked");
             if let Some(doing) = doing {
                 agent.doing = doing;
@@ -398,10 +402,7 @@ impl Core {
                 agent.said = said();
             }
             if !agent.named
-                && !self
-                    .model
-                    .branches()
-                    .any(|b| *b == agent.branch || model::is_below(b, &agent.branch))
+                && !used
                 && let Some((name, _)) = task
             {
                 let old = std::mem::replace(&mut agent.branch, name);
@@ -470,13 +471,10 @@ impl Core {
                 &self.dir_of(input),
                 &self.repo.root,
                 (&branch, &self.agents[key].name),
+                &|path| self.only_by_hand(path, &branch),
             )
         {
-            return json!({ "hookSpecificOutput": {
-                "hookEventName": "PreToolUse",
-                "permissionDecision": "deny",
-                "permissionDecisionReason": reason,
-            }});
+            return deny(&reason);
         }
         if tool == "apply_patch" {
             return self.before_patch(key, input);
@@ -498,6 +496,12 @@ impl Core {
                 out["permissionDecision"] = "allow".into();
             }
             return json!({ "hookSpecificOutput": out });
+        }
+        if relay::ON && EDITS.contains(&tool) {
+            return match self.edits_project(args, input) {
+                true => deny(&format!("Nothing was changed. {}", relay::HOW)),
+                false => Value::Null,
+            };
         }
         if EDITS.contains(&tool) {
             let Some(path) = self.path_in(args, input) else { return Value::Null };
@@ -546,7 +550,10 @@ impl Core {
         let call = input["tool_use_id"].as_str().unwrap_or_default();
         let command = args["command"].as_str().map_or_else(|| args.to_string(), String::from);
         let dir = self.dir_of(input);
-        self.shells.push(Shell::new(key, call, &command, &dir, since));
+        let mut shell = Shell::new(key, call, &command, &dir, since);
+        // One that was not would have been refused. Tools of other servers may write anywhere.
+        shell.confined = relay::ON && input["tool_name"] == "Bash";
+        self.shells.push(shell);
     }
 
     pub fn dir_of(&self, input: &Value) -> PathBuf {
@@ -557,6 +564,16 @@ impl Core {
         let path = args["file_path"].as_str().or_else(|| args["notebook_path"].as_str())?;
         let cwd = input["cwd"].as_str().map_or(self.repo.root.clone(), Into::into);
         self.tree.relative(&cwd.join(path))
+    }
+
+    /// Whether a file tool is about to change something that is not ignored, also by way of a
+    /// link.
+    fn edits_project(&mut self, args: &Value, input: &Value) -> bool {
+        let named = self.path_in(args, input);
+        let path = args["file_path"].as_str().or_else(|| args["notebook_path"].as_str());
+        let real = path.and_then(|p| self.dir_of(input).join(p).canonicalize().ok());
+        let real = real.and_then(|p| self.tree.relative(&p));
+        named.into_iter().chain(real).any(|p| !self.tree.ignored(&p))
     }
 
     /// The same tool call, in the private directory of a hidden branch.
@@ -774,8 +791,9 @@ impl Core {
         let find =
             |core: &Core| core.model.versions(path, 8).into_iter().find(|(_, text)| fits(text));
         let mut found = find(self);
-        if found.is_none() {
-            // Saved by somebody just before, and not noticed yet.
+        let newest = self.model.content(&self.model.merged(), path);
+        if found.is_none() || found.as_ref().map(|f| &f.1) != newest.as_ref() {
+            // Saved by somebody just before, and not noticed yet. It may be as it was once before.
             self.sync_paths(&BTreeSet::from([path.to_string()]));
             found = find(self).or_else(|| {
                 let at = self.model.merged();
@@ -849,8 +867,9 @@ impl Core {
         let agent = &self.agents[key];
         let (branch, name) = (agent.branch.clone(), agent.name.clone());
         // In a copy already, or a search that prints columns.
-        let other = ["cfork check", "cfork land", "--column", "--vimgrep"];
-        if self.private.contains_key(&branch) || other.iter().any(|o| command.contains(o)) {
+        let other = relay::calls(command, &["check", "land"])
+            || ["--column", "--vimgrep"].iter().any(|o| command.contains(o));
+        if self.private.contains_key(&branch) || other {
             return;
         }
         let merged = self.model.merged();
@@ -866,24 +885,50 @@ impl Core {
             let blame = self.model.blame(&merged, &path);
             let Some(why) = line.checked_sub(1).and_then(|l| blame.get(l)) else { continue };
             let Some((edit, meta)) = self.model.edit(why.edit) else { continue };
-            let own = edit.by.branch == branch || meta.may.contains(&name);
-            if own || edit.by.branch == "git" || self.model.landed.contains(&why.edit) {
+            let of = self.model.branch_of(why.edit).unwrap_or(&edit.by.branch);
+            let own = [of, &edit.by.branch].contains(&&branch[..]) || meta.may.contains(&name);
+            if own || of == "git" || self.model.landed.contains(&why.edit) {
                 continue;
             }
-            let theirs = edit.by.branch.clone();
-            let (now, who) = (util::now_ms(), edit.by.author.clone());
+            let theirs = of.to_string();
+            let (now, who) = (util::now_ms(), self.author_of(why.edit));
             let told = self.hinted.entry((key.into(), theirs)).or_insert(0);
             if now - std::mem::replace(told, now) < 600_000 {
                 return;
             }
             let text = format!(
                 "{path}:{line}, where that command found an error, is unfinished work of {who}. You \
-                 need not wait for it or work around it: `cfork check --mine -- <command>` runs the \
-                 same on your work and what it needs, without what others have not finished."
+                 need not wait for it or work around it: `{CFORK} check --mine -- <command>` runs \
+                 the same on your work and what it needs, without what others have not finished."
             );
             self.agents.get_mut(key).expect("identified").push(Item::News(text));
             return;
         }
+    }
+
+    /// "Read-only file system" doesn't say what to do instead. Once in a while is enough.
+    fn met_read_only(&mut self, key: &str, args: &Value, output: &str) {
+        const SIGNS: &[&str] =
+            &["Read-only file system", "read-only file system", "EROFS", "os error 30"];
+        let command = args["command"].as_str().unwrap_or_default();
+        // In a copy already.
+        let other = relay::calls(command, &["check", "run"])
+            || self.private.contains_key(&self.agents[key].branch);
+        if other || !SIGNS.iter().any(|s| output.contains(s)) {
+            return;
+        }
+        let now = util::now_ms();
+        let told = self.hinted.entry((key.into(), "read-only".into())).or_insert(0);
+        if now - *told < 300_000 {
+            return;
+        }
+        *told = now;
+        let text = format!(
+            "Your commands see this project read-only. {} For a build or test that writes to the \
+             project: `{CFORK} check merged -- <command>`.",
+            relay::HOW
+        );
+        self.agents.get_mut(key).expect("identified").push(Item::News(text));
     }
 
     pub fn take_pending(&mut self, call: &str) -> Option<Pending> {
@@ -897,9 +942,12 @@ impl Core {
         taken
     }
 
-    /// Applies edits the harness refused because the file had changed in the meantime.
+    /// Applies edits the harness refused because the file had changed in the meantime. Not in the
+    /// relay build: there it would have been refused anyway, and the agent is told how to ask.
     fn recover_refused(&mut self, key: &str, calls: &Value) -> (Option<String>, BTreeSet<String>) {
         let mut paths = BTreeSet::new();
+        let mut to_ask: BTreeSet<String> = BTreeSet::new();
+        let by_asking = relay::ON && !self.private.contains_key(&self.agents[key].branch);
         for call in calls.as_array().into_iter().flatten() {
             let id = call["tool_use_id"].as_str().unwrap_or_default();
             let tool = call["tool_name"].as_str().unwrap_or_default();
@@ -910,6 +958,9 @@ impl Core {
             let text = response.as_str().unwrap_or_default();
             if tool == "Bash" {
                 self.stopped_by_others(key, args, text);
+                if relay::ON {
+                    self.met_read_only(key, args, text);
+                }
             }
             let refused = text.starts_with("<tool_use_error>")
                 && ["modified since read", "String to replace not found", "content has changed"]
@@ -920,7 +971,9 @@ impl Core {
             }
             let path = args["file_path"].as_str().map(Path::new);
             let path = path.and_then(|p| self.tree.relative(&self.repo.root.join(p)));
-            if let Some(path) = path {
+            if by_asking {
+                to_ask.extend(path.filter(|p| !self.tree.ignored(p)));
+            } else if let Some(path) = path {
                 let done = self.apply_to_copy(key, &path, tool, args, id, "recovered");
                 let what = match done {
                     Some(false) => "applied",
@@ -933,6 +986,15 @@ impl Core {
                     paths.insert(path);
                 }
             }
+        }
+        if !to_ask.is_empty() {
+            let names = to_ask.into_iter().collect::<Vec<_>>().join(", ");
+            let text = format!(
+                "Nothing was changed in {names}. Don't read it again to repeat that: Edit and Write \
+                 are refused here in any case. {}",
+                relay::HOW
+            );
+            return (Some(text), paths);
         }
         let first = (!paths.is_empty()).then(|| {
             let names: Vec<&str> = paths.iter().map(|p: &String| &p[..]).collect();
@@ -967,8 +1029,15 @@ impl Core {
         let home = self.model.home(&agent.branch);
         let mut copies: Vec<(At, Vec<u8>)> = Vec::new();
         let know = agent.knows.get(path);
-        for c in know.iter().flat_map(|k| k.copies()) {
-            copies.push((c.at.clone(), c.text.clone().into_bytes()));
+        let whole = args["content"].as_str().filter(|_| tool == "Write");
+        if let Some(text) = whole {
+            let last = self.last_edit(&by, path, self.model.pos());
+            let from = know.iter().flat_map(|k| k.bases(text.as_bytes()));
+            let from = from.filter(|c| c.at.pos >= last || c.at.plus.contains(&last));
+            copies.extend(from.map(|c| (c.at.clone(), c.text.clone().into_bytes())));
+        } else {
+            let all = know.iter().flat_map(|k| k.copies());
+            copies.extend(all.map(|c| (c.at.clone(), c.text.clone().into_bytes())));
         }
         if let Some(text) = self.model.content(&home, path) {
             copies.push((home.clone(), text));
@@ -1020,7 +1089,8 @@ impl Core {
         };
         let from = self.model.pos();
         let meta = Meta { how: how.into(), call: Some(call.into()), ..Meta::default() };
-        let change = Change::Write { path, bytes: &new, exec: None };
+        let exec = (relay::ON && args["executable"] == true).then_some(true);
+        let change = Change::Write { path, bytes: &new, exec };
         let done = match self.apply(Some(key), &by, change, seen.as_ref(), meta) {
             Ok(done) => done,
             Err(e) => {
@@ -1071,7 +1141,7 @@ impl Core {
             Item::Clash { loser, lost } => *lost && open.contains(loser),
             Item::Tell { .. } | Item::Todo(_) => true,
             Item::Issue(key) => self.issues.contains_key(key),
-            Item::News(_) | Item::Presence { .. } | Item::Left(_) => false,
+            Item::News(_) | Item::Presence { .. } | Item::Helper { .. } | Item::Left(_) => false,
         });
         // A text that somebody waits for must not become an answer to our notes.
         if urgent
@@ -1110,7 +1180,10 @@ impl Core {
                 Item::Tell { from, text, to: None } => {
                     Item::Tell { from, text, to: Some(name.clone()) }
                 }
-                Item::News(_) | Item::Presence { .. } | Item::Clash { lost: false, .. } => continue,
+                Item::News(_)
+                | Item::Presence { .. }
+                | Item::Helper { .. }
+                | Item::Clash { lost: false, .. } => continue,
                 item => item,
             };
             if let Some(agent) = self.agents.get_mut(&lead).filter(|_| lead != key) {
@@ -1174,6 +1247,15 @@ fn context(event: &str, parts: Vec<String>) -> Value {
     }})
 }
 
+/// Keeps a tool from running, and tells the agent why.
+pub fn deny(reason: &str) -> Value {
+    json!({ "hookSpecificOutput": {
+        "hookEventName": "PreToolUse",
+        "permissionDecision": "deny",
+        "permissionDecisionReason": reason,
+    }})
+}
+
 /// Git commands that act on the whole folder would take everybody's work along. People run them
 /// themselves; an agent is told what to do instead.
 fn git_guard(
@@ -1181,12 +1263,13 @@ fn git_guard(
     dir: &Path,
     root: &Path,
     (branch, name): (&str, &str),
+    by_hand: &dyn Fn(&str) -> bool,
 ) -> Option<String> {
     // A subagent shares the branch with others, whose work it is not to take away.
     let hide = if name == branch {
-        format!("cfork hide {branch}")
+        format!("{CFORK} hide {branch}")
     } else {
-        format!("`cfork log {name}` lists your edits, and `cfork hide e12` takes one out")
+        format!("`{CFORK} log {name}` lists your edits, and `{CFORK} hide e12` takes one out")
     };
     if command.contains("CFORK_ALLOW_GIT=1") {
         return None;
@@ -1204,21 +1287,33 @@ fn git_guard(
             continue;
         }
         let has = |w: &str| words.contains(&w);
+        // Landing itself asks for this where it can't merge a file into HEAD.
+        let asked_for = |file: &&str| {
+            let path = shell::clean(&dir.join(file));
+            let path = path.strip_prefix(root).ok().and_then(Path::to_str);
+            !file.starts_with(':') && !file.contains(['*', '?']) && path.is_some_and(by_hand)
+        };
         let instead = match words.first().copied() {
+            Some("commit")
+                if only_files(&words[1..]).is_some_and(|files| files.iter().all(asked_for)) =>
+            {
+                continue;
+            }
             Some("commit") => format!(
                 "git commit would commit every agent's work. Commit yours with: \
-                 cfork land {name} -m \"message\""
+                 {CFORK} land {name} -m \"message\""
             ),
             Some("stash") if !has("list") && !has("show") => format!(
                 "git stash would take away every agent's work. To test without yours, run the \
-                 command on a copy: cfork check --without {branch} -- <command>"
+                 command on a copy: {CFORK} check --without {branch} -- <command>"
             ),
             Some("reset") if has("--hard") || has("--merge") || has("--keep") => format!(
                 "git reset --hard would discard every agent's work. To withdraw yours: \
                  {hide}"
             ),
             Some("clean") if words.iter().any(|w| w.starts_with('-') && w.contains('f')) => {
-                "git clean would delete other agents' new files. Delete your own with rm.".into()
+                let rm = if relay::ON { concat!(cfork!(), " rm") } else { "rm" };
+                format!("git clean would delete other agents' new files. Delete your own with {rm}.")
             }
             Some("checkout" | "restore") if has(".") || has("*") || has(":/") => format!(
                 "That would revert every agent's work. To withdraw yours: {hide}"
@@ -1238,9 +1333,42 @@ fn git_guard(
     None
 }
 
+/// The files that `git commit` with these arguments takes, if it takes those that it names and
+/// nothing else.
+fn only_files<'a>(args: &[&'a str]) -> Option<Vec<&'a str>> {
+    let mut files = Vec::new();
+    let mut args = args.iter().copied();
+    while let Some(arg) = args.next() {
+        if arg == "--" {
+            files.extend(args.by_ref());
+        } else if let Some(long) = arg.strip_prefix("--") {
+            let (name, value) = long.split_once('=').map_or((long, None), |(n, v)| (n, Some(v)));
+            match name {
+                "message" | "file" | "author" | "date" | "trailer" | "cleanup" => {
+                    value.or_else(|| args.next())?;
+                }
+                "quiet" | "verbose" | "signoff" | "only" | "dry-run" => {}
+                _ => return None,
+            }
+        } else if let Some(short) = arg.strip_prefix('-') {
+            // The rest of the word is the message, or else the next word.
+            let flags = short.trim_start_matches(['q', 'v', 's', 'o']);
+            match flags.strip_prefix(['m', 'F']) {
+                Some("") => drop(args.next()?),
+                Some(_) => {}
+                None if flags.is_empty() && !short.is_empty() => {}
+                None => return None,
+            }
+        } else {
+            files.push(arg);
+        }
+    }
+    (!files.is_empty()).then_some(files)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{git_guard, shown_by};
+    use super::{CFORK, git_guard, shown_by};
     use cfork_core::At;
     use std::path::Path;
 
@@ -1260,7 +1388,21 @@ mod tests {
     #[test]
     fn guarded_git() {
         let root = Path::new("/work/shop");
-        let hit = |c: &str| git_guard(c, root, root, ("mine", "mine")).is_some();
+        let by_hand = |path: &str| matches!(path, "a.md" | "src/b.md");
+        let hit = |c: &str| git_guard(c, root, root, ("mine", "mine"), &by_hand).is_some();
+        // What landing asks for, and nothing beyond it.
+        assert!(!hit("git commit -m x -- a.md"));
+        assert!(!hit("git commit a.md src/b.md -qm 'x y' --trailer 'A: b'"));
+        assert!(!hit("cd src && git commit --message=x b.md ../a.md"));
+        assert!(!hit("git commit -m \"$(cat <<'E'\nx\n\ny\nE\n)\" -- a.md"));
+        assert!(hit("git commit -m a.md"));
+        assert!(hit("git commit -m x -- a.md c.md"));
+        assert!(hit("git commit -am x -- a.md"));
+        assert!(hit("git commit -i -m x a.md"));
+        assert!(hit("git commit --amend -m x a.md"));
+        assert!(hit("git commit -m x ."));
+        assert!(hit("git commit -m x -- '*.md'"));
+        assert!(hit("git commit -m x -- a.md; git commit -m y"));
         assert!(hit("git add -A && git commit -m x"));
         assert!(hit("cd src; git stash; npm test; git stash pop"));
         assert!(hit("git reset --hard HEAD~1"));
@@ -1276,5 +1418,7 @@ mod tests {
         assert!(!hit("cd ../other && git commit -m x"));
         assert!(hit("git -C . commit -m x"));
         assert!(!hit("cd ~/other && git commit -m x"));
+        let said = git_guard("git stash", root, root, ("mine", "mine"), &by_hand).unwrap();
+        assert!(said.contains(&format!(": {CFORK} check --without mine -- ")), "{said}");
     }
 }

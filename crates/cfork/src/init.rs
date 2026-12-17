@@ -1,5 +1,6 @@
 //! Setting a project up for agents, and undoing exactly that.
 
+use crate::relay::{self, cfork};
 use crate::repo::Repo;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -11,13 +12,23 @@ const START: &str = "<!-- clusterfork:start -->";
 const END: &str = "<!-- clusterfork:end -->";
 
 /// From section 9 of the spec.
-const INSTRUCTIONS: &str = "\
+const INSTRUCTIONS: &str = concat!(
+    "\
 You share this worktree with other agents. Clusterfork tells you when their changes affect your work, so don't re-read files just to check.
-- If something breaks that you didn't touch, run `cfork why <file:line>` before fixing it. Someone may be halfway through a change. `cfork check --mine -- <command>` builds or tests your work without what they have not finished.
-- If you change something others use, tell them with `cfork tell`.
+- If something breaks that you didn't touch, run `",
+    cfork!(),
+    " why <file:line>` before fixing it. Someone may be halfway through a change. `",
+    cfork!(),
+    " check --mine -- <command>` builds or tests your work without what they have not finished.
+- If you change something others use, tell them with `",
+    cfork!(),
+    " tell`.
 - If you get a clash note, fix it before moving on.
 - Format only files you changed. A formatter over the whole project rewrites other agents' work.
-- Before you finish, run the project's checks on merged, which is everybody's work together: `cfork check merged -- <command>`.";
+- Before you finish, run the project's checks on merged, which is everybody's work together: `",
+    cfork!(),
+    " check merged -- <command>`."
+);
 
 const EDITORS: &str = "Read|Edit|Write|MultiEdit|NotebookEdit|Bash|mcp__.*";
 /// Event and matcher.
@@ -43,7 +54,11 @@ const CODEX_HOOKS: &[(&str, Option<&str>)] = &[
     ("SessionEnd", None),
 ];
 /// Commands an agent may run without asking.
-const ALLOWED: &[&str] = &["status", "why", "tell", "log", "diff", "yield"];
+const ALLOWED: &[&str] = if relay::ON {
+    &["status", "why", "tell", "log", "diff", "yield", "give", "edit", "write", "rm", "mv"]
+} else {
+    &["status", "why", "tell", "log", "diff", "yield", "give"]
+};
 
 /// A file as it was before and as we left it. If it is still as we left it, removal restores it
 /// to the byte; otherwise only our parts are taken out.
@@ -55,8 +70,17 @@ struct Touched {
 }
 
 /// Files that hold the path of cfork on this computer and stay out of Git.
-pub const OWN: &[&str] =
-    &[".claude/settings.local.json", ".codex/hooks.json", ".codex/rules/clusterfork.rules"];
+pub const OWN: &[&str] = if relay::ON {
+    &[
+        ".claude/settings.local.json",
+        ".codex/hooks.json",
+        ".codex/rules/clusterfork.rules",
+        // There each project gets one, so that agents have tools to ask with.
+        ".mcp.json",
+    ]
+} else {
+    &[".claude/settings.local.json", ".codex/hooks.json", ".codex/rules/clusterfork.rules"]
+};
 
 pub struct Options {
     pub codex: bool,
@@ -145,6 +169,14 @@ fn record(repo: &Repo) -> PathBuf {
     repo.state().join("installed.json")
 }
 
+fn instructions() -> String {
+    if relay::ON {
+        format!("{INSTRUCTIONS}\n- {}", relay::ONLY_BY_ASKING)
+    } else {
+        INSTRUCTIONS.into()
+    }
+}
+
 pub fn install(repo: &Repo, options: &Options) -> Result<Vec<String>> {
     let mut touched: Vec<Touched> = Vec::new();
     let mut said = Vec::new();
@@ -182,7 +214,10 @@ pub fn install(repo: &Repo, options: &Options) -> Result<Vec<String>> {
             *allow = json!([]);
         }
         let allow = allow.as_array_mut().expect("made one");
-        let rules = ALLOWED.iter().map(|c| format!("Bash(cfork {c}:*)"));
+        // In the relay build agents can call it either way, see `relay::NAMES`.
+        let names: &[&str] = if relay::ON { &relay::NAMES } else { &[relay::CFORK] };
+        let rules = |n| ALLOWED.iter().map(move |c| format!("Bash({n} {c}:*)"));
+        let rules = names.iter().flat_map(rules);
         let rules = rules.chain(options.mcp.then(|| "mcp__cfork".into()));
         for rule in rules {
             if !allow.iter().any(|a| *a == rule) {
@@ -240,7 +275,7 @@ pub fn install(repo: &Repo, options: &Options) -> Result<Vec<String>> {
                     o if o.ends_with('\n') => "\n",
                     _ => "\n\n",
                 };
-                Ok(format!("{old}{gap}{START}\n{INSTRUCTIONS}\n{END}\n"))
+                Ok(format!("{old}{gap}{START}\n{}\n{END}\n", instructions()))
             })?;
             said.push(format!("instructions for agents in {name}"));
         }
@@ -374,10 +409,9 @@ fn take_out(now: &str, t: &Touched) -> Result<String> {
             list.retain(|e| {
                 !e["hooks"].as_array().is_some_and(|h| {
                     h.iter().any(|h| {
-                        h["command"].as_str().is_some_and(|c| {
-                            let c = c.strip_suffix(" codex").unwrap_or(c);
-                            c.ends_with("cfork hook") || c.ends_with("cfork' hook")
-                        })
+                        let command = h["command"].as_str();
+                        command
+                            .is_some_and(|c| relay::is_hook(c.strip_suffix(" codex").unwrap_or(c)))
                     })
                 })
             });
@@ -392,7 +426,8 @@ fn take_out(now: &str, t: &Touched) -> Result<String> {
         if let Some(list) = list.and_then(Value::as_array_mut) {
             list.retain(|r| {
                 let ours = r.as_str().is_some_and(|r| {
-                    r.starts_with("Bash(cfork ") || r == "mcp__cfork" || r == "cfork"
+                    let rule = |n: &&str| r.starts_with(&format!("Bash({n} "));
+                    relay::NAMES.iter().any(rule) || r == "mcp__cfork" || r == "cfork"
                 });
                 !ours || old.contains(r)
             });

@@ -1,13 +1,16 @@
 //! Asking the daemon, and starting it if there is none.
 
 use crate::daemon::{Request, Response, build, program, replaced};
+use crate::hooks::{EDITS, deny};
+use crate::relay::{self, CFORK, cfork};
 use crate::repo::Repo;
-use crate::shell::PASSED_ON;
+use crate::shell::{self, PASSED_ON};
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::ExitStatusExt;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -25,6 +28,7 @@ pub fn environment() -> Value {
         "AI_AGENT",
         "T3CODE_THREAD_ID",
         "T3CODE_CLI_PATH",
+        relay::CONFINED,
     ];
     let vars =
         names.iter().filter_map(|n| Some((n.to_string(), Value::String(std::env::var(n).ok()?))));
@@ -54,6 +58,12 @@ pub fn begun() -> Instant {
 
 /// How long to ask again if it is not clear who is asking.
 const UNCLEAR: Duration = Duration::from_millis(1500);
+
+/// A daemon that an agent's command started would see the project read-only as well, and it serves
+/// everybody. Hooks start it, and one that is being replaced is there again in a moment.
+const COMES_BACK: Duration = Duration::from_secs(3);
+const NOT_FROM_HERE: &str = "Clusterfork's daemon is not running, and a command of an agent can't \
+                             start it. Run the command again: the next step starts it";
 
 pub fn ask(repo: &Repo, name: &str, args: Value) -> Result<Response> {
     let until = Instant::now() + UNCLEAR;
@@ -90,6 +100,7 @@ pub fn ask_within(
         bail!("cfork was updated while this was running; start it again");
     }
     let until = Instant::now() + time;
+    let patience = Instant::now() + COMES_BACK;
     while Instant::now() < until {
         let request =
             Request { build: build(), name: name.into(), args: args.clone(), env: env.clone() };
@@ -125,6 +136,9 @@ pub fn ask_within(
         }
         if !response.outdated {
             return Ok(response);
+        }
+        if Instant::now() > patience && relay::is_confined(&repo.root) {
+            bail!(NOT_FROM_HERE);
         }
         // The old one is on its way out; its lock tells when it has gone.
         std::thread::sleep(Duration::from_millis(20));
@@ -192,13 +206,23 @@ pub(crate) fn connect(repo: &Repo, until: Instant) -> Result<UnixStream> {
         Err(_) => {}
     }
     if !repo.initialised() {
-        bail!("Clusterfork is not set up in {}; run `cfork init`", repo.root.display());
+        bail!("Clusterfork is not set up in {}; run `{CFORK} init`", repo.root.display());
     }
     start(repo, false, until)
 }
 
 /// Starts a daemon and waits until it answers.
 pub fn start(repo: &Repo, create: bool, until: Instant) -> Result<UnixStream> {
+    if relay::is_confined(&repo.root) {
+        let until = until.min(Instant::now() + COMES_BACK);
+        while Instant::now() < until {
+            if let Ok(stream) = dial(repo) {
+                return Ok(stream);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        bail!(NOT_FROM_HERE);
+    }
     let state = repo.state();
     std::fs::create_dir_all(&state)?;
     let log_path = state.join("daemon.log");
@@ -226,6 +250,7 @@ pub fn start(repo: &Repo, create: bool, until: Instant) -> Result<UnixStream> {
             "CLAUDECODE",
             "CLAUDE_PID",
             "AI_AGENT",
+            relay::CONFINED,
         ] {
             command.env_remove(var);
         }
@@ -260,14 +285,67 @@ pub fn start(repo: &Repo, create: bool, until: Instant) -> Result<UnixStream> {
     }
 }
 
-/// Has every shell of the session say whose it is. A session that goes on has the same file.
-fn pass_on(file: &std::path::Path) -> std::io::Result<()> {
-    let before = std::fs::read_to_string(file).unwrap_or_default();
-    if before.contains(PASSED_ON) {
-        return Ok(());
+/// Has every shell of the session say whose it is, and in the relay build first get the project
+/// read-only. A session that goes on has the same file.
+fn pass_on(file: &Path, repo: &Repo) -> Result<()> {
+    let mut ours = String::new();
+    if relay::ON {
+        let text = |p: &Path| p.to_str().map(String::from).context("a path that is not text");
+        ours = shell::confining(&text(&repo.root)?, &text(&program().0)?);
     }
-    let end = if before.is_empty() || before.ends_with('\n') { "" } else { "\n" };
-    std::fs::write(file, format!("{before}{end}{PASSED_ON}"))
+    ours.push_str(PASSED_ON);
+    let before = std::fs::read_to_string(file).unwrap_or_default();
+    let after = shell::in_front(&before, &ours);
+    if after != before {
+        std::fs::write(file, after)?;
+    }
+    Ok(())
+}
+
+// ---- what the relay build refuses without asking the daemon ----
+
+/// Is there as long as the commands of a session can't write to the project. Not left to the
+/// daemon: it may not have heard of the beginning, and it forgets agents.
+fn confined_note(repo: &Repo, args: &Value) -> PathBuf {
+    let session = args["session_id"].as_str().unwrap_or_default();
+    repo.state().join("confined").join(crate::util::hash(session.as_bytes()))
+}
+
+fn note_confined(repo: &Repo, args: &Value, is: bool) {
+    let note = confined_note(repo, args);
+    // Without the note the session's commands are refused, so nothing is lost if this fails.
+    let _ = match note.parent().filter(|_| is) {
+        Some(dir) => std::fs::create_dir_all(dir).and_then(|()| std::fs::write(&note, "")),
+        None => std::fs::remove_file(&note),
+    };
+}
+
+/// Why this tool call must not run, since what it did to the project would be nobody's.
+fn refusal(repo: &Repo, args: &Value, codex: bool) -> Option<&'static str> {
+    let tool = args["tool_name"].as_str()?;
+    if codex {
+        return matches!(tool, "Bash" | "apply_patch").then_some(concat!(
+            "Nothing was run. This is the relay build of Clusterfork, which works with Claude Code \
+             only: what Codex does here could not be kept from changing files unseen. Tell the \
+             person. `",
+            cfork!(),
+            " init --remove` takes this build out of the project.",
+        ));
+    }
+    (tool == "Bash" && !confined_note(repo, args).is_file()).then_some(
+        "Nothing was run. This session began before Clusterfork was set up here, so its commands \
+         could change files unseen. Only the person can do something about it: end the session and \
+         start it again in this project, `claude --resume` goes on with it.",
+    )
+}
+
+/// Whether a file tool is about to change something in the project.
+fn edits_project(repo: &Repo, args: &Value) -> bool {
+    let input = &args["tool_input"];
+    let path = input["file_path"].as_str().or(input["notebook_path"].as_str());
+    let dir = Path::new(args["cwd"].as_str().unwrap_or_default());
+    args["tool_name"].as_str().is_some_and(|t| EDITS.contains(&t))
+        && path.is_some_and(|p| dir.join(p).starts_with(&repo.root))
 }
 
 // ---- `cfork hook` ----
@@ -293,12 +371,29 @@ pub fn hook(codex: bool) {
     let mut env = environment();
     env["CFORK_HARNESS"] = if codex { "codex" } else { "claude" }.into();
     let event = args["hook_event_name"].as_str().unwrap_or_default();
-    if !codex
-        && event == "SessionStart"
-        && let Some(file) = std::env::var_os("CLAUDE_ENV_FILE")
+    if !codex && event == "SessionStart" {
+        let file = std::env::var_os("CLAUDE_ENV_FILE");
+        let done = file.map(|file| pass_on(file.as_ref(), &repo).is_ok());
+        if let Some(done) = done {
+            // Without it the daemon looks at the shells itself.
+            env["CFORK_PASSED_ON"] = done.into();
+        }
+        // After a compaction the commands still have what they had.
+        if relay::ON && (done.is_some() || args["source"] != "compact") {
+            note_confined(&repo, &args, done == Some(true));
+        }
+    }
+    if relay::ON && event == "SessionEnd" {
+        note_confined(&repo, &args, false);
+    }
+    if relay::ON
+        && event == "PreToolUse"
+        && let Some(why) = refusal(&repo, &args, codex)
     {
-        // Without it the daemon looks at the shells itself.
-        env["CFORK_PASSED_ON"] = pass_on(file.as_ref()).is_ok().into();
+        let mut out = deny(why);
+        out["systemMessage"] = why.into();
+        println!("{out}");
+        return;
     }
     if codex && event == "UserPromptSubmit" {
         // The daemon may have another PATH, or none of the person's settings.
@@ -345,6 +440,10 @@ pub fn hook(codex: bool) {
             Err(e) if e.is::<HungUp>() && Instant::now() < until => {}
             Err(_) => break,
         }
+    }
+    if relay::ON && event == "PreToolUse" && edits_project(&repo, &args) {
+        let why = "Nothing was changed, because Clusterfork's daemon gave no answer. Try again.";
+        println!("{}", deny(why));
     }
     // The daemon hears of it later, so that the edit keeps its author. What comes before a tool
     // is only of use in time.

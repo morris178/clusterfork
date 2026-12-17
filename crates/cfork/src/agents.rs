@@ -19,12 +19,9 @@ pub struct Know {
     pub mind: Copy,
     /// Versions before that. A model sometimes works from these.
     pub older: Vec<Copy>,
-    /// Which other branches it was told are in this file, and when.
+    /// Which other branches it was told are in this file, and when. That is said once.
     #[serde(default)]
     pub told: BTreeMap<String, i64>,
-    /// Definitions it was told are not what it read any more.
-    #[serde(default)]
-    pub outdated: BTreeSet<String>,
     /// It has not read the file. Something it uses changed there, and it is about to hear of it.
     #[serde(default)]
     pub unread: bool,
@@ -32,13 +29,11 @@ pub struct Know {
 
 impl Know {
     pub fn new(mind: Copy) -> Know {
-        let (told, outdated) = (BTreeMap::new(), BTreeSet::new());
-        Know { mind, older: vec![], told, outdated, unread: false }
+        Know { mind, older: vec![], told: BTreeMap::new(), unread: false }
     }
 
     pub fn update(&mut self, mind: Copy) {
         let old = std::mem::replace(&mut self.mind, mind);
-        self.outdated.clear();
         self.older.retain(|c| c.text != old.text);
         if old.text != self.mind.text {
             self.older.insert(0, old);
@@ -48,6 +43,15 @@ impl Know {
 
     pub fn copies(&self) -> impl Iterator<Item = &Copy> {
         std::iter::once(&self.mind).chain(&self.older)
+    }
+
+    /// The versions that writing this whole text can have started from. Whoever writes exactly an
+    /// older one puts it back on purpose, and did not start from there.
+    pub fn bases(&self, text: &[u8]) -> impl Iterator<Item = &Copy> {
+        self.copies()
+            .enumerate()
+            .filter(move |(i, c)| *i == 0 || c.text.as_bytes() != text)
+            .map(|c| c.1)
     }
 }
 
@@ -62,8 +66,11 @@ pub enum Item {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         to: Option<String>,
     },
-    /// Somebody else is at work in a file it has opened.
+    /// Somebody else is at work in a file it changes.
     Presence { branch: String, path: String },
+    /// A new file that several others use already. Skipped if the agent has found it by itself
+    /// before delivery.
+    Helper { path: String, by: String },
     /// Something that happened to the agent's branch. Nothing to do about it.
     News(String),
     /// The same, but the agent has to act on it.
@@ -171,6 +178,9 @@ pub struct Agent {
     /// Branches and files it was told its own edits build on.
     #[serde(default)]
     pub leans: BTreeSet<(String, String)>,
+    /// New shared helpers it was told of. Each of them once.
+    #[serde(default)]
+    pub helpers: BTreeSet<String>,
     #[serde(default)]
     pub hooks: Hooks,
     /// It has used a tool. Those that an older cfork knew all count.

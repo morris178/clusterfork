@@ -71,6 +71,10 @@ impl Core {
     /// before it started a helper is there for that helper.
     pub fn is_finished(&self, edit: Id, me: &str) -> bool {
         let Some((e, meta)) = self.model.edit(edit) else { return true };
+        // Its author said so.
+        if self.model.given_to(edit).is_some() {
+            return true;
+        }
         let one = [e.by.author.clone()];
         let names = if e.by.author == UNATTRIBUTED { &meta.may[..] } else { &one };
         let before = || {
@@ -244,7 +248,11 @@ impl Core {
         needs
     }
 
+    /// Whom to turn to about an edit: who wrote it, or got it to commit.
     pub fn author_of(&self, edit: Id) -> String {
+        if let Some(to) = self.model.given_to(edit) {
+            return to.into();
+        }
         self.model.edit(edit).map_or_else(String::new, |(e, meta)| match &e.by.author[..] {
             UNATTRIBUTED if !meta.may.is_empty() => meta.may.join(" or "),
             author => author.to_string(),
@@ -291,7 +299,9 @@ impl Core {
         let person = |edit: Id| {
             let found = self.model.edit(edit);
             let mine = found.is_some_and(|(e, meta)| {
-                e.by.author == me || e.by.branch == me || meta.may.iter().any(|m| m == me)
+                e.by.author == me
+                    || self.model.branch_of(edit) == Some(me)
+                    || meta.may.iter().any(|m| m == me)
             });
             if mine { None } else { Some(self.author_of(edit)) }
         };
@@ -417,9 +427,13 @@ pub struct Failure {
 }
 
 /// Runs something in a copy.
-pub fn run(dir: &Path, command: &mut Command) -> Result<(ExitStatus, Failure)> {
+pub fn run(
+    dir: &Path,
+    command: &mut Command,
+    watch: Option<crate::output::Watch<'_>>,
+) -> Result<(ExitStatus, Failure)> {
     crate::builds::environment(command, dir);
-    let (status, lines) = crate::output::run(command.current_dir(dir))?;
+    let (status, lines) = crate::output::run(command.current_dir(dir), watch)?;
     if status.success() {
         return Ok((status, Failure::default()));
     }

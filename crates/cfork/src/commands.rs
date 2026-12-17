@@ -1,16 +1,20 @@
 //! What the command line and the MCP server ask of the daemon.
 
 use crate::agents::{Agent, Copy, Harness, Item};
-use crate::core::{Core, UNATTRIBUTED, apply_tool};
+use crate::core::{Core, UNATTRIBUTED};
 use crate::measure::Measure;
-use crate::model::{self, Change};
-use crate::store::{Entry, Meta};
+use crate::model;
+use crate::relay::CFORK;
+use crate::store::Entry;
 use crate::util::{self, ago, plural, show};
 use anyhow::{Context, Result, anyhow, bail};
 use cfork_core::{At, Event, Id, Kind, Target};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+
+/// Over MCP it is never the person who asks.
+pub const NO_SESSION: &str = "no session: CLAUDE_CODE_SESSION_ID or CFORK_SESSION is not set";
 
 pub struct Reply {
     pub text: String,
@@ -31,9 +35,15 @@ impl Core {
             self.app_health(args)?;
             return say("ok");
         }
+        // A background landing also asks while it tests, in case it was cancelled.
+        if name == "land_waited" {
+            return self.land_waited(args["waited"].as_str().context("waited")?, env);
+        }
+        // Who has asked for a run is known from its start.
+        let runs = ["run_prepare", "run_finish"];
         let looks = ["ping", "status", "why", "doctor", "report", "stop"];
         let caller = match self.caller(args, env) {
-            Err(_) if looks.contains(&name) => None,
+            Err(_) if looks.contains(&name) || runs.contains(&name) => None,
             caller => caller?,
         };
         let me = match &caller {
@@ -77,12 +87,16 @@ impl Core {
             "yield" => self.yield_(&author, &me, text("clash")),
             "try" => self.try_hidden(caller.as_deref(), &author, args["name"].as_str()),
             "copy" => self.copy_named(args, &me, &author),
-            "land_prepare" => self.land_prepare(args, &me),
-            "land_finish" => self.land_finish(args, &author),
+            "land_prepare" => self.land_prepare(args, &me, caller, &author, env),
+            "land_finish" => self.finish_test(args, &author, env),
             "land_after" => self.land_after(args, &me, caller, &author),
+            "land_ask" => self.land_ask(args, &me, caller, &author),
+            "give" => self.give(args, &me, &author),
             "land_cancel" => self.land_cancel(args, &me),
-            "land_waited" => self.land_waited(text("waited")),
-            "land_failed" => self.land_failed(args),
+            "land_failed" => {
+                self.check_worker(text("waited"), env)?;
+                self.land_failed(args)
+            }
             "check_prepare" => self.check_prepare(args, &me),
             "whose" => self.whose(args, &me),
             "eject" => self.eject(text("to")),
@@ -95,26 +109,36 @@ impl Core {
                 self.stopping = true;
                 say("stopped")
             }
-            "read" | "edit" | "write" => {
-                let key = caller.ok_or_else(|| {
-                    anyhow!("no session: CLAUDE_CODE_SESSION_ID or CFORK_SESSION is not set")
-                })?;
-                let mut text = match name {
-                    "read" => self.read(&key, args)?,
-                    _ => self.write(&key, name, args)?,
-                };
-                // With hooks the notes come with the batch; without them this is the only way.
-                let agent = &self.agents[&key];
-                if !agent.introduced
-                    && agent.sub.is_none()
-                    && let Some(news) = self.deliver(&key)
-                {
-                    text = format!("{text}\n\n{news}");
-                }
-                say(text)
+            #[cfg(feature = "relay")]
+            "edit" | "write" | "delete" | "move" | "run_start" | "run_prepare" | "run_finish" => {
+                self.request(name, args, caller)
+            }
+            #[cfg(not(feature = "relay"))]
+            "edit" | "write" => {
+                let key = caller.context(NO_SESSION)?;
+                let text = self.write(&key, name, args)?;
+                self.with_news(&key, text)
+            }
+            "read" => {
+                let key = caller.context(NO_SESSION)?;
+                let text = self.read(&key, args)?;
+                self.with_news(&key, text)
             }
             other => bail!("this daemon does not know `{other}`"),
         }
+    }
+
+    /// An answer over MCP. With hooks the notes come with the batch; without them this is the only
+    /// way.
+    pub fn with_news(&mut self, key: &str, mut text: String) -> Result<Reply> {
+        let agent = &self.agents[key];
+        if !agent.introduced
+            && agent.sub.is_none()
+            && let Some(news) = self.deliver(key)
+        {
+            text = format!("{text}\n\n{news}");
+        }
+        say(text)
     }
 
     /// The agent of this name; of several, the one at work.
@@ -183,6 +207,19 @@ impl Core {
         let names: BTreeMap<_, _> = files.iter().map(|(p, f)| (*f, p.clone())).collect();
         let head = self.model.head.as_deref().map_or("no commit yet", |h| &h[..h.len().min(9)]);
         let mut out = format!("{} is the merged view, on {head}\n", self.repo.root.display());
+        let testing = self.testing_branch();
+        if let Some(branch) = testing {
+            out.push_str(&format!("  {branch} is testing the next commit\n"));
+        }
+        let queued: Vec<_> = self
+            .waiting
+            .iter()
+            .filter(|w| w.queued() && Some(w.branch.as_str()) != testing)
+            .map(|w| &w.branch)
+            .collect();
+        for branch in &queued {
+            out.push_str(&format!("  {branch} queued to land\n"));
+        }
         let mut branches: BTreeSet<String> = self.model.branches().cloned().collect();
         let agents = self.agents.values().filter(|a| a.live() && a.counts());
         branches.extend(agents.map(|a| a.branch.clone()));
@@ -227,7 +264,11 @@ impl Core {
                 "files": paths,
                 "private": self.private.get(&branch).map(|t| t.root.clone()),
                 "thread": agent.and_then(|a| a.thread.clone()),
-                "lands_after": self.waiting.iter().find(|w| w.branch == branch).map(|w| &w.after),
+                "lands_after": self.waiting.iter()
+                    .find(|w| w.branch == branch && w.asked.is_empty() && !w.queued()).map(|w| &w.after),
+                "asked": self.waiting.iter()
+                    .find(|w| w.branch == branch && !w.asked.is_empty())
+                    .map(|w| format!("{} of {}", self.labels(&w.asked), w.after)),
             }));
         }
         if rows.is_empty() {
@@ -264,6 +305,9 @@ impl Core {
             if let Some(after) = r["lands_after"].as_str() {
                 notes.push(format!("lands after {after}"));
             }
+            if let Some(asked) = r["asked"].as_str() {
+                notes.push(format!("asked for {asked} to land"));
+            }
             if let Some(last) = r["last"].as_i64() {
                 let state = match r["state"].as_str().unwrap_or_default() {
                     "ended" if r["started_by"].is_string() => "finished",
@@ -279,7 +323,7 @@ impl Core {
         let clashes = self.model.clashes();
         let mut open = Vec::new();
         for c in &clashes {
-            let branch = |id: Id| self.model.edit(id).map(|(e, _)| e.by.branch.clone());
+            let branch = |id: Id| self.model.branch_of(id).map(String::from);
             let mut winners: Vec<String> = c.winners.iter().filter_map(|&w| branch(w)).collect();
             winners.dedup();
             let (id, place) = (self.clash_id(c.loser), self.place(c));
@@ -326,7 +370,7 @@ impl Core {
             "warnings": warnings,
             "root": self.repo.root, "head": self.model.head, "position": merged.pos,
             "branches": rows, "clashes": open, "messages": messages, "stuck": self.stuck,
-            "broken": broken,
+            "broken": broken, "testing": testing, "queued": queued,
         });
         Ok(Reply { text: out, data })
     }
@@ -334,7 +378,7 @@ impl Core {
     fn why(&mut self, place: &str, me: &str) -> Result<Reply> {
         let (path, line) = match place.rsplit_once(':') {
             Some((p, l)) => (p, l.parse::<usize>().with_context(|| format!("line \"{l}\""))?),
-            None => bail!("which line? `cfork why <file>:<line>`"),
+            None => bail!("which line? `{CFORK} why <file>:<line>`"),
         };
         let path = self.tree.relative(&self.repo.root.join(path)).unwrap_or_else(|| path.into());
         let merged = self.model.merged();
@@ -371,9 +415,14 @@ impl Core {
                 )),
                 doing.map(|d| format!(", working on \"{d}\"")).unwrap_or_default(),
             ));
-            if let Some(a) = agent.filter(|a| a.busy()) {
+            let given = self.model.given_to(id);
+            if let Some(to) = given {
+                let to = if to == me { "you" } else { to };
+                out.push_str(&format!("given to {to} to commit\n"));
+            }
+            if let Some(a) = agent.filter(|a| a.busy() && given.is_none()) {
                 out.push_str(&format!(
-                    "{} is still at it (last action {}); ask with `cfork tell {} \"...\"`\n",
+                    "{} is still at it (last action {}); ask with `{CFORK} tell {} \"...\"`\n",
                     a.name,
                     ago(a.last),
                     a.name
@@ -383,6 +432,7 @@ impl Core {
                 out.push_str("already committed\n");
             }
         }
+        out.push_str(&self.how_to_get(&[why.edit].iter().chain(&why.also).copied().collect(), me));
         for l in why.replaced.iter().take(8) {
             out.push_str(&format!("replaced: {}\n", show(l)));
         }
@@ -448,6 +498,9 @@ impl Core {
                     if meta.guess {
                         notes.push("author inferred".into());
                     }
+                    if let Some(to) = self.model.given_to(pos) {
+                        notes.push(format!("given to {to}"));
+                    }
                     if self.model.landed.contains(&pos) {
                         notes.push("landed".into());
                     }
@@ -489,7 +542,7 @@ impl Core {
 
     fn tell(&mut self, from: &str, to: &str, text: &str) -> Result<Reply> {
         if text.trim().is_empty() {
-            bail!("tell them what? `cfork tell <agent> \"...\"`");
+            bail!("tell them what? `{CFORK} tell <agent> \"...\"`");
         }
         if to == "human" || to == self.human {
             let to = self.human.clone();
@@ -497,7 +550,7 @@ impl Core {
                 self.model.pos(),
                 &Entry::Tell { from: from.into(), to, text: text.into() },
             )?;
-            return say("They will see it in `cfork status`.");
+            return say(format!("They will see it in `{CFORK} status`."));
         }
         let keys: Vec<String> = if to == "all" {
             // Subagents at work, too. Whoever started the one that writes hears from it anyway.
@@ -518,7 +571,7 @@ impl Core {
             found.map(|a| a.key.clone()).into_iter().collect()
         };
         if keys.is_empty() {
-            bail!("nobody by that name is at work; see `cfork status`");
+            bail!("nobody by that name is at work; see `{CFORK} status`");
         }
         let mut said = Vec::new();
         for key in keys {
@@ -582,14 +635,23 @@ impl Core {
     /// Gives an idle agent a text as a new turn, where the host can do that. Costs tokens, so only
     /// for what cannot wait for its next prompt.
     pub fn wake(&self, key: &str, text: &str) -> bool {
+        let Some(mut command) = self.waker(key, text) else { return false };
+        let null = std::process::Stdio::null;
+        let sent = command.stdin(null()).stdout(null()).stderr(null()).spawn();
+        let Ok(mut sent) = sent else { return false };
+        std::thread::spawn(move || sent.wait());
+        true
+    }
+
+    /// The command that does so.
+    pub fn waker(&self, key: &str, text: &str) -> Option<std::process::Command> {
         // A subagent has no thread of its own.
-        let agent = self.agents.get(key).filter(|a| a.idle && a.sub.is_none());
-        let Some(agent) = agent else { return false };
-        let mut command = match (&agent.thread, &agent.t3, &agent.codex) {
+        let agent = self.agents.get(key).filter(|a| a.idle && a.sub.is_none())?;
+        match (&agent.thread, &agent.t3, &agent.codex) {
             (Some(thread), Some(t3), _) => {
                 let mut c = std::process::Command::new(t3);
                 c.args(["thread", "send", thread, text]);
-                c
+                Some(c)
             }
             // An open session looks into its queue every few seconds. In T3 Code that would be a
             // turn T3 Code knows nothing of.
@@ -599,15 +661,10 @@ impl Core {
                 if let Some(home) = &codex.home {
                     c.env("CODEX_HOME", home);
                 }
-                c
+                Some(c)
             }
-            _ => return false,
-        };
-        let null = std::process::Stdio::null;
-        let sent = command.stdin(null()).stdout(null()).stderr(null()).spawn();
-        let Ok(mut sent) = sent else { return false };
-        std::thread::spawn(move || sent.wait());
-        true
+            _ => None,
+        }
     }
 
     // ---- hiding ----
@@ -629,13 +686,20 @@ impl Core {
             return say(format!("{name} is {} already", if hide { "hidden" } else { "visible" }));
         }
         let name = names(&targets);
+        for target in targets.iter().filter(|_| hide) {
+            if let Target::Branch(b) = target
+                && let Some(why) = self.refuse_to_hide(b)
+            {
+                bail!("{why}");
+            }
+        }
         let mut taken: BTreeMap<String, BTreeSet<Id>> = BTreeMap::new();
         if hide {
             for id in targets.iter().flat_map(|t| self.model.would_hide(t)) {
                 if !targets.iter().any(|t| self.belongs(id, t))
-                    && let Some((e, _)) = self.model.edit(id)
+                    && let Some(of) = self.model.branch_of(id)
                 {
-                    taken.entry(e.by.branch.clone()).or_default().insert(id);
+                    taken.entry(of.into()).or_default().insert(id);
                 }
             }
         }
@@ -768,9 +832,11 @@ impl Core {
                 if ids.is_empty() { "none".into() } else { ids.join(", ") }
             );
         };
-        let owner = self.model.edit(c.loser).map(|(e, _)| e.by.branch.clone()).unwrap_or_default();
+        let owner = self.model.branch_of(c.loser).unwrap_or_default().to_string();
         if owner != me && !model::is_below(&owner, me) && me != self.human {
-            bail!("{clash} is for {owner} to settle; tell them with `cfork tell {owner} \"...\"`");
+            bail!(
+                "{clash} is for {owner} to settle; tell them with `{CFORK} tell {owner} \"...\"`"
+            );
         }
         let (from, place) = (self.model.pos(), self.place(c));
         self.model.yield_clash(by, c.loser)?;
@@ -817,7 +883,8 @@ impl Core {
         Ok(Reply {
             text: format!(
                 "You now work on the hidden branch {name}: your tools use a private copy, {}, that no \
-                 one else sees. `cfork unhide {name}` brings the work into the shared folder.{note}",
+                 one else sees. `{CFORK} unhide {name}` brings the work into the shared \
+                 folder.{note}",
                 self.private_dir(&name).display()
             ),
             data: json!({ "branch": name }),
@@ -892,13 +959,17 @@ impl Core {
             let all = (1..=merged.pos).filter_map(|p| self.model.edit(p));
             all.filter(|(_, m)| m.how == how).count()
         };
+        let tools = ["edit", "write", "multiedit", "patch", "mcp", "request"];
+        let by_tool: usize = tools.into_iter().map(count).sum();
         let unsure = (1..=merged.pos)
             .filter_map(|p| self.model.edit(p))
             .filter(|(e, _)| e.by.branch == UNATTRIBUTED)
             .count();
+        let run = count("run");
+        let run = if run > 0 { format!(", by `{CFORK} run` {run}") } else { String::new() };
         out.push(format!(
-            "note  edits by tool {}, recovered {}, by shell {}, found on disk {}, unattributed {unsure}",
-            count("edit") + count("write") + count("multiedit") + count("patch") + count("mcp"),
+            "note  edits by tool {}, recovered {}, by shell {}{run}, found on disk {}, unattributed {unsure}",
+            by_tool,
             count("recovered"),
             count("shell"),
             count("disk"),
@@ -928,7 +999,12 @@ impl Core {
         Ok(shown)
     }
 
+    /// In the relay build `request.rs` does this.
+    #[cfg(not(feature = "relay"))]
     fn write(&mut self, key: &str, name: &str, args: &Value) -> Result<String> {
+        use crate::core::apply_tool;
+        use crate::model::Change;
+        use crate::store::Meta;
         let path = args["path"].as_str().context("path is missing")?;
         let path = self.tree.relative(&self.repo.root.join(path)).context("outside the project")?;
         if self.tree.ignored(&path) {

@@ -7,6 +7,7 @@ use crate::found::{Have, Line, Theirs};
 use crate::hidden::hidden_by;
 use crate::model::{is_below, lead_of};
 use crate::needs::{Lack, Need, Needs};
+use crate::relay::CFORK;
 use crate::uses::asked;
 use crate::util::quoted;
 use cfork_core::{At, Id, Target};
@@ -66,7 +67,7 @@ impl Core {
     }
 
     /// What a branch would lack if it were committed now.
-    fn missing_of(&self, branch: &str) -> Lack {
+    pub fn missing_of(&self, branch: &str) -> Lack {
         let away = self.model.away();
         let mut open = self.model.unlanded(branch);
         open = open.difference(&self.passing(&open)).copied().collect();
@@ -104,7 +105,10 @@ impl Core {
     /// The uncommitted edits of an author, on whatever branch.
     fn works_of(&self, author: &str) -> BTreeSet<Id> {
         let all = self.model.branches().flat_map(|b| self.model.unlanded(b));
-        let by = |e: &Id| self.model.edit(*e).is_some_and(|(e, _)| e.by.author == author);
+        let by = |e: &Id| match self.model.given_to(*e) {
+            Some(to) => to == author,
+            None => self.model.edit(*e).is_some_and(|(e, _)| e.by.author == author),
+        };
         all.filter(by).collect()
     }
 
@@ -112,13 +116,15 @@ impl Core {
     /// names, of those who may have done it.
     pub fn branch_behind(&self, author: &str) -> Option<String> {
         let edit = self.works_of(author).into_iter().next_back()?;
-        let branch = self.model.edit(edit)?.0.by.branch.clone();
-        (branch != UNATTRIBUTED).then_some(branch)
+        let branch = self.model.branch_of(edit)?;
+        (branch != UNATTRIBUTED).then(|| branch.into())
     }
 
     /// Whether the landing of one branch waits for that of another, perhaps through others.
     pub fn waits_behind(&self, branch: &str, after: &str) -> bool {
-        let next = |at: &str| self.waiting.iter().find(|w| w.branch == at).map(|w| &w.after[..]);
+        // Whoever asked for edits waits until it has them, and not for a landing.
+        let waiting = || self.waiting.iter().filter(|w| w.asked.is_empty() && !w.queued());
+        let next = |at: &str| waiting().find(|w| w.branch == at).map(|w| &w.after[..]);
         let mut at = next(branch);
         // There is no circle: `land_after` starts none.
         while let Some(b) = at {
@@ -176,7 +182,7 @@ impl Core {
             let theirs = reach(&users, b);
             let follows = self.waits_behind(b, branch);
             let along = self.model.land_set(b).into_iter();
-            let along = along.filter_map(|e| Some(self.model.edit(e)?.0.by.branch.clone()));
+            let along = along.filter_map(|e| self.model.branch_of(e).map(String::from));
             let brings = theirs.iter().cloned().chain(along);
             let other = Other {
                 both: follows || theirs.iter().any(|t| is_own(t)),
@@ -243,8 +249,8 @@ impl Core {
                     None => have.by_name(path, &text, &lines),
                 };
                 let sure = hits.into_iter().filter(|h| h.must && h.sure);
-                let of = sure.filter_map(|h| self.model.edit(theirs.lines[h.line].edit));
-                uses.extend(of.map(|(e, _)| e.by.branch.clone()).filter(|b| b != UNATTRIBUTED));
+                let of = sure.filter_map(|h| self.model.branch_of(theirs.lines[h.line].edit));
+                uses.extend(of.filter(|b| *b != UNATTRIBUTED).map(String::from));
             }
             next.extend(uses.iter().cloned());
             out.insert(branch, uses);
@@ -298,7 +304,7 @@ impl Core {
             let what = if all { "--all".into() } else { format!("{branch}{group}") };
             let whole = all || owners.others.is_empty() && owners.unclear.is_empty();
             if whole && !owners.own {
-                out.push(format!("Then `cfork land {what}{options}` has it."));
+                out.push(format!("Then `{CFORK} land {what}{options}` has it."));
             }
         }
         if owners.own {
@@ -321,7 +327,7 @@ impl Core {
         let near = |b: &String| lead_of(b) == lead;
         let together = !owners.others.is_empty() && owners.others.keys().all(near);
         if together {
-            let one = format!("`cfork land {lead} --with-subagents{options}`");
+            let one = format!("`{CFORK} land {lead} --with-subagents{options}`");
             out.push(if is_below(me, lead) {
                 format!("In one commit with theirs: that is for {lead} to do, with {one}.")
             } else {
@@ -337,7 +343,7 @@ impl Core {
                 false => "",
             };
             out.push(format!(
-                "To let it land by itself once {after} has: `cfork land {branch}{group} --after {after}{options}`.{rest}"
+                "To let it land by itself once {after} has: `{CFORK} land {branch}{group} --after {after}{options}`.{rest}"
             ));
         }
         let names = |of: &dyn Fn(&Other) -> bool| {
@@ -364,24 +370,24 @@ impl Core {
             [] => {}
             [b] if there.is_empty() => out.push(format!(
                 "{b} uses work of {branch}, too, and is gone. Both in one commit, with \
-                 everybody's: `cfork land --all`. Or yours with `--lacking`, and right after it \
-                 `cfork land {b}`."
+                 everybody's: `{CFORK} land --all`. Or yours with `--lacking`, and right after it \
+                 `{CFORK} land {b}`."
             )),
             [b] => out.push(format!(
                 "{b} uses work of {branch}, too, so neither can wait for the other. Agree who goes \
                  first, with `--lacking`; the other lands right after. Or everybody's work in one \
-                 commit: `cfork land --all`."
+                 commit: `{CFORK} land --all`."
             )),
             all => out.push(format!(
                 "{} use work of {branch}, too, so none can wait for the others. Everybody's work in \
-                 one commit: `cfork land --all`. Or agree who goes first, with `--lacking`; the \
+                 one commit: `{CFORK} land --all`. Or agree who goes first, with `--lacking`; the \
                  others land right after.",
                 and(all)
             )),
         }
         let gone = names(&|o| o.gone && !o.both);
         if !gone.is_empty() {
-            let commands = gone.iter().take(4).map(|b| format!("`cfork land {b}`"));
+            let commands = gone.iter().take(4).map(|b| format!("`{CFORK} land {b}`"));
             let commands = commands.collect::<Vec<_>>().join(", ");
             out.push(match &gone[..] {
                 [b] => format!(

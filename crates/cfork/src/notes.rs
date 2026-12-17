@@ -1,14 +1,17 @@
 //! What agents are told, and in which words. Short, only what concerns them, never their own work.
 
 use crate::agents::{Agent, Copy, Issue, Item};
+use crate::code;
 use crate::core::{Core, UNATTRIBUTED};
+use crate::found;
 use crate::kinds;
 use crate::measure::Measure;
 use crate::model::{is_below, lead_of};
-use crate::names::defines;
+use crate::names::{defines, offered};
+use crate::relay::{self, CFORK};
 use crate::store::Meta;
 use crate::util::{self, ago, show};
-use cfork_core::{Clash, Edit, FileId, Id, Kind};
+use cfork_core::{Clash, Edit, FileId, Id, Kind, Role, Why};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
@@ -89,6 +92,8 @@ impl Core {
         let open = self.model.clashes();
         let mut clashes: Vec<&Clash> = Vec::new();
         let mut left: Vec<String> = Vec::new();
+        // New shared helpers, by whoever made them.
+        let mut helpers: BTreeMap<&str, Vec<String>> = BTreeMap::new();
         for item in &inbox {
             match item {
                 Item::News(text) => parts.news.push(text.clone()),
@@ -121,6 +126,12 @@ impl Core {
                 }
                 Item::Presence { branch, path } => {
                     present.entry(branch.clone()).or_default().push(path.clone());
+                }
+                Item::Helper { path, by } => {
+                    if let Some(text) = self.describe_helper(key, path) {
+                        helpers.entry(by).or_default().push(text);
+                        self.agents.get_mut(key)?.helpers.insert(path.clone());
+                    }
                 }
             }
         }
@@ -174,6 +185,14 @@ impl Core {
         for ((what, by), paths) in brief {
             parts.news.push(format!("{what} by {by}: {}", some(&paths)));
         }
+        for (by, files) in helpers {
+            let s = if files.len() == 1 { "" } else { "s" };
+            parts.news.push(format!(
+                "new shared helper{s} by {}, which others use already: {}",
+                self.who(by),
+                files.join(", ")
+            ));
+        }
         for (branch, paths) in present {
             let paths = paths.into_iter().filter(|p| !shown.contains(p)).collect();
             parts.news.extend(self.describe_presence(key, &branch, paths));
@@ -202,13 +221,13 @@ impl Core {
         }
         let first = of.first()?;
         let one = if of.len() == 1 {
-            format!("`cfork land {first}`")
+            format!("`{CFORK} land {first}`")
         } else {
-            "`cfork land <name>`".into()
+            format!("`{CFORK} land <name>`")
         };
         let mut out = format!(
             "{} finished with uncommitted edits in {}. To commit them when it is time: {one}, or \
-             `cfork land --with-subagents` for yours and theirs in one commit",
+             `{CFORK} land --with-subagents` for yours and theirs in one commit",
             of.join(" and "),
             some(&files)
         );
@@ -353,7 +372,7 @@ impl Core {
         let text = self.model.content(&self.model.merged(), path);
         let text = text.unwrap_or_default();
         let names = util::lines(&text).into_iter().filter_map(|l| defines(path, l));
-        let names: BTreeSet<String> = names.filter(|n| self.uses(&me.branch, n)).collect();
+        let names = self.uses(&me.branch, path, &names.collect(), None);
         let by = self.by_others(key, path).filter(|_| !names.is_empty());
         Some(by.map(|by| (by, quoted(&names))))
     }
@@ -377,13 +396,13 @@ impl Core {
         if !kinds::only_formatted(&know.mind.text, &text) {
             return None;
         }
-        let by = self.by_others(key, path);
+        let by = self.by_others(key, path).filter(|_| self.wrote_file(key, path));
         self.mind_is_current(key, path);
         Some(by)
     }
 
-    /// Nobody reads what changed in a generated file, so that gets one line. `None` if it is not
-    /// one, or is gone.
+    /// Nobody reads what changed in a generated file, so that gets one line, for those who have
+    /// changed it themselves. `None` if it is not one, or is gone.
     fn generated_again(
         &mut self,
         key: &str,
@@ -401,6 +420,11 @@ impl Core {
         let mut by = self.by_others(key, path);
         let (a, b) = (util::lines(know.mind.text.as_bytes()), util::lines(&text));
         let names = self.redefined(key, path, &util::hunks(&a, &b), &a, &b);
+        let wrote = self.wrote_file(key, path);
+        if names.is_empty() && !wrote {
+            // Nothing is said, so it still has the old one in mind, as with any file it has read.
+            return Some(None);
+        }
         if let Some(by) = by.take_if(|_| !names.is_empty()) {
             parts.todo.push(format!(
                 "check your use of {}: changed in {path}, which {by} generated again",
@@ -411,9 +435,85 @@ impl Core {
         Some(by)
     }
 
-    fn has_written(&self, agent: &Agent, file: FileId) -> bool {
+    /// Whether an agent has edited a file itself.
+    pub fn has_written(&self, agent: &Agent, file: FileId) -> bool {
         let mut edits = self.model.edits_of(&agent.branch).filter_map(|e| self.model.edit(e));
         edits.any(|(e, m)| e.file == file && whose(agent, e, m) == Whose::Own)
+    }
+
+    /// The same for a file that is there now.
+    fn wrote_file(&self, key: &str, path: &str) -> bool {
+        let file = self.model.files(&self.model.merged()).get(path).copied();
+        self.agents.get(key).zip(file).is_some_and(|(a, f)| self.has_written(a, f))
+    }
+
+    /// Puts new files that have proven to be shared helpers on the list of those who may be about
+    /// to write one of their own. When a file is made, nobody can tell whether it is one, and a
+    /// note about each is too many. So the moment is when changed code begins to import it.
+    /// `before` are the files from before the change, `added` is its new lines.
+    pub fn tell_helpers(&mut self, before: &BTreeMap<String, FileId>, added: &str) {
+        if added.is_empty() {
+            return;
+        }
+        let begins = |path: &str| {
+            // A package in Go is imported by its folder.
+            let word = match code::kind(path) {
+                Some(code::Kind::Go) => folder(path),
+                _ => found::module(path),
+            };
+            added.contains(word) || !before.contains_key(path)
+        };
+        let made = self.model.branches().flat_map(|b| self.model.edits_of(b));
+        let made = made.filter(|e| !self.model.landed.contains(e)).filter_map(|e| {
+            let (edit, meta) = self.model.edit(e).filter(|(e, _)| e.kind == Kind::Create)?;
+            // What Git brought or what lay there before is nobody's news.
+            let new = meta.how != "init" && edit.by.role != Role::Upstream;
+            let path = self.model.path_of(edit.file).filter(|_| new)?;
+            (is_shared(&path) && begins(&path)).then_some((path, edit, meta))
+        });
+        let mut items: Vec<(String, Item)> = Vec::new();
+        for (path, edit, meta) in made {
+            let users = self.importers(&path);
+            if users.iter().filter(|b| **b != edit.by.branch).count() < 2 {
+                continue;
+            }
+            let text = self.model.content(&self.model.merged(), &path).unwrap_or_default();
+            if self.is_generated(&path, &text) {
+                continue;
+            }
+            let dir = path.rsplit_once('/').map_or("", |(dir, _)| dir);
+            let agents = self.agents.values().filter(|a| {
+                a.live()
+                    && a.branch != edit.by.branch
+                    && whose(a, edit, meta) == Whose::Others
+                    && misses(a, &path, &users)
+                    && self.imports_from(&a.branch, dir)
+            });
+            let item = Item::Helper { path: path.clone(), by: edit.by.author.clone() };
+            items.extend(agents.map(|a| (a.key.clone(), item.clone())));
+        }
+        for (key, item) in items {
+            if let Some(agent) = self.agents.get_mut(&key) {
+                agent.push(item);
+            }
+            self.touch(&key);
+        }
+    }
+
+    /// A shared helper with what it has for others, unless the agent has found it meanwhile.
+    fn describe_helper(&self, key: &str, path: &str) -> Option<String> {
+        let text = self.model.content(&self.model.merged(), path)?;
+        if !misses(self.agents.get(key)?, path, &self.importers(path)) {
+            return None;
+        }
+        let all = offered(path, &String::from_utf8_lossy(&text));
+        let mut names: Vec<String> = all.iter().take(6).map(|n| format!("`{n}`")).collect();
+        if all.len() > names.len() {
+            names.push("...".into());
+        }
+        let names =
+            if names.is_empty() { String::new() } else { format!(" ({})", names.join(", ")) };
+        Some(format!("{path}{names}"))
     }
 
     /// Names the agent's own edits use whose definitions are different now or gone.
@@ -428,12 +528,15 @@ impl Core {
         let Some(me) = self.agents.get(key) else { return BTreeSet::new() };
         let gone = hunks.iter().flat_map(|h| &old[h.old.clone()]);
         let gone = gone.filter(|l| !new.iter().any(|n| n.trim_ascii() == l.trim_ascii()));
-        let names = gone.filter_map(|l| defines(path, l));
-        names.filter(|n| self.uses(&me.branch, n)).collect()
+        let names = gone.filter_map(|l| defines(path, l)).collect();
+        let before = String::from_utf8_lossy(&old.join(&b"\n"[..])).into_owned();
+        self.uses(&me.branch, path, &names, Some(&before))
     }
 
-    /// Adds what is new in a file since the agent last saw it. Afterwards it counts as seen,
-    /// unless nothing was said.
+    /// Adds what is new in a file since the agent last saw it, if any of it is close to the
+    /// agent's own lines or something they use. Afterwards it counts as seen. If nothing was said
+    /// it does not: what the agent writes next is then still compared with what it really had in
+    /// front of it, and once something does concern it, it hears of the rest, too.
     fn describe_changes(
         &mut self,
         key: &str,
@@ -447,9 +550,12 @@ impl Core {
         let now = self.model.merged();
         let since = know.mind.at.clone();
         let Some(bytes) = self.model.content(&now, path) else {
+            let file = self.model.files(&since).get(path).copied();
+            let concerns = file.is_some_and(|f| self.has_written(agent, f))
+                || self.importers(path).contains(&agent.branch);
             self.agents.get_mut(key)?.knows.remove(path);
             self.mark_known(key, path);
-            let file = self.model.files(&since).get(path).copied()?;
+            let file = file.filter(|_| concerns)?;
             let to = self.model.path_of(file);
             let (last, meta) = (1..=now.pos)
                 .rev()
@@ -489,11 +595,26 @@ impl Core {
             return Some(());
         }
         let blame = self.model.blame(&now, path);
-        let author = |line: usize| {
+        // Its own lines may be among those that are gone.
+        let same = self.model.content(&since, path).as_deref() == Some(old.as_bytes());
+        let before = if same { self.model.blame(&since, path) } else { vec![] };
+        let of = |blame: &[Why], line: usize| {
             let why = blame.get(line)?;
             let mut edits = std::iter::once(&why.edit).chain(&why.also);
             edits.find_map(|&e| self.model.edit(e))
         };
+        let author = |line: usize| of(&blame, line);
+        let is_own = |blame: &[Why], lines: &Range<usize>| {
+            let mut around = lines.start.saturating_sub(3)..lines.end + 3;
+            around.any(|l| of(blame, l).is_some_and(|(e, m)| own(e, m)))
+        };
+        let names = |lines: &[&[u8]]| -> BTreeSet<String> {
+            lines.iter().filter_map(|l| defines(path, l)).collect()
+        };
+        let defined = hunks
+            .iter()
+            .flat_map(|h| names(&a[h.old.clone()]).into_iter().chain(names(&b[h.new.clone()])));
+        let used = self.uses(&agent.branch, path, &defined.collect(), Some(&old));
         struct Shown {
             text: Vec<String>,
             near: bool,
@@ -501,10 +622,12 @@ impl Core {
         }
         let regions: Vec<Range<usize>> =
             clashes.iter().filter_map(|c| Some(self.clash_region(c)?.0)).collect();
-        let mut all = Vec::new();
+        let mut all: Vec<Shown> = Vec::new();
         let mut unclear = false;
+        let mut concerns = room >= WHOLE_LINES;
         for h in &hunks {
             if regions.iter().any(|r| h.new.start < r.end && r.start < h.new.end || h.new == *r) {
+                concerns = true;
                 continue; // Shown with the clash.
             }
             let by: Vec<(&Edit, &Meta)> = h.new.clone().filter_map(author).collect();
@@ -518,25 +641,27 @@ impl Core {
                 continue;
             }
             let time = by.iter().map(|(_, m)| m.time).max();
-            let names = if theirs.is_empty() { &others } else { &theirs };
-            let names = names.iter().cloned().collect::<Vec<_>>().join(" and ");
-            let mine = h.new.start.saturating_sub(3)..(h.new.end + 3).min(b.len());
-            let near = mine.clone().any(|l| author(l).is_some_and(|(e, m)| own(e, m)))
-                || a[h.old.clone()]
-                    .iter()
-                    .chain(&b[h.new.clone()])
-                    .any(|l| defines(path, l).is_some());
+            let by = if theirs.is_empty() { &others } else { &theirs };
+            let by = by.iter().cloned().collect::<Vec<_>>().join(" and ");
+            let near = is_own(&blame, &h.new)
+                || is_own(&before, &h.old)
+                || !names(&a[h.old.clone()]).is_disjoint(&used)
+                || !names(&b[h.new.clone()]).is_disjoint(&used);
             let place = match (h.new.len(), h.new.start + 1) {
                 (0, at) => format!("after line {}", at - 1),
                 (1, at) => format!("line {at}"),
                 (_, at) => format!("lines {at}-{}", h.new.end),
             };
             let when = time.map(|t| format!(", {}", ago(t))).unwrap_or_default();
-            let mut text = vec![format!("{place}, by {names}{when}:")];
+            let mut text = vec![format!("{place}, by {by}{when}:")];
             text.extend(a[h.old.clone()].iter().map(|l| format!("-{}", show(l))));
             text.extend(b[h.new.clone()].iter().map(|l| format!("+{}", show(l))));
-            let place = format!("{place} (by {names})");
+            let place = format!("{place} (by {by})");
             all.push(Shown { text, near, place });
+        }
+        concerns |= all.iter().any(|s| s.near);
+        if !all.is_empty() && !concerns {
+            return None;
         }
         self.agents.get_mut(key)?.knows.get_mut(path)?.update(Copy { at: now, text: new });
         self.mark_known(key, path);
@@ -564,14 +689,14 @@ impl Core {
         }
         let mut out = format!("{path} changed");
         if shown.is_empty() {
-            out.push_str(&format!(" in parts away from yours: {}", some(&rest)));
+            out.push_str(&format!(": {}", some(&rest)));
         } else {
             out.push_str(" (these are the new lines, no need to read it again)");
             for line in shown {
                 out.push_str(&format!("\n{line}"));
             }
             if !rest.is_empty() {
-                out.push_str(&format!("\nalso changed, away from your lines: {}", some(&rest)));
+                out.push_str(&format!("\nalso changed: {}", some(&rest)));
             }
         }
         if redefined.is_empty() {
@@ -583,8 +708,8 @@ impl Core {
     }
 
     /// The same for a file the agent has only read: the definitions its own edits use, with their
-    /// lines. Of others only that they are not what it read any more, once. Where else something
-    /// changed does not concern it, and it will hear of that if it starts to edit the file.
+    /// lines. Nothing else there concerns it. It keeps what it has read in mind, so that it can
+    /// still hear of a change when it begins to use what was changed.
     fn describe_read(
         &mut self,
         key: &str,
@@ -603,46 +728,39 @@ impl Core {
             |lines: &[&[u8]]| lines.iter().filter_map(|l| defines(path, l)).collect::<Vec<_>>();
         let mut used = BTreeSet::new();
         let mut lines = Vec::new();
+        let before = String::from_utf8_lossy(&a.join(&b"\n"[..])).into_owned();
+        let all = hunks.iter().flat_map(|h| [names(&a[h.old.clone()]), names(&b[h.new.clone()])]);
+        let uses = self.uses(&branch, path, &all.flatten().collect(), Some(&before));
         for h in hunks {
             let all = [names(&a[h.old.clone()]), names(&b[h.new.clone()])].concat();
-            let here: Vec<String> = all.into_iter().filter(|n| self.uses(&branch, n)).collect();
+            let here: Vec<String> = all.into_iter().filter(|n| uses.contains(n)).collect();
             if !here.is_empty() {
                 let matters = |l: &&&[u8]| defines(path, l).is_some_and(|n| here.contains(&n));
                 let (old, new) = (&a[h.old.clone()], &b[h.new.clone()]);
+                let mut add = |sign, l: &&[u8]| {
+                    lines.push((matters(&l), format!("\n{sign}{}", show(l))));
+                };
                 // From the first definition it uses. Of one that is only added, that line.
                 let from = |side: &[&[u8]]| side.iter().position(|l| matters(&l)).unwrap_or(0);
                 if old.iter().any(|l| matters(&l)) {
-                    lines.extend(old[from(old)..].iter().map(|l| format!("\n-{}", show(l))));
-                    lines.extend(new[from(new)..].iter().map(|l| format!("\n+{}", show(l))));
+                    old[from(old)..].iter().for_each(|l| add('-', l));
+                    new[from(new)..].iter().for_each(|l| add('+', l));
                 } else {
-                    let added = new.iter().filter(matters);
-                    lines.extend(added.map(|l| format!("\n+{}", show(l))));
+                    new.iter().filter(matters).for_each(|l| add('+', l));
                 }
                 used.extend(here);
             }
         }
-        if !used.is_empty() {
-            let more = lines.len().saturating_sub(FILE_LINES);
-            lines.truncate(FILE_LINES);
-            if more > 0 {
-                lines.push(format!("\n... {more} more lines"));
-            }
-            self.mind_is_current(key, path);
-            let gone = self.redefined(key, path, hunks, a, b);
-            let (what, names) =
-                if gone.is_empty() { ("", &used) } else { ("check your use of ", &gone) };
-            let names = quoted(names);
-            return Some(format!("{what}{names}, changed by {by} in {path}:{}", lines.concat()));
-        }
-        let gone = hunks.iter().flat_map(|h| names(&a[h.old.clone()]));
-        let know = self.agents.get_mut(key)?.knows.get_mut(path)?;
-        let gone: BTreeSet<String> = gone.filter(|n| !know.outdated.contains(n)).collect();
-        if gone.is_empty() {
+        if used.is_empty() {
             return None;
         }
-        know.outdated.extend(gone.iter().cloned());
-        self.mark_known(key, path);
-        Some(format!("{path}, which you have read, has another {} now (by {by})", quoted(&gone)))
+        let lines = shorten(lines, FILE_LINES);
+        self.mind_is_current(key, path);
+        let gone = self.redefined(key, path, hunks, a, b);
+        let (what, names) =
+            if gone.is_empty() { ("", &used) } else { ("check your use of ", &gone) };
+        let names = quoted(names);
+        Some(format!("{what}{names}, changed by {by} in {path}:{lines}"))
     }
 
     pub fn describe_clash(&self, c: &Clash, lost: bool) -> String {
@@ -677,7 +795,7 @@ impl Core {
                 format!(
                     "clash {id}: {winners} generated {path} too, and the file has theirs. Generate \
                      it again now that both changes are in; if the clash stays open after that, \
-                     run `cfork yield {id}`."
+                     run `{CFORK} yield {id}`."
                 )
             } else {
                 format!("clash {id}: {loser} generated {path} too and was asked to settle it.")
@@ -712,7 +830,7 @@ impl Core {
             }
             out.push_str(&format!(
                 "\n  Settle it now: edit the lines in the file so that both intentions hold, or \
-                 run `cfork yield {id}` if theirs is enough."
+                 run `{CFORK} yield {id}` if theirs is enough."
             ));
             out
         } else {
@@ -751,7 +869,7 @@ impl Core {
             }
         }
         out.push_str(&format!(
-            "\n  Settle it now: edit {path} so that it has what both of you need, or run `cfork \
+            "\n  Settle it now: edit {path} so that it has what both of you need, or run `{CFORK} \
              yield {id}` if theirs is enough."
         ));
         Some(out)
@@ -795,13 +913,19 @@ impl Core {
         }
     }
 
-    /// Tells an agent who else is at work in a file it has opened.
+    /// Tells an agent who else is at work in a file that it has edited, once per file. For
+    /// somebody who only reads it, what others are at there is none of their business.
     pub fn presence(&mut self, key: &str, path: &str) {
         let Some(me) = self.agents.get(key) else { return };
+        if me.knows.get(path).is_none_or(|k| !k.told.is_empty()) {
+            return;
+        }
         let merged = self.model.merged();
         let Some(file) = self.model.files(&merged).get(path).copied() else { return };
+        if !self.has_written(me, file) {
+            return;
+        }
         let now = util::now_ms();
-        let told = me.knows.get(path).map(|k| k.told.clone()).unwrap_or_default();
         let mut found = Vec::new();
         let others = self.model.branches();
         let others: Vec<String> =
@@ -817,11 +941,9 @@ impl Core {
                 continue;
             }
             let agent = self.agents.values().find(|a| a.branch == branch);
-            let active = branch == self.human || agent.is_some_and(|a| a.busy());
-            if !active || told.get(&branch).is_some_and(|t| now - t < RECENT) {
-                continue;
+            if branch == self.human || agent.is_some_and(|a| a.busy()) {
+                found.push(branch);
             }
-            found.push(branch);
         }
         // Nobody works on a generated file by hand.
         let text = || self.model.content(&merged, path).unwrap_or_default();
@@ -844,17 +966,11 @@ impl Core {
             return None;
         }
         let merged = self.model.merged();
-        let mine = |e: Id| self.model.edit(e).is_some_and(|(e, _)| e.by.branch == branch);
-        let files = self.model.files(&merged);
-        // Where exactly matters only to somebody who works in the file too.
+        let theirs = |e: Id| self.model.edit(e).is_some_and(|(e, _)| e.by.branch == branch);
         let me = self.agents.get(key)?;
-        let wrote = |path: &str| files.get(path).is_some_and(|&f| self.has_written(me, f));
         let files = paths.iter().map(|path| {
-            if !wrote(path) {
-                return path.clone();
-            }
             let blame = self.model.blame(&merged, path);
-            let lines = blame.iter().enumerate().filter(|(_, w)| w.edit != 0 && mine(w.edit));
+            let lines = blame.iter().enumerate().filter(|(_, w)| w.edit != 0 && theirs(w.edit));
             match &ranges(lines.map(|(i, _)| i + 1))[..] {
                 [] => path.clone(),
                 places => format!("{path} ({})", some(places)),
@@ -862,8 +978,7 @@ impl Core {
         });
         let files = files.collect::<Vec<_>>().join(", ");
         // Their task, if this is the first the agent hears of them.
-        let before = self.agents.get(key)?.knows.iter();
-        let mut before = before.filter(|(p, _)| !paths.contains(p));
+        let mut before = me.knows.iter().filter(|(p, _)| !paths.contains(p));
         let known = before.any(|(_, k)| k.told.contains_key(branch));
         // Of a subagent, what whoever started it is at. One of the same group knows that.
         let lead = lead_of(branch);
@@ -882,12 +997,15 @@ impl Core {
             agent.introduced = true;
             return self.introduction(key);
         }
-        self.model.edits_of(&agent.name).next()?;
+        if !relay::ON {
+            self.model.edits_of(&agent.name).next()?;
+        }
         agent.introduced = true;
         Some(format!(
             "[clusterfork] Your edits are recorded as branch `{}`. If you are to commit them, run \
-             `cfork land -m \"...\"`, because `git commit` would take everybody's.",
-            agent.name
+             `{CFORK} land -m \"...\"`, because `git commit` would take everybody's.{}",
+            agent.name,
+            by_asking()
         ))
     }
 
@@ -896,10 +1014,11 @@ impl Core {
         let me = self.agents.get(key)?;
         let mut out = format!(
             "[clusterfork] You share this folder with other agents. Your edits are recorded as \
-             branch `{}`; to commit them run `cfork land {} -m \"...\"`, because `git commit` \
+             branch `{}`; to commit them run `{CFORK} land {} -m \"...\"`, because `git commit` \
              would take everybody's.",
             me.name, me.name
         );
+        out.push_str(&by_asking());
         let others = self.agents.values().filter(|a| {
             let there = a.busy() && a.counts() && a.sub.is_none();
             there && a.branch != me.branch && !a.doing.is_empty()
@@ -928,6 +1047,10 @@ impl Core {
     }
 }
 
+fn by_asking() -> String {
+    if relay::ON { format!(" {}", relay::ONLY_BY_ASKING) } else { String::new() }
+}
+
 /// Who made an edit, from one agent's point of view.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Whose {
@@ -947,6 +1070,50 @@ fn whose(me: &Agent, edit: &Edit, meta: &Meta) -> Whose {
     } else {
         Whose::Others
     }
+}
+
+/// The name of the folder a file is in.
+fn folder(path: &str) -> &str {
+    path.rsplit('/').nth(1).unwrap_or_default()
+}
+
+/// Whether a file is where projects keep what all of their code may use.
+fn is_shared(path: &str) -> bool {
+    const FOLDERS: &[&str] =
+        &["lib", "libs", "util", "utils", "helper", "helpers", "shared", "common", "hooks"];
+    FOLDERS.contains(&folder(path)) && code::kind(path).is_some() && !kinds::is_test(path)
+}
+
+/// Whether an agent has neither read a new file nor heard of it. `users` are the branches that
+/// import it.
+fn misses(agent: &Agent, path: &str, users: &BTreeSet<String>) -> bool {
+    !users.contains(&agent.branch)
+        && agent.knows.get(path).is_none_or(|k| k.unread)
+        && !agent.helpers.contains(path)
+}
+
+/// Leaves out lines if there are more than `most`, and those that matter last: how a definition
+/// reads now says more than all of the one that is gone.
+fn shorten(lines: Vec<(bool, String)>, most: usize) -> String {
+    let mut order: Vec<usize> = (0..lines.len()).collect();
+    order.sort_by_key(|&n| !lines[n].0);
+    let kept: BTreeSet<usize> = order.into_iter().take(most).collect();
+    let (mut out, mut left) = (String::new(), 0);
+    for (n, (_, line)) in lines.iter().enumerate() {
+        if !kept.contains(&n) {
+            left += 1;
+        }
+        let ends = kept.contains(&n) || n + 1 == lines.len();
+        if ends && left > 0 {
+            let s = if left == 1 { "" } else { "s" };
+            out.push_str(&format!("\n... {left} more line{s}"));
+            left = 0;
+        }
+        if kept.contains(&n) {
+            out.push_str(line);
+        }
+    }
+    out
 }
 
 /// "`a`, `b`".
@@ -975,4 +1142,23 @@ pub fn ranges(lines: impl Iterator<Item = usize>) -> Vec<String> {
         if a == b { format!("line {a}") } else { format!("lines {a}-{b}") }
     };
     out.into_iter().map(text).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::shorten;
+
+    #[test]
+    fn what_matters_is_left_out_last() {
+        let all = |lines: &[(bool, &str)], most| {
+            let lines = lines.iter().map(|l| (l.0, format!("\n{}", l.1))).collect();
+            shorten(lines, most)
+        };
+        let lines = [(true, "-old"), (false, "-1"), (false, "-2"), (false, "-3"), (true, "+new")];
+        assert_eq!(all(&lines, 5), "\n-old\n-1\n-2\n-3\n+new");
+        assert_eq!(all(&lines, 4), "\n-old\n-1\n-2\n... 1 more line\n+new");
+        assert_eq!(all(&lines, 3), "\n-old\n-1\n... 2 more lines\n+new");
+        assert_eq!(all(&lines[..4], 2), "\n-old\n-1\n... 2 more lines");
+        assert_eq!(all(&lines, 1), "\n-old\n... 4 more lines");
+    }
 }

@@ -33,19 +33,34 @@ const GATHER: Duration = Duration::from_micros(200);
 /// And when that is over, see `Terminal::flood`.
 const PAUSE: Duration = Duration::from_millis(1);
 
+/// Called periodically during a landing test. An error stops the whole test group.
+pub type Watch<'a> = &'a mut dyn FnMut() -> Result<()>;
+
+/// A waiting landing writes straight to a log, but needs the same supervision.
+pub fn logged(command: &mut Command, watch: Watch<'_>) -> Result<ExitStatus> {
+    Ok(Along::start(command, vec![], None, true)?.run(Some(watch))?.0)
+}
+
 /// Runs a command with this process's input and output. Also returns the last lines it wrote,
 /// without colours, the oldest first. What overwrites a line of a progress bar is a line, too. If
 /// there is no terminal to be had, the command writes to the real one itself, and there are none.
 /// Nor is a shell that somebody types in read along: what is in there is no output of a check.
-pub fn run(command: &mut Command) -> Result<(ExitStatus, Vec<String>)> {
-    if io::stdin().is_terminal() && io::stderr().is_terminal() && is_shell(command) {
+pub fn run(command: &mut Command, watch: Option<Watch<'_>>) -> Result<(ExitStatus, Vec<String>)> {
+    if watch.is_none()
+        && io::stdin().is_terminal()
+        && io::stderr().is_terminal()
+        && is_shell(command)
+    {
         return Ok((command.status()?, vec![]));
     }
     let Ok((ways, terminal)) = ways(command) else {
         command.stdin(Stdio::inherit()).stdout(Stdio::inherit()).stderr(Stdio::inherit());
-        return Ok((command.status()?, vec![]));
+        return match watch {
+            Some(watch) => Ok((logged(command, watch)?, vec![])),
+            None => Ok((command.status()?, vec![])),
+        };
     };
-    Along::start(command, ways, terminal)?.run()
+    Along::start(command, ways, terminal, watch.is_some())?.run(watch)
 }
 
 /// Gives the command its input and output.
@@ -263,12 +278,12 @@ impl Along {
         command: &mut Command,
         mut ways: Vec<Way>,
         terminal: Option<Terminal>,
+        testing: bool,
     ) -> Result<Along> {
-        let keeper = match &terminal {
-            Some(t) => {
-                Keeper::start(command, &mut ways, t.real(), t.end(), t.shared(), t.is_front())?
-            }
-            None => Keeper::thread(command.spawn()?)?,
+        let keeper = if terminal.is_some() || testing {
+            Keeper::start(command, &mut ways, terminal.as_ref(), testing)?
+        } else {
+            Keeper::thread(command.spawn()?)?
         };
         // Or its ends stay open here.
         command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
@@ -287,9 +302,24 @@ impl Along {
         })
     }
 
-    fn run(mut self) -> Result<(ExitStatus, Vec<String>)> {
+    fn run(mut self, mut watch: Option<Watch<'_>>) -> Result<(ExitStatus, Vec<String>)> {
+        const INTERVAL: Duration = Duration::from_millis(200);
+        let mut next = Instant::now();
+        let mut cancelled = None;
         let status = loop {
-            let patience = self.terminal.as_ref().map(Terminal::patience);
+            let mut patience = self.terminal.as_ref().map(Terminal::patience);
+            if let Some(check) = &mut watch {
+                if Instant::now() >= next {
+                    if let Err(e) = check() {
+                        self.keeper.cancel();
+                        cancelled = Some(e);
+                        watch = None;
+                    }
+                    next = Instant::now() + INTERVAL;
+                }
+                let left = next.saturating_duration_since(Instant::now());
+                patience = Some(patience.map_or(left, |p| p.min(left)));
+            }
             if self.copy(patience) {
                 match self.keeper.event()? {
                     Event::Ended(status) => break status,
@@ -327,6 +357,9 @@ impl Along {
             if self.terminal.is_some() && terminal::caught(signal) {
                 terminal::raise(signal);
             }
+        }
+        if let Some(e) = cancelled {
+            return Err(e);
         }
         Ok((status, self.seen.lines()))
     }

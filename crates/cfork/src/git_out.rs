@@ -48,7 +48,9 @@ pub fn land_files(model: &Model, repo: &Repo, from: &At, to: &At) -> Result<Vec<
                 Some(merged.ok_or_else(|| {
                     anyhow!(
                         "{path} was changed in HEAD at the same lines, outside Clusterfork. Commit \
-                         this file by hand with `git commit {path}`"
+                         this file by hand, with everything that anybody has changed in it: \
+                         `git commit -m \"message\" -- {}`",
+                        util::quoted(&path)
                     )
                 })?)
             }
@@ -58,6 +60,17 @@ pub fn land_files(model: &Model, repo: &Repo, from: &At, to: &At) -> Result<Vec<
         out.push((path, now.map(|n| (n, exec))));
     }
     Ok(out)
+}
+
+/// Whether `land_files` can't merge this file into what HEAD has, so that it has to be committed by
+/// hand.
+pub fn clashes_with_head(model: &Model, repo: &Repo, from: &At, to: &At, path: &str) -> bool {
+    let ours = model.head.as_deref().and_then(|h| repo.checked_out(h, path));
+    let (base, theirs) = (model.content(from, path), model.content(to, path));
+    ours != base
+        && ours.zip(theirs).is_some_and(|(ours, theirs)| {
+            util::merge3(base.as_deref().unwrap_or_default(), &ours, &theirs).is_none()
+        })
 }
 
 pub fn write_tree(repo: &Repo, head: Option<&str>, files: &[FileNow]) -> Result<String> {

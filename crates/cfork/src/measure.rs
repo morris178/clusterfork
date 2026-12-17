@@ -2,6 +2,7 @@
 //! clashes there were and how long they stayed open. Edits are in the log; this is the rest.
 
 use crate::core::{Core, UNATTRIBUTED, UPSTREAM};
+use crate::relay::{CFORK, cfork};
 use crate::util::{self, plural};
 use anyhow::Result;
 use cfork_core::{Clash, Event, FileId, Id};
@@ -151,11 +152,14 @@ impl Core {
             let how = match (&e.by.author[..], &meta.how[..]) {
                 (UNATTRIBUTED, _) => "of unclear origin",
                 (UPSTREAM | "git", _) | (_, "git") => "by Git",
-                (_, "edit" | "write" | "multiedit" | "notebookedit" | "patch" | "mcp") => {
-                    "by edit tools"
-                }
+                (
+                    _,
+                    "edit" | "write" | "multiedit" | "notebookedit" | "patch" | "mcp" | "request",
+                ) => "by edit tools",
                 (_, "recovered") => "recovered after a tool refused",
                 (_, "shell") => "by shell commands",
+                // Mostly what a generator or an install made, and often a lot at once.
+                (_, "run") => concat!("by `", cfork!(), " run`"),
                 (_, "init") => "already there",
                 _ => "by people",
             };
@@ -222,7 +226,7 @@ impl Core {
         line("edits", format!("{total}: {}", by.join(", ")));
         let wrong = of("wrong").count();
         if wrong > 0 {
-            line("", format!("{wrong} NOT recorded as written; see `cfork report --json`"));
+            line("", format!("{wrong} NOT recorded as written; see `{CFORK} report --json`"));
         }
         let lost_refusals = of("refused").filter(|r| r.detail == "no copy fits").count();
         let refused = of("refused").count();
@@ -254,7 +258,8 @@ impl Core {
         );
         let tells = of("command").filter(|c| c.tool == "tell").count();
         let whys = of("command").filter(|c| c.tool == "why").count();
-        line("asked", format!("{}, {}", plural(tells, "message"), plural(whys, "`cfork why`")));
+        let why = plural(whys, &format!("`{CFORK} why`"));
+        line("asked", format!("{}, {why}", plural(tells, "message")));
         let reads = of("read").count();
         let again = |what: &'static str| of("read").filter(move |r| r.tool == what).count();
         line(

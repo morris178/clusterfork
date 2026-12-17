@@ -9,6 +9,7 @@ use serde_json::Value;
 use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
+use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Place {
@@ -42,10 +43,18 @@ pub type Read<'a> = Box<dyn Fn(&str) -> Option<String> + 'a>;
 /// What was found, by where and the name.
 type Looked = HashMap<(Place, String), Rc<(bool, Vec<Step>)>>;
 
+/// All files there are, by path.
+pub type Files = BTreeMap<String, FileId>;
+
+/// What was found in files, by path.
+pub type Scans = RefCell<HashMap<String, Arc<Scan>>>;
+
 pub struct Project<'a> {
-    files: BTreeMap<String, FileId>,
+    files: Arc<Files>,
     read: Read<'a>,
-    scans: RefCell<HashMap<String, Rc<Scan>>>,
+    scans: Scans,
+    /// The same for others that read the same texts.
+    shared: Option<&'a Scans>,
     texts: RefCell<HashMap<String, Rc<str>>>,
     /// By the directory and what is imported there.
     found: RefCell<HashMap<(String, String), Found>>,
@@ -57,6 +66,8 @@ pub struct Project<'a> {
     /// The same in Go and Rust: the module and its directory, the crate and its first file.
     modules: OnceCell<Vec<(String, String)>>,
     crates: OnceCell<BTreeMap<String, String>>,
+    /// The only file that is asked about, if it is one.
+    about: Option<String>,
 }
 
 /// One of the `paths` in a `tsconfig.json`, or its `baseUrl`.
@@ -67,7 +78,7 @@ struct Alias {
     to: Vec<String>,
 }
 
-fn dir_of(path: &str) -> &str {
+pub fn dir_of(path: &str) -> &str {
     path.rsplit_once('/').map_or("", |p| p.0)
 }
 
@@ -99,11 +110,17 @@ fn up(dir: &str) -> impl Iterator<Item = &str> {
 }
 
 impl<'a> Project<'a> {
-    pub fn new(files: BTreeMap<String, FileId>, read: Read<'a>) -> Self {
+    pub fn new(files: Files, read: Read<'a>) -> Self {
+        Project::over(Arc::new(files), read)
+    }
+
+    /// The same with a list of files that others go on using.
+    pub fn over(files: Arc<Files>, read: Read<'a>) -> Self {
         Project {
             files,
             read,
             scans: RefCell::default(),
+            shared: None,
             texts: RefCell::default(),
             found: RefCell::default(),
             dirs: OnceCell::new(),
@@ -112,7 +129,39 @@ impl<'a> Project<'a> {
             packages: OnceCell::new(),
             modules: OnceCell::new(),
             crates: OnceCell::new(),
+            about: None,
         }
+    }
+
+    /// Uses what was found in files before, and adds to it. Whoever keeps that has to forget it when
+    /// a file changes.
+    pub fn sharing(mut self, scans: &'a Scans) -> Self {
+        self.shared = Some(scans);
+        self
+    }
+
+    /// For a question about what one file defines. With its text from before, what led to a name
+    /// that is gone still does, also if all of the file is gone.
+    pub fn about(mut self, path: &str, old: Option<&str>) -> Self {
+        self.about = Some(path.into());
+        let Some(old) = old else { return self };
+        let before = scan(path, old);
+        let is_there = self.has_file(path);
+        let text = if is_there { self.text(path) } else { "".into() };
+        let all = if is_there {
+            let mut now = scan(path, &text);
+            now.defines.extend(before.defines);
+            let gone = before.given.into_iter().filter(|g| now.given.iter().all(|n| n.0 != g.0));
+            let gone: Vec<(String, String)> = gone.collect();
+            now.given.extend(gone);
+            now
+        } else {
+            Arc::make_mut(&mut self.files).insert(path.into(), FileId(u32::MAX));
+            before
+        };
+        self.scans.get_mut().insert(path.into(), Arc::new(all));
+        self.texts.get_mut().insert(path.into(), format!("{text}\n{old}").into());
+        self
     }
 
     pub fn file(&self, path: &str) -> Option<FileId> {
@@ -135,16 +184,29 @@ impl<'a> Project<'a> {
         self.below(dir).filter(move |p| dir_of(p) == dir && kind(p) == Some(of))
     }
 
-    pub fn of_kind(&self, of: Kind) -> impl Iterator<Item = &str> {
+    fn of_kind(&self, of: Kind) -> impl Iterator<Item = &str> {
         self.files.keys().map(|p| &p[..]).filter(move |p| kind(p) == Some(of))
     }
 
-    pub fn scan(&self, path: &str) -> Rc<Scan> {
+    /// The files a macro of Rust may be defined in, as it needs no import. To read all of them
+    /// takes long in a large project.
+    pub fn macro_files(&self) -> Vec<&str> {
+        match &self.about {
+            Some(path) => vec![&path[..]],
+            None => self.of_kind(Kind::Rust).collect(),
+        }
+    }
+
+    pub fn scan(&self, path: &str) -> Arc<Scan> {
         if let Some(known) = self.scans.borrow().get(path) {
             return known.clone();
         }
-        let new = Rc::new(scan(path, &self.text(path)));
-        self.scans.borrow_mut().insert(path.into(), new.clone());
+        let all = self.shared.unwrap_or(&self.scans);
+        if let Some(known) = all.borrow().get(path) {
+            return known.clone();
+        }
+        let new = Arc::new(scan(path, &self.text(path)));
+        all.borrow_mut().insert(path.into(), new.clone());
         new
     }
 
@@ -292,9 +354,18 @@ impl<'a> Project<'a> {
         }
         let names = ["tsconfig.json", "jsconfig.json"];
         let mut near = up(dir).flat_map(|d| names.iter().filter_map(move |n| join(d, n)));
-        let found = near.find(|p| self.has_file(p));
-        let all = Rc::new(found.map(|p| self.read_aliases(&p, 0)).unwrap_or_default());
-        self.aliases.borrow_mut().insert(dir.into(), all.clone());
+        let found = near.find(|p| self.has_file(p)).unwrap_or_default();
+        // One file says it for many directories.
+        let known = self.aliases.borrow().get(&found).cloned();
+        let all = known.unwrap_or_else(|| match &found[..] {
+            "" => Rc::default(),
+            file => Rc::new(self.read_aliases(file, 0)),
+        });
+        let mut aliases = self.aliases.borrow_mut();
+        aliases.insert(dir.into(), all.clone());
+        if !found.is_empty() {
+            aliases.insert(found, all.clone());
+        }
         all
     }
 

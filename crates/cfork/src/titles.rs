@@ -8,6 +8,7 @@ use crate::agents::{Harness, Item};
 use crate::core::Core;
 use crate::daemon;
 use crate::model;
+use crate::relay::CFORK;
 use crate::util;
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -53,11 +54,18 @@ impl Core {
     /// Edits carry the name of their branch for good, so it can only change before the first.
     fn can_rename(&self, key: &str) -> bool {
         self.agents.get(key).is_some_and(|a| {
-            // Its subagents' branches begin with its name.
-            let of = |b: &String| *b == a.branch || model::is_below(b, &a.branch);
-            let unused = !self.model.branches().any(of);
-            unused && !a.ended && !a.titled && !self.private.contains_key(&a.branch)
+            !self.is_used(&a.branch)
+                && !a.ended
+                && !a.titled
+                && !self.private.contains_key(&a.branch)
         })
+    }
+
+    /// Whether something is recorded by this name, or a landing waits that has it.
+    pub fn is_used(&self, name: &str) -> bool {
+        // Its subagents' branches begin with its name.
+        let of = |b: &String| b == name || model::is_below(b, name);
+        self.model.branches().any(of) || self.waiting.iter().any(|w| of(&w.branch))
     }
 
     fn rename(&mut self, key: &str, title: &str) {
@@ -76,7 +84,7 @@ impl Core {
         agent.was.insert(old.clone());
         agent.doing = util::short(title);
         agent.push(Item::News(format!(
-            "your branch is called `{new}` now, after this thread: `cfork land {new} -m \"...\"`"
+            "your branch is called `{new}` now, after this thread: `{CFORK} land {new} -m \"...\"`"
         )));
         self.rename_below(&session, &old, &new);
         self.touch_session(&session);

@@ -376,13 +376,15 @@ fn a_commit_during_the_test_starts_the_landing_again() {
     b.write("src/two.py", "two = 2\n");
     let runs = p.root.with_file_name("runs");
     let test = format!(
-        "ls src | tr '\\n' ' ' >> {0}; echo >> {0}; until test -e src/two.py || test -e {0}.go; do sleep 0.05; done",
+        "ls src | tr '\\n' ' ' >> {0}; echo >> {0}; until test -e src/two.py; do sleep 0.05; done",
         runs.display()
     );
     let landing = a.start(&format!("cfork land first --test \"{test}\""));
     wait_for(|| runs.exists(), LONG);
-    p.cfork(&["land", "second", "-m", "Two"]);
-    std::fs::write(p.root.with_file_name("runs.go"), "").unwrap();
+    p.git(&["add", "src/two.py"]);
+    p.git(&["commit", "-qm", "Two"]);
+    // The first test never finishes by itself. Git makes it obsolete.
+    wait_for(|| std::fs::read_to_string(&runs).unwrap().contains("two.py"), LONG);
     let said = a.finish(landing);
     assert!(said.contains("once more on top of that") && said.contains("Landed first"), "{said}");
     let runs = std::fs::read_to_string(runs).unwrap();
@@ -825,7 +827,8 @@ fn what_was_missing_comes_during_the_test() {
     );
     let landing = a.start(&format!("cfork land first -m Cart --lacking --test '{test}'"));
     wait_for(|| runs.exists(), LONG);
-    p.cfork(&["land", "second", "-m", "Price", "--no-test"]);
+    p.git(&["add", "src/price.py"]);
+    p.git(&["commit", "-qm", "Price"]);
     std::fs::write(go, "").unwrap();
     let said = a.finish(landing);
     assert!(said.contains("once more on top of that") && said.contains("Landed first"), "{said}");

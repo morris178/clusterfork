@@ -4,7 +4,9 @@
 //! of it is a file that changed. Which of the running commands was it?
 
 use crate::kinds::{self, Reach};
+use crate::relay::CONFINED;
 use crate::running::Running;
+use crate::util::quoted;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Component, Path, PathBuf};
@@ -72,6 +74,9 @@ pub struct Shell {
     /// directory of a hidden branch, or with another hook that changes commands.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub given: Option<String>,
+    /// It sees the project read-only, so no change in there is its own. Only in the relay build.
+    #[serde(default)]
+    pub confined: bool,
 }
 
 /// A change found on disk, as far as it helps to find its author.
@@ -123,6 +128,58 @@ case $CFORK_AGENT in
 esac
 export CFORK_AGENT="$CLAUDE_CODE_SESSION_ID/$CFORK_AGENT"
 "#;
+
+/// Around what only the relay build puts in front of that, so that it is found again whatever an
+/// older one wrote there.
+const FROM_HERE: &str = ": 'clusterfork begins'\n";
+const TO_HERE: &str = ": 'clusterfork ends'\n";
+
+/// For the relay build, before `PASSED_ON`: has the shell start over with the same command line,
+/// but with the project read-only. `signer` finds the signature at each moment, because the text
+/// stays the last argument. Once inside, agents find this cfork by its name, and by `cfork-relay`,
+/// which `install-relay.sh` puts beside it.
+///
+/// Not only the variable says whether it is inside: a terminal that was opened from there has it,
+/// too. If anything goes wrong the shell ends before it comes to the command.
+pub fn confining(root: &str, cfork: &str) -> String {
+    let dir = cfork.rsplit_once('/').map_or("", |(dir, _)| dir);
+    let [root, cfork, dir] = [root, cfork, dir].map(quoted);
+    format!(
+        r#"{FROM_HERE}if [ "${{{CONFINED}-}}" != {root} ] || [ -w {root} ]; then
+if [ -n "${{ZSH_VERSION-}}" ]; then
+exec {cfork} confine {root} -- "${{ZSH_ARGZERO:-zsh}}" -c "$ZSH_EXECUTION_STRING"
+else
+exec {cfork} confine {root} -- "$BASH" -c "$BASH_EXECUTION_STRING"
+fi
+exit 126
+fi
+case $PATH in
+{dir}:*) ;;
+*) export PATH={dir}:"$PATH" ;;
+esac
+{TO_HERE}"#
+    )
+}
+
+/// What runs in front of a session's commands, with `ours` in it exactly once. Nothing else that a
+/// cfork has put there stays, and everything that somebody else has.
+pub fn in_front(before: &str, ours: &str) -> String {
+    let others = |text: &str| {
+        let mut text = text.replace(PASSED_ON, "");
+        while let Some(start) = text.find(FROM_HERE)
+            && let Some(length) = text[start..].find(TO_HERE)
+        {
+            text.replace_range(start..start + length + TO_HERE.len(), "");
+        }
+        text
+    };
+    if let Some((first, rest)) = before.split_once(ours) {
+        return format!("{}{ours}{}", others(first), others(rest));
+    }
+    let first = others(before);
+    let end = if first.is_empty() || first.ends_with('\n') { "" } else { "\n" };
+    format!("{first}{end}{ours}")
+}
 
 /// Programs that start no others, or none of the project's.
 const QUIET: &[&str] = &[
@@ -1277,6 +1334,7 @@ impl Shell {
             running: None,
             signed: false,
             given: None,
+            confined: false,
         }
     }
 }
@@ -1664,6 +1722,11 @@ mod tests {
             let line = format!("bash -c {PASSED_ON}: && eval '{new}' < /dev/null && pwd -P");
             assert_eq!(signer(&line), Some("a1-b_2"));
             assert_eq!(signer(&line.replace('\n', "?")), Some("a1-b_2"));
+            // While it gets the project read-only.
+            let front = format!("{}{PASSED_ON}", confining("/work/my shop", "/opt/cfork"));
+            let line = format!("/opt/cfork confine /work/my shop -- {line}");
+            let line = line.replace(PASSED_ON, &front);
+            assert_eq!(signer(&line), Some("a1-b_2"));
         }
         for command in ["./land.sh \\", "sh <<E", "sh <<E\ncfork status", "sh <<A <<B\nA\nx"] {
             assert_eq!(sign(command, "a1"), None, "{command}");
@@ -1672,9 +1735,30 @@ mod tests {
     }
 
     #[test]
+    fn what_is_in_front_is_there_once() {
+        let of = |root: &str| format!("{}{PASSED_ON}", confining(root, "/opt/it's/cfork"));
+        let (old, new) = (of("/work/old"), of("/work/new"));
+        assert_eq!(in_front("", &new), new);
+        assert_eq!(in_front("export A=1", &new), format!("export A=1\n{new}"));
+        let (both, mixed) = (format!("{old}{new}"), format!("{PASSED_ON}{new}"));
+        for before in [PASSED_ON, &old, &new, &both, &mixed] {
+            let before = format!("export A=1\n{before}export B=2\n");
+            let after = in_front(&before, &new);
+            assert_eq!(after.matches(FROM_HERE).count(), 1, "{before}");
+            assert_eq!(after.matches(PASSED_ON).count(), 1, "{before}");
+            assert!(after.contains(&new) && after.starts_with("export A=1\n"), "{before}");
+            assert!(after.contains("export B=2\n"), "{before}");
+            assert_eq!(in_front(&after, &new), after);
+            // With the ordinary cfork again.
+            assert_eq!(in_front(&after, PASSED_ON).matches(FROM_HERE).count(), 0, "{before}");
+        }
+    }
+
+    #[test]
     fn what_may_call_cfork() {
         for command in [
             "cfork status",
+            "cfork-relay status",
             "./ls",
             "make",
             "npm run check",

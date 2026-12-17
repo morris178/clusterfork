@@ -158,7 +158,7 @@ fn last(text: &str) -> &str {
 }
 
 /// Whether something that is called like this could be in a file.
-fn is_from(from: &str, path: &str) -> bool {
+pub fn is_from(from: &str, path: &str) -> bool {
     let dir = path.rsplit_once('/').map_or("", |p| p.0);
     let dir = dir.rsplit('/').next().unwrap_or(dir);
     let last = last(from);

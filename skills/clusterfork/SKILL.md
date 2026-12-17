@@ -30,9 +30,12 @@ Notes starting with `[clusterfork]` tell you what others changed. Trust them and
 - `not landed: it uses what is not committed yet`: your code needs somebody else's. Run the command it names, mostly `cfork land --after <agent>`. Add `--lacking` only if you have looked and your code works without that; don't use it to get past the message.
 - `Perhaps it needs this too`: something of that name is in a private attempt of somebody else, and cfork can't tell whether it is meant. It doesn't stop the landing.
 - `it uses what is hidden`: your code needs work that was taken out of the folder. If the message says that this is for the person or another agent to decide, ask them, and don't run `cfork unhide` yourself.
-- `cfork land -m "..." --test "<command>"` tests exactly the files to be committed.
+- `cfork land -m "..." --test "<command>"` tests exactly the files to be committed and reserves the next commit while it runs.
+- If `cfork land` says `queued to land`, wait for the result message before reporting a commit. You can keep working or end your turn. Later edits stay out. `cfork land --cancel` calls off your queued request.
 - Subagents have branches of their own, `<agent>/helper-2`. `cfork land` run by one commits its own work, also from a script; run by you, only yours. If `cfork` says that it is not clear which agent runs it, nothing was done: run `cfork` itself as your command, not in the background. `--with-subagents` takes theirs along, also with `check`, `diff` and `hide`.
 - Only one file stands in the way, such as a shared README? `--without README.md` commits the rest now.
+- What you were asked to do is done already, in uncommitted edits of somebody who isn't through yet? Don't write it again and don't wait in a loop. `cfork why <file>:<line>` names the command: `cfork land --with e10 --with e11 --ask -m "..."` asks for these edits and lands by itself once you have them. You may end your turn.
+- Asked for edits of yours? If they are whole, run the `cfork give e10 e11 --to <agent>` from the note. It commits them, and you go on with the rest. If not, tell it why.
 - A file of yours is listed as left out: add `--with <file>`. Only if it really is yours.
 - Land small pieces often. Others may be waiting for them.
 

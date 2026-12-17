@@ -6,6 +6,7 @@
 //! another, or waits if it is for the same view.
 
 use crate::dev::Files;
+use crate::relay::cfork;
 use crate::repo::{Repo, output};
 use crate::system;
 use crate::util;
@@ -288,7 +289,7 @@ pub fn describe(repo: &Repo) -> Result<String> {
         parts.push(format!("{} left over from earlier runs", util::bytes(left)));
     }
     let none = slots.is_empty() && packages + left == 0;
-    let clear = if none { "" } else { ". `cfork clean` clears it" };
+    let clear = if none { "" } else { concat!(". `", cfork!(), " clean` clears it") };
     Ok(format!("{}, in {}{clear}", parts.join("; "), repo.views().display()))
 }
 

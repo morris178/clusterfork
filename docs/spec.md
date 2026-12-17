@@ -70,7 +70,7 @@ An op can also restore deleted lines under their old identity, and records what 
 LineRef = (edit id, line index)   // a line is named by the edit that inserted it
 ```
 
-Other log events: `hide`, `unhide`, `yield`, `snapshot`, `gate-result`, `land`, `base-move`, `handover`, `message`, `purge`.
+Other log events: `hide`, `unhide`, `yield`, `snapshot`, `gate-result`, `land`, `base-move`, `handover` (edits that go to another branch; their author stays), `message`, `purge`.
 
 Two things differ from "edits stored as text ranges" **[P]**:
 
@@ -215,13 +215,13 @@ Notes arrive with the agent's next tool call **[P]**. A file system cannot deliv
             Involved: you (wrote line 31), agent-a (changed Item in e5).
 ```
 
-**What a note looks like.** Built differently from the example above, after a trial in which agents could not tell what asked for something: the parts are `To do:`, messages, and `No action needed:`. A changed definition is something to do for those whose edits use it. Generated files get one line. A new file is named, with the definitions in it that the reader uses, and not quoted. A file that was only read brings no line numbers: only definitions the reader uses, or one line if a definition it has read is another now. In prose, markup and comments a plain word such as "format" counts as a name only if it is written as code. An unattributed edit keeps the names of the agents whose commands may have made it, and those are not told of it as somebody else's.
+**What a note looks like.** Built differently from the example above, after a trial in which agents could not tell what asked for something: the parts are `To do:`, messages, and `No action needed:`. A changed definition is something to do for those whose edits use it. Generated files get one line. Of a file the reader edits, it hears of changes near its own lines and of definitions they use. A change only elsewhere there brings nothing, and doesn't count as seen either. A file that was only read brings definitions that the reader's own files import, also if they begin to import one that has changed since it was read, and nothing else. That a file was moved or deleted concerns those who edit or import it. A new file is named and not quoted, if the reader's own files import from it already. Otherwise only if it has proven to be a shared helper: not committed yet, in a folder such as `lib` or `utils` that the reader imports from, and imported by at least two other branches. Replayed on a run with 12 agents, that picks 8 files, where naming each new one gave over 100 useless notes. In prose, markup and comments a plain word such as "format" counts as a name only if it is written as code. An unattributed edit keeps the names of the agents whose commands may have made it, and those are not told of it as somebody else's.
 
 **Problems that last [N].** Work held by `last-good`, and whatever else is broken until somebody fixes it, is one entry per cause: told once to those who can fix it, again only if it changes, dropped if it is over before they read it, and answered with one line if it is over afterwards.
 
 **Semantic breakage [P].** Type checks and affected tests run continuously on merged. Errors that are new since the previous run go to the authors of the edits between the two runs and of the lines named **[N]**.
 
-**Presence [D].** When an agent reads a file, the note lists branches with unlanded edits in it from the last few minutes. This is a claim computed from the log: it informs and never blocks. Section 13 says why it is here.
+**Presence [D].** When an agent is at work in a file it has edited, the note lists branches with unlanded edits in it from the last few minutes, once per file. One that only reads it hears nothing. This is a claim computed from the log: it informs and never blocks. Section 13 says why it is here.
 
 **Changes are pushed, not polled [D].** When lines an agent's work touches or depends on change, the note carries the changed lines, so the agent need not read the file again. Large changes get one line. Several changes to one spot are combined.
 
@@ -247,7 +247,8 @@ Notes arrive with the agent's next tool call **[P]**. A file system cannot deliv
 | `cfork try --hidden` | Start a private attempt **[N]** |
 | `cfork dev <view> [--own <path>] [--build <cmd>] -- <cmd>` | Dev server on a served directory, or a program that is built there, with data of its own **[N]** |
 | `cfork snapshot` | Snapshot now |
-| `cfork land <branch>` | To Git. `--dry-run` only lists, `--after <agent>` waits for another landing. Stops if unattributed edits would be left out: `--with <file>` takes them along, `--leave` does not. Names files of the person that it leaves out. Refuses work that uses what others have not committed or what is hidden, unless `--lacking`. `--all` takes everybody's work and refuses while others are in the middle of a turn, unless `--unfinished`. `--with-subagents` does the same for one agent and those it started |
+| `cfork give <e12>… --to <branch>` | Hand uncommitted edits to another agent, which lands them **[N]** |
+| `cfork land <branch>` | To Git. `--dry-run` only lists, `--after <agent>` waits for another landing. Stops if unattributed edits would be left out: `--with <file>` takes them along, `--leave` does not. `--with <e12> --ask` asks another agent for an edit of its and lands once it was given. Names files of the person that it leaves out. Refuses work that uses what others have not committed or what is hidden, unless `--lacking`. `--all` takes everybody's work and refuses while others are in the middle of a turn, unless `--unfinished`. `--with-subagents` does the same for one agent and those it started |
 
 The human is an author and wins clashes **[P]**.
 
@@ -266,8 +267,18 @@ Hole: with several agents in mid-task, merged is rarely green and rarely quiet, 
 - `--dry-run` names the files, every line count of others in the set with the edits that build on them, and what is left out **[N]**.
 - An agent is told once per branch and file when an edit of its own starts to depend on another branch's unlanded edits **[N]**.
 - `--after <agent>` fixes the branch's own edits at that moment and lands them, with what they then still build on, once that agent has landed and none of its unlanded edits are in the set. Later edits of the branch neither join nor cancel it **[N]**.
+- **Handover [N].** An uncommitted edit counts as the work of its author's branch until that gives it to another one. Then all that asks whose work it is, such as the land set, needs, clashes and waiting landings, means the receiver, and all that asks who wrote it still means the author, as do the log and the commit, which names both. The engine knows nothing of it, so the files stay the same.
+  - Only the branch that has an edit gives it, a receiver only back to the author. The person may give all. The edit of an agent that is gone needs no consent: `--with <e12>` commits it.
+  - Given edits are closed under two relations within the giver's uncommitted work: what they build on, and what has changed their lines since. The refusal names the whole set. Later edits that only build on them stay behind, and depend on the receiver's landing.
+  - Not given are hidden edits, those on the losing side of an open clash, and anything to a branch that is hidden or has nobody left to land it.
+  - As the engine hides a branch by its author, neither of the two branches can be hidden while a given edit of it is uncommitted.
+  - `--ask` is a landing that waits, like `--after`, but for edits instead of a commit. Its checks run when it is asked for, so nobody is asked in vain. It ends without a commit if the edits are committed or given to somebody else, or their agent is gone; the asker is told.
+  - A landing whose edits are given away during its test starts again without them.
 - Landing everybody's work is refused while an agent with unlanded edits in it is in the middle of a turn: only that agent knows whether its files are whole. Confirmed with a flag **[N]**.
-- A directory made for a check or a landing is used by one command at a time **[N]**. All landings with a test share one, as the second of two that ran at once would have to start over.
+- A directory made for a check or a landing is used by one command at a time **[N]**. All landings with a test share one.
+- A landing with a test reserves the next Clusterfork commit before exporting the tree. Other landings, including untested ones and `--all`, queue their current edits and report the result like `--after`. The oldest ready request goes first. Neither `--after` nor `--ask` takes a turn before it is ready.
+- Failure, cancellation, process death or timeout releases the turn. The default limit is 1800 seconds including retries, set by `cfork.landTimeout`. The daemon keeps foreground reservations in memory. The queue survives a restart and an active background worker keeps its turn.
+- A change of HEAD by Git stops the obsolete test and starts a new attempt on the new base. The last check of HEAD and the conditional ref update still apply. The limit is ten attempts including retries for hidden or transferred edits.
 - A name means one branch, also that of an agent with subagents. The group is asked for **[D]**.
 - What a set uses of others' work is found by a light scanner, without a parser or a compiler: imports are followed to files in JavaScript, TypeScript, Rust, Python and Go, with names compared only where that fails, in other languages, and for members, whose types are unknown **[N]**. If a checked command says that a name or module is missing and others' uncommitted work has it, that is said with the command that includes it. It is not run again by itself, as it may have side effects **[D]**.
 - What the set uses and does not contain is named. If the name or file is not in the commit at all, the landing is refused before its test, for agents, subagents and the person alike: whoever asks, HEAD would be broken. The refusal says whose it is and how to go on: `--after`, the group in one commit, or the author's work first if they are gone. `--after` is not suggested, and not accepted, where the other uses this branch's work as well. Needs are found without compiling and may be wrong, so `--lacking` commits anyway **[D]**.

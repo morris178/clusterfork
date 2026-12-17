@@ -231,6 +231,62 @@ fn refused_landings() {
     }
 }
 
+/// Twelve agents with 30 files each in a large project, and somebody changes what many of them
+/// use: how long the edit takes, and telling the others.
+#[test]
+#[ignore = "a measurement"]
+fn who_uses_a_name() {
+    for count in [100, 5000] {
+        let name = |f: usize| format!("src/dir{}/file{f}", f % 50);
+        let imports = |f: usize, up: &str| -> String {
+            (1..6)
+                .map(|n| (f + n * 7) % count)
+                .map(|o| format!("import {{ old_{o}_1 }} from \"{up}{}\";\n", &name(o)[4..]))
+                .collect()
+        };
+        let text = |f: usize| -> String {
+            let own: String =
+                (0..40).map(|l| format!("export const old_{f}_{l} = () => {l};\n")).collect();
+            format!("{}{own}", imports(f, "../"))
+        };
+        let files: Vec<(String, String)> =
+            (0..count).map(|f| (format!("{}.ts", name(f)), text(f))).collect();
+        let files: Vec<(&str, &str)> = files.iter().map(|(a, b)| (&a[..], &b[..])).collect();
+        println!("\n{count} files");
+        let p = Project::new(&files);
+        let mut all: Vec<_> = (0..12).map(|n| p.agent(&format!("Agent number{n}"))).collect();
+        for f in 0..360 {
+            let own: String = (0..20)
+                .map(|l| format!("export function new_{f}_{l}(each: number) {{\n  return old_0_1() + each;\n}}\n"))
+                .collect();
+            // All of them mention it, and at least one in three has it from there.
+            let more = if f % 3 == 0 { "import { old_0_1 } from \"../dir0/file0\";\n" } else { "" };
+            all[f % 12].write(
+                &format!("src/new/file{f}.ts"),
+                &format!("{}{more}{own}", imports(f % count + 1, "../")),
+            );
+        }
+        let mut other = p.agent("Change the library");
+        let mut last = "old_0_1 = ()".to_string();
+        let mut told = Vec::new();
+        spent(&p, "an edit that changes a definition", 20, |i| {
+            let next = format!("old_0_1 = (a{i}?: number)");
+            other.edit("src/dir0/file0.ts", &last, &next);
+            last = next;
+        });
+        for (i, agent) in all.iter().enumerate() {
+            let start = Instant::now();
+            let seen = agent.bash("true");
+            told.push(start.elapsed());
+            assert!(i % 3 != 0 || seen.contains("check your use of `old_0_1`"), "{seen}");
+        }
+        print("a command that brings the note", &mut told);
+        spent(&p, "a new file", 20, |i| {
+            other.write(&format!("src/more/file{i}.ts"), &format!("export const each{i} = {i};\n"));
+        });
+    }
+}
+
 /// Also how long the daemon had a processor for it. On a busy machine that says more.
 fn spent(p: &Project, name: &str, n: usize, what: impl FnMut(usize)) {
     // In hundredths of a second, of all its threads.

@@ -1,5 +1,8 @@
 //! Names in lines of text: which ones a line defines, and which it uses.
 
+use crate::code::{self, Kind};
+use crate::imports;
+
 /// Those a line may have from elsewhere. In a text, "format" is a word like any other unless it is
 /// written as code; `formatPrice` is a name everywhere.
 pub fn used<'a>(path: &str, line: &'a str) -> impl Iterator<Item = &'a str> {
@@ -18,7 +21,36 @@ pub fn defines(path: &str, line: &[u8]) -> Option<String> {
     (real || !is_text(path, all)).then(|| name.to_string())
 }
 
-fn is_word(name: &str) -> bool {
+/// What a file defines for others, in its order. All at its top level, if it doesn't say what is
+/// for others.
+pub fn offered(path: &str, text: &str) -> Vec<String> {
+    let kind = code::kind(path);
+    let top = text.lines().filter(|l| !l.starts_with([' ', '\t']) && !l.starts_with("module."));
+    let all: Vec<(&str, String)> =
+        top.filter_map(|l| Some((l, defines(path, l.as_bytes())?))).collect();
+    let public = |(line, name): &&(&str, String)| match kind {
+        Some(Kind::Js) => line.starts_with("export "),
+        Some(Kind::Rust) => line.starts_with("pub"),
+        Some(Kind::Python) => !name.starts_with('_'),
+        Some(Kind::Go) => name.starts_with(char::is_uppercase),
+        None => true,
+    };
+    let mut names: Vec<String> = all.iter().filter(public).map(|(_, n)| n.clone()).collect();
+    if kind == Some(Kind::Js) {
+        // `export { total, label as name }`
+        let given = imports::scan(path, text).given.into_iter().map(|(name, _)| name);
+        names.extend(given.filter(|n| n != "default"));
+    }
+    if names.is_empty() {
+        names = all.into_iter().map(|(_, n)| n).collect();
+    }
+    let mut seen = std::collections::HashSet::new();
+    names.retain(|n| seen.insert(n.clone()));
+    names
+}
+
+/// Whether a name is written like any word, so that the same one elsewhere says nothing.
+pub fn is_word(name: &str) -> bool {
     let rest = || name.chars().skip(1);
     name.chars().all(char::is_alphabetic)
         && (rest().all(char::is_lowercase) || name.chars().all(char::is_uppercase))
@@ -145,7 +177,7 @@ fn definition(line: &[u8]) -> Option<&str> {
     None
 }
 
-fn words(text: &str) -> impl Iterator<Item = &str> {
+pub fn words(text: &str) -> impl Iterator<Item = &str> {
     text.split(|c: char| !c.is_alphanumeric() && c != '_').filter(|w| !w.is_empty())
 }
 
@@ -168,6 +200,20 @@ mod tests {
         assert_eq!(d("func Total(cart *Cart) int {").as_deref(), Some("Total"));
         assert_eq!(d("    return total(items)"), None);
         assert_eq!(d("// function of time"), None);
+    }
+
+    #[test]
+    fn what_is_for_others() {
+        let o = |path: &str, text: &str| offered(path, text).join(" ");
+        let text = "type Row = {};\nexport type Whom = Row;\nexport function whom(a: Row) {\n  const inner = 1;\n}\nconst last = 1;\nexport { last };\n";
+        assert_eq!(o("a.ts", text), "Whom whom last");
+        assert_eq!(o("a.js", "function total() {}\nmodule.exports = total;\n"), "total");
+        assert_eq!(o("a.py", "def _own():\n    pass\n\n\nclass Cart:\n    def add(a):\n"), "Cart");
+        assert_eq!(
+            o("a.rs", "fn own() {}\npub(crate) fn total() {}\npub enum All {}\n"),
+            "total All"
+        );
+        assert_eq!(o("a.go", "func own() {}\nfunc Total() int {\n"), "Total");
     }
 
     #[test]

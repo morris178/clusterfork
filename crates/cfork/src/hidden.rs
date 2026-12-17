@@ -8,6 +8,7 @@ use crate::lacking::some;
 use crate::missing::Missing;
 use crate::model::is_below;
 use crate::needs::{Lack, Need};
+use crate::relay::CFORK;
 use crate::uses::{Asked, asked};
 use cfork_core::{At, Event, FileId, Id, Target, View};
 use std::collections::{BTreeMap, BTreeSet};
@@ -95,10 +96,11 @@ impl Core {
             let one = |h: &&Hide| format!("{start}{}", self.target_name(&h.target));
             of.iter().map(one).collect::<Vec<_>>()
         };
+        let unhide = format!("`{CFORK} unhide ");
         let (mine, others): (Vec<&Hide>, Vec<&Hide>) =
             hides.iter().partition(|h| self.may_unhide(h, me));
         if others.is_empty() {
-            let all = list(&mine, "`cfork unhide ").join("` and ");
+            let all = list(&mine, &unhide).join("` and ");
             return format!("Put it back into the folder: {all}`.");
         }
         let mut by: BTreeMap<&str, Vec<&Hide>> = BTreeMap::new();
@@ -119,7 +121,7 @@ impl Core {
                 false => format!("{who} hid {names}"),
             };
             if who.is_empty() {
-                let commands = list(&of, "`cfork unhide ").join("` and ");
+                let commands = list(&of, &unhide).join("` and ");
                 format!(
                     "{what}. Whether it comes back is for {} to decide: ask, and don't run \
                      {commands}` by yourself.",
@@ -127,7 +129,7 @@ impl Core {
                 )
             } else {
                 format!(
-                    "{what}. Whether it comes back is for {who} to decide: `cfork tell {who} \
+                    "{what}. Whether it comes back is for {who} to decide: `{CFORK} tell {who} \
                      \"...\"`."
                 )
             }
@@ -150,7 +152,7 @@ impl Core {
     }
 
     /// What keeps an edit out of the folder: itself, its branch, or the like of what it builds on.
-    fn kept_by(&self, edit: Id, hides: &[Hide]) -> BTreeSet<Target> {
+    pub fn kept_by(&self, edit: Id, hides: &[Hide]) -> BTreeSet<Target> {
         let mut on = self.model.builds_on(edit);
         on.insert(edit);
         let holds = |t: &Target| match t {

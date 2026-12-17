@@ -3,6 +3,7 @@
 //! Adds what the engine leaves to its host: durability, large and binary files, the executable
 //! bit, and which edits have landed in Git.
 
+use crate::relay::CFORK;
 use crate::repo::Repo;
 use crate::store::{BaseFile, Entry, Meta, Store};
 use crate::util;
@@ -28,7 +29,10 @@ pub struct Model {
     first: Id,
     pub head: Option<String>,
     pub landed: BTreeSet<Id>,
+    /// The edits of each, by who wrote them.
     branches: BTreeMap<String, BTreeSet<Id>>,
+    /// Edits that were handed over, and whose work they are now.
+    given: BTreeMap<Id, String>,
     exec: HashMap<FileId, bool>,
     /// Hash of each base file, by file number. Files without edits are still that, in every view,
     /// and asking the engine for thousands of them takes seconds.
@@ -126,7 +130,8 @@ impl Model {
     }
 
     pub fn load(repo: &Repo, mut store: Store) -> Result<Model> {
-        let epoch = store.epoch()?.context("no log here; run `cfork init`")?;
+        let epoch = store.epoch()?;
+        let epoch = epoch.with_context(|| format!("no log here; run `{CFORK} init`"))?;
         let oids: Vec<String> =
             epoch.base.iter().filter(|f| f.blob.is_none()).filter_map(|f| f.oid.clone()).collect();
         let mut blobs = if oids.is_empty() { vec![] } else { repo.blobs(&oids)? }.into_iter();
@@ -158,6 +163,7 @@ impl Model {
             head: epoch.commit,
             landed: BTreeSet::new(),
             branches: BTreeMap::new(),
+            given: BTreeMap::new(),
             exec: HashMap::new(),
             base: hashes,
             raw: VecDeque::new(),
@@ -187,6 +193,7 @@ impl Model {
                 Entry::Exec { file, exec, .. } => {
                     model.exec.insert(FileId(file), exec);
                 }
+                Entry::Given { edits, to, .. } => model.hand_over(&edits, &to),
                 Entry::Tell { .. } => {}
             }
         }
@@ -348,8 +355,9 @@ impl Model {
         Engine::replay(base.collect::<Vec<_>>(), log).map_err(|e| anyhow!("{e}"))
     }
 
-    pub fn set_exec(&mut self, by: &str, path: &str, exec: bool) -> Result<()> {
-        let files = self.engine.files(&At::merged(self.pos()));
+    /// `at` is the view in which the file has this path.
+    pub fn set_exec(&mut self, by: &str, at: &At, path: &str, exec: bool) -> Result<()> {
+        let files = self.engine.files(at);
         let Some(&file) = files.get(path) else { return Ok(()) };
         if self.exec(file) == exec {
             return Ok(());
@@ -392,6 +400,27 @@ impl Model {
         self.landed.extend(edits);
         self.head = Some(commit.into());
         Ok(())
+    }
+
+    /// Makes edits the work of another branch. Who wrote them stays as it is.
+    pub fn give(&mut self, by: &str, to: &str, edits: &BTreeSet<Id>) -> Result<()> {
+        let edits: Vec<Id> = edits.iter().copied().collect();
+        let entry = Entry::Given { edits: edits.clone(), to: to.into(), by: by.into() };
+        self.store.note(self.pos(), &entry)?;
+        self.hand_over(&edits, to);
+        Ok(())
+    }
+
+    fn hand_over(&mut self, edits: &[Id], to: &str) {
+        self.branches.entry(to.into()).or_default();
+        for &e in edits {
+            let back = self.engine.edit(e).is_some_and(|edit| edit.by.branch == to);
+            if back {
+                self.given.remove(&e)
+            } else {
+                self.given.insert(e, to.into())
+            };
+        }
     }
 
     pub fn move_head(&mut self, commit: Option<String>) -> Result<()> {
@@ -522,13 +551,32 @@ impl Model {
         self.branches.keys()
     }
 
+    /// What a branch has written, also what it has handed over since.
     pub fn edits_of(&self, branch: &str) -> impl Iterator<Item = Id> + '_ {
         self.branches.get(branch).into_iter().flatten().copied()
     }
 
-    /// A branch's edits that no commit contains yet.
+    /// A branch's edits that no commit contains yet, those that were handed over to it included.
     pub fn unlanded(&self, branch: &str) -> BTreeSet<Id> {
-        self.edits_of(branch).filter(|e| !self.landed.contains(e)).collect()
+        let own = self.edits_of(branch).filter(|e| !self.given.contains_key(e));
+        let got = self.given.iter().filter(|(_, to)| *to == branch).map(|(e, _)| *e);
+        own.chain(got).filter(|e| !self.landed.contains(e)).collect()
+    }
+
+    /// Whose work an edit is: its author's, or of whoever it was handed over to.
+    pub fn branch_of(&self, edit: Id) -> Option<&str> {
+        let wrote = self.engine.edit(edit)?;
+        Some(self.given_to(edit).unwrap_or(&wrote.by.branch))
+    }
+
+    pub fn given_to(&self, edit: Id) -> Option<&str> {
+        self.given.get(&edit).map(String::as_str)
+    }
+
+    /// What was handed over and is not committed yet, and to whom.
+    pub fn given(&self) -> impl Iterator<Item = (Id, &str)> {
+        let open = self.given.iter().filter(|(e, _)| !self.landed.contains(e));
+        open.map(|(&e, to)| (e, &to[..]))
     }
 
     /// The branch's unlanded edits and the unlanded edits of others that they build on.

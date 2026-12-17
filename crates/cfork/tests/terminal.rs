@@ -661,8 +661,9 @@ time.sleep(60)
     w.until("raw");
     wait_for(|| !w.set().local_modes.contains(LocalModes::ICANON), LONG);
     kill_cfork(&w);
-    // The program is told that its terminal has gone, and what it says to that is still shown.
-    w.until("rawbye");
+    // The program is told that its terminal has gone, and what it says to that is still shown. The
+    // shell may be faster with its "Killed".
+    w.until("bye");
     wait_for(|| w.set().local_modes == before.local_modes, LONG);
     assert_eq!(w.set().output_modes, before.output_modes);
     wait_for(|| !runs("raw.py killed1"), LONG);

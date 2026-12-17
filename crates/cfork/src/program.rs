@@ -2,6 +2,7 @@
 //! and what went wrong, from what compilers and crashing programs print.
 
 use crate::dev::Files;
+use crate::relay::cfork;
 use crate::{health, util};
 use anyhow::Result;
 use serde_json::Value;
@@ -259,11 +260,15 @@ fn make(name: &str, args: &[String]) -> Result<Option<Program>> {
     let [goal] = &goals[..] else { return Ok(None) };
     let name = [name.to_string()];
     // `make` may stand for the same or for a help text. Then it has to be said.
-    let script = r#"first=$("$@" -pn 2>/dev/null | sed -n 's/^.DEFAULT_GOAL := //p')
+    let script = concat!(
+        r#"first=$("$@" -pn 2>/dev/null | sed -n 's/^.DEFAULT_GOAL := //p')
 case "$first" in
-"$GOAL" | help | run | "") echo "cfork dev: which target builds it? For example: cfork dev merged --build 'make app' -- ./app" >&2; exit 2 ;;
+"$GOAL" | help | run | "") echo "cfork dev: which target builds it? For example: "#,
+        cfork!(),
+        r#" dev merged --build 'make app' -- ./app" >&2; exit 2 ;;
 esac
-exec "$@""#;
+exec "$@""#
+    );
     let goal = goal.replace('\'', "");
     let script = format!("GOAL='{goal}'\n{script}");
     let start = ["sh", "-c", &script, "make"].map(String::from);
@@ -323,10 +328,11 @@ pub fn hint(command: &[String], files: &Names) -> Option<&'static str> {
     (native
         && !files.contains("package.json")
         && matches!(name, "make" | "gmake" | "just" | "task" | "ninja" | "cmake"))
-    .then_some(
-        "this command starts once. To build and start it again after changes: \
-         cfork dev merged --build '<command>' -- <program>",
-    )
+    .then_some(concat!(
+        "this command starts once. To build and start it again after changes: ",
+        cfork!(),
+        " dev merged --build '<command>' -- <program>",
+    ))
 }
 
 // ---- the result ----
