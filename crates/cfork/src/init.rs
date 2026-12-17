@@ -1,5 +1,6 @@
 //! Setting a project up for agents, and undoing exactly that.
 
+use crate::codex_config;
 use crate::relay::{self, cfork};
 use crate::repo::Repo;
 use anyhow::{Context, Result};
@@ -74,6 +75,7 @@ pub const OWN: &[&str] = if relay::ON {
     &[
         ".claude/settings.local.json",
         ".codex/hooks.json",
+        codex_config::FILE,
         ".codex/rules/clusterfork.rules",
         // There each project gets one, so that agents have tools to ask with.
         ".mcp.json",
@@ -90,11 +92,17 @@ pub struct Options {
 }
 
 /// Codex runs nothing from a project that nobody has looked at.
-pub const CODEX_START: &str = "\
+pub const CODEX_START: &str = if relay::ON {
+    "Start Codex with `cfork-relay codex`. For plain `codex` or T3 Code run `cfork-relay trust` \
+     once. Codex needs a trusted folder and Bash. Restart existing sessions. A missed hook can \
+     still let a built-in patch through."
+} else {
+    "\
 Start Codex with `cfork codex`, and everything behind that goes to Codex: `cfork codex exec \"…\"`, \
 `cfork codex resume --last`. Codex runs a project's hooks only after a review, and this answers it \
 for Clusterfork's own hooks, for that run. For plain `codex` and T3 Code, run `cfork trust` once. Without either, Codex agents get no notes \
-and their edits count as yours.";
+and their edits count as yours."
+};
 
 /// Whether somebody here works with Codex.
 pub fn codex_in_use(repo: &Repo) -> bool {
@@ -105,12 +113,19 @@ pub fn codex_in_use(repo: &Repo) -> bool {
 
 fn codex_rules() -> String {
     let names: Vec<String> = ALLOWED.iter().map(|c| format!("\"{c}\"")).collect();
-    format!(
-        "# From `cfork init`: what agents may run without asking. It has to be outside the sandbox,\n\
+    let commands = names.join(", ");
+    let mut rules = format!(
+        "# From `{} init`: what agents may run without asking. It has to be outside the sandbox,\n\
          # which would keep these commands from Clusterfork's daemon.\n\
-         prefix_rule(pattern = [\"cfork\", [{}]], decision = \"allow\")\n",
-        names.join(", ")
-    )
+         prefix_rule(pattern = [\"cfork\", [{commands}]], decision = \"allow\")\n",
+        relay::CFORK
+    );
+    if relay::ON {
+        rules.push_str(&format!(
+            "prefix_rule(pattern = [\"cfork-relay\", [{commands}]], decision = \"allow\")\n"
+        ));
+    }
+    rules
 }
 
 /// Adds our hooks after those that are there.
@@ -169,15 +184,45 @@ fn record(repo: &Repo) -> PathBuf {
     repo.state().join("installed.json")
 }
 
-fn instructions() -> String {
-    if relay::ON {
+fn instructions(codex: bool) -> String {
+    if relay::ON && codex {
+        format!("{INSTRUCTIONS}\n- {}", relay::CODEX_HOW)
+    } else if relay::ON {
         format!("{INSTRUCTIONS}\n- {}", relay::ONLY_BY_ASKING)
     } else {
         INSTRUCTIONS.into()
     }
 }
 
+/// Check before taking down an existing installation, or starting a new daemon.
+#[cfg(feature = "relay")]
+pub fn check_codex_config(repo: &Repo) -> Result<()> {
+    codex_config::check_existing(repo)?;
+    let path = repo.root.join(codex_config::FILE);
+    let mut text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e).context(codex_config::FILE),
+    };
+    if let Ok(bytes) = fs::read(record(repo)) {
+        let touched: Vec<Touched> = serde_json::from_slice(&bytes)?;
+        if let Some(t) = touched.iter().find(|t| t.path == path) {
+            text = if text == t.after {
+                t.before.clone().unwrap_or_default()
+            } else {
+                take_out(&text, t)?
+            };
+        }
+    }
+    codex_config::add(repo, &text)?;
+    Ok(())
+}
+
 pub fn install(repo: &Repo, options: &Options) -> Result<Vec<String>> {
+    #[cfg(feature = "relay")]
+    if options.codex {
+        crate::confine::prepare_codex(repo)?;
+    }
     let mut touched: Vec<Touched> = Vec::new();
     let mut said = Vec::new();
     if record(repo).exists() {
@@ -242,14 +287,35 @@ pub fn install(repo: &Repo, options: &Options) -> Result<Vec<String>> {
             add_codex_hooks(&mut all, &quoted);
             Ok(pretty(&all))
         })?;
-        change(&mut touched, &root.join(".codex/rules/clusterfork.rules"), |_| Ok(codex_rules()))?;
+        change(&mut touched, &root.join(".codex/rules/clusterfork.rules"), |old| {
+            let rules = codex_rules();
+            if !relay::ON || old.is_empty() {
+                return Ok(rules);
+            }
+            let gap = if old.ends_with('\n') { "" } else { "\n" };
+            Ok(format!("{old}{gap}{rules}"))
+        })?;
+        #[cfg(feature = "relay")]
+        {
+            change(&mut touched, &codex_config::script(repo), |_| codex_config::lock(repo))?;
+            change(&mut touched, &root.join(codex_config::FILE), |old| {
+                codex_config::add(repo, old)
+            })?;
+            said.push("Bash lock and MCP server for Codex in .codex/config.toml".into());
+            if repo.run(&["ls-files", "--error-unmatch", codex_config::FILE]).is_ok() {
+                said.push(
+                    "note: .codex/config.toml is tracked. Keep the local paths out of commits."
+                        .into(),
+                );
+            }
+        }
         said.push("hooks and rules for Codex in .codex".into());
         if repo.run(&["ls-files", "--error-unmatch", ".codex/hooks.json"]).is_ok() {
-            said.push(
+            said.push(format!(
                 "note: .codex/hooks.json is in Git. What was added is for this computer only. \
-                 `cfork land` leaves it out; don't commit it yourself either."
-                    .into(),
-            );
+                 `{} land` leaves it out; don't commit it yourself either.",
+                relay::CFORK
+            ));
         }
     }
 
@@ -275,7 +341,10 @@ pub fn install(repo: &Repo, options: &Options) -> Result<Vec<String>> {
                     o if o.ends_with('\n') => "\n",
                     _ => "\n\n",
                 };
-                Ok(format!("{old}{gap}{START}\n{}\n{END}\n", instructions()))
+                Ok(format!(
+                    "{old}{gap}{START}\n{}\n{END}\n",
+                    instructions(options.codex && name == "AGENTS.md")
+                ))
             })?;
             said.push(format!("instructions for agents in {name}"));
         }
@@ -388,12 +457,18 @@ fn take_out(now: &str, t: &Touched) -> Result<String> {
     let name = t.path.file_name().unwrap_or_default().to_string_lossy().to_string();
     if name == "exclude" {
         let before = t.before.as_deref().unwrap_or_default();
-        let ours = OWN.iter().map(|f| format!("/{f}\n"));
-        let ours = ours.filter(|l| t.after.contains(&l[..]) && !before.contains(&l[..]));
-        return Ok(ours.fold(now.into(), |text, l| text.replacen(&l, "", 1)));
+        // Use the recorded additions even if the other build installed them.
+        let added = t.after.strip_prefix(before).unwrap_or_default();
+        let ours = added.split_inclusive('\n').filter(|line| line.starts_with('/'));
+        return Ok(ours.fold(now.into(), |text, l| text.replacen(l, "", 1)));
+    }
+    if t.path.ends_with(codex_config::FILE) {
+        return codex_config::remove(now, t.before.as_deref().unwrap_or_default(), &t.after);
     }
     if name.ends_with(".rules") {
-        return Ok(now.replacen(&t.after, "", 1));
+        let ours =
+            t.after.strip_prefix(t.before.as_deref().unwrap_or_default()).unwrap_or(&t.after);
+        return Ok(now.replacen(ours, "", 1));
     }
     if !name.ends_with(".json") {
         let Some((head, tail)) = now.split_once(START) else { return Ok(now.into()) };

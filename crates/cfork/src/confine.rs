@@ -55,6 +55,16 @@ fi
     Ok(())
 }
 
+/// Codex's workspace-write sandbox can't create these under .git. Do it
+/// during setup so even the first command can enter its mount namespace.
+pub fn prepare_codex(repo: &Repo) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    linux::ssh_copies(repo).context("copying the settings of ssh for Codex")?;
+    #[cfg(not(target_os = "linux"))]
+    let _ = repo;
+    Ok(())
+}
+
 #[cfg(not(target_os = "linux"))]
 fn enter(_repo: &Repo) -> Result<()> {
     bail!("only Linux can show a folder read-only to some programs")
@@ -194,7 +204,7 @@ mod linux {
 
     /// A folder with what `ssh` includes, as files of the person's. `None` if there is nothing.
     /// Other commands may be at the same at the same time.
-    fn ssh_copies(repo: &Repo) -> Result<Option<PathBuf>> {
+    pub(super) fn ssh_copies(repo: &Repo) -> Result<Option<PathBuf>> {
         let is_one = |path: &Path| path.extension().is_some_and(|e| e == "conf");
         let files = |dir: &Path| -> Vec<PathBuf> {
             let all = fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path());

@@ -141,7 +141,13 @@ fn has_other_hook(settings: &Value) -> bool {
 impl Core {
     /// The agent that runs this command, or `None` for a person.
     pub fn caller(&mut self, args: &Value, env: &Value) -> Who {
-        if let Some(call) = args["call"].as_str()
+        // Full Codex metadata is authoritative, even after the hook's call id
+        // has expired. Older clients may send just an id, as Claude Code does.
+        let codex_thread = relay::ON
+            && env["CFORK_HARNESS"] == "codex"
+            && env["CODEX_THREAD_ID"].as_str().is_some_and(|s| !s.is_empty());
+        if !codex_thread
+            && let Some(call) = args["call"].as_str()
             && let Some((_, key)) = self.calls.iter().find(|(id, _)| id == call)
         {
             return Ok(Some(key.clone()));
@@ -180,7 +186,11 @@ impl Core {
         let Some(agent) = self.agents.get_mut(&key) else { return Ok(None) };
         agent.last = util::now_ms();
         if !is_sub {
-            if let Some(pid) = env["cli_pid"].as_u64()
+            if relay::ON && agent.harness == Harness::Codex && !matches!(agent.hooks, Hooks::Seen) {
+                // PreToolUse runs before either a command or an MCP request. Even
+                // the first tool of an ephemeral session has identified it by now.
+                agent.hooks = Hooks::Missing;
+            } else if let Some(pid) = env["cli_pid"].as_u64()
                 && !agent.introduced
             {
                 agent.hooks = match agent.hooks {
@@ -194,6 +204,15 @@ impl Core {
             self.touch(&key);
         }
         self.learn_thread(&key, env);
+        if relay::ON
+            && !is_sub
+            && self.is_codex(&key)
+            && let Some(thread) =
+                env["CODEX_THREAD_ID"].as_str().filter(|s| !s.is_empty() && *s != key)
+        {
+            // A missed hook must never turn a helper's change into its parent's.
+            return Ok(self.subagent_key(&key, thread, "helper"));
+        }
         Ok(Some(key))
     }
 

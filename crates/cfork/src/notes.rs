@@ -1005,7 +1005,7 @@ impl Core {
             "[clusterfork] Your edits are recorded as branch `{}`. If you are to commit them, run \
              `{CFORK} land -m \"...\"`, because `git commit` would take everybody's.{}",
             agent.name,
-            by_asking()
+            by_asking(agent.harness == crate::agents::Harness::Codex)
         ))
     }
 
@@ -1018,7 +1018,7 @@ impl Core {
              would take everybody's.",
             me.name, me.name
         );
-        out.push_str(&by_asking());
+        out.push_str(&by_asking(self.is_codex(key)));
         let others = self.agents.values().filter(|a| {
             let there = a.busy() && a.counts() && a.sub.is_none();
             there && a.branch != me.branch && !a.doing.is_empty()
@@ -1047,8 +1047,14 @@ impl Core {
     }
 }
 
-fn by_asking() -> String {
-    if relay::ON { format!(" {}", relay::ONLY_BY_ASKING) } else { String::new() }
+fn by_asking(codex: bool) -> String {
+    if relay::ON && codex {
+        format!(" {}", relay::CODEX_HOW)
+    } else if relay::ON {
+        format!(" {}", relay::ONLY_BY_ASKING)
+    } else {
+        String::new()
+    }
 }
 
 /// Who made an edit, from one agent's point of view.

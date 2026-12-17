@@ -114,7 +114,11 @@ for line in sys.stdin:
         if cwd := ask["params"].get("cwd"):
             why = None if trusted(cwd) else "not a trusted project"
             layers.insert(0, {"name": {"type": "project"}, "disabledReason": why})
-        result = {"config": settings(), "layers": layers}
+        config = saved()
+        if cwd and trusted(cwd) and os.path.isfile(f"{cwd}/.codex/config.toml"):
+            merge(config, tomllib.load(open(f"{cwd}/.codex/config.toml", "rb")))
+        merge(config, flags)
+        result = {"config": config, "layers": layers}
     if ask["method"] == "config/batchWrite":
         for edit in ask["params"]["edits"]:
             write(edit)

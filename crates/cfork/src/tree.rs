@@ -378,6 +378,29 @@ impl Tree {
 
     // ---- writing ----
 
+    /// A patch has to check *all* its destinations before recording any of them.
+    /// Like put, check the directory for rename, even when the file is read-only.
+    #[cfg(feature = "relay")]
+    pub fn check_put(&self, path: &str) -> Result<()> {
+        use anyhow::ensure;
+        use rustix::fs::{Access, access};
+
+        ensure!(!self.busy.contains(path), "{path} is being written. Try again.");
+        let at = self.root.join(path);
+        if at.try_exists()? {
+            ensure!(fs::symlink_metadata(&at)?.is_file(), "{path} is not a regular file.");
+        }
+        let parent = at.ancestors().skip(1).find(|p| p.exists()).context("no parent directory")?;
+        ensure!(parent.is_dir(), "{} is not a directory.", parent.display());
+        access(parent, Access::WRITE_OK | Access::EXEC_OK)
+            .with_context(|| format!("Cannot write {path}"))?;
+        ensure!(
+            parent.metadata()?.dev() == self.tmp.metadata()?.dev(),
+            "{path} is on a different file system and cannot be swapped safely."
+        );
+        Ok(())
+    }
+
     /// The file and its intent live together, outside the watched tree. Only
     /// rename may remove bytes from the project. Copy then unlink would race a
     /// second save (including across file systems), so leave such paths stuck.

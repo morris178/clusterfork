@@ -69,8 +69,8 @@ fn tools() -> Value {
         ),
     ];
     if relay::ON {
-        const ONLY: &str = " This is how files of the project are changed here: the built-in tools \
-                            are refused, and shell commands can't write to it.";
+        const ONLY: &str =
+            " Shell commands see the project read-only. Use this tool to request a change.";
         for tool in all.iter_mut().filter(|t| t["name"] == "edit" || t["name"] == "write") {
             let about = tool["description"].as_str().unwrap_or_default();
             tool["description"] = format!("{about}{ONLY}").into();
@@ -157,11 +157,26 @@ pub fn run(repo: &Repo) -> Result<()> {
                 if !args.is_object() {
                     args = json!({});
                 }
-                args["call"] = params["_meta"]["claudecode/toolUseId"].clone();
+                let meta = &params["_meta"];
+                let claude = &meta["claudecode/toolUseId"];
+                let codex = relay::ON
+                    && !claude.is_string()
+                    && ["callId", "threadId", "sessionId"].iter().any(|k| meta[*k].is_string());
+                args["call"] = if codex {
+                    // A shared server need only have unique call ids within a thread.
+                    match (meta["threadId"].as_str(), meta["callId"].as_str()) {
+                        (Some(t), Some(c)) if !t.is_empty() && !c.is_empty() => {
+                            format!("codex:{t}:{c}").into()
+                        }
+                        _ => meta["callId"].clone(),
+                    }
+                } else {
+                    claude.clone()
+                };
                 let name = params["name"].as_str().unwrap_or_default();
                 let (text, failed) =
                     if tools().as_array().is_some_and(|t| t.iter().any(|t| t["name"] == name)) {
-                        match client::ask(repo, name, args) {
+                        match client::ask_from(repo, name, args, codex.then_some(meta)) {
                             Ok(r) => (r.text, false),
                             Err(e) => (format!("{e:#}"), true),
                         }

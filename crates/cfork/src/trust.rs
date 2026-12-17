@@ -12,6 +12,7 @@ use crate::agents::{Harness, Hooks};
 use crate::core::Core;
 use crate::daemon;
 use crate::launch::{self, Server};
+use crate::relay::{CFORK, cfork};
 use crate::repo::Repo;
 use crate::store::Entry;
 use crate::util;
@@ -54,7 +55,9 @@ fn keep(repo: &Repo, all: &[Saved]) -> Result<()> {
 fn agreement() -> Option<PathBuf> {
     let var = |name: &str| std::env::var_os(name).map(PathBuf::from).filter(|p| p.is_absolute());
     let config = var("XDG_CONFIG_HOME").or_else(|| Some(var("HOME")?.join(".config")))?;
-    Some(config.join("cfork/codex-hooks-trusted"))
+    // The relay runs an edit inside PreToolUse. Trust in the ordinary build
+    // should not opt anyone into that, or vice versa.
+    Some(config.join(CFORK).join("codex-hooks-trusted"))
 }
 
 pub fn agreed() -> bool {
@@ -66,12 +69,14 @@ pub fn agree() -> Result<String> {
     std::fs::create_dir_all(file.parent().expect("has one"))?;
     std::fs::write(
         &file,
-        "From `cfork trust --always`: `cfork init` trusts Clusterfork's own hooks in Codex.\n\
-         `cfork trust --undo --always` or deleting this file ends that.\n",
+        format!(
+            "From `{CFORK} trust --always`: `{CFORK} init` trusts Clusterfork's own hooks in Codex.\n\
+         `{CFORK} trust --undo --always` or deleting this file ends that.\n"
+        ),
     )?;
     Ok(format!(
-        "From now on `cfork init` does this in every project, for Clusterfork's hooks only. That \
-         is noted in {}; `cfork trust --undo --always` ends it.",
+        "From now on `{CFORK} init` does this in every project, for Clusterfork's hooks only. That \
+         is noted in {}; `{CFORK} trust --undo --always` ends it.",
         file.display()
     ))
 }
@@ -79,7 +84,7 @@ pub fn agree() -> Result<String> {
 pub fn disagree() -> Result<Option<String>> {
     let Some(file) = agreement().filter(|f| f.is_file()) else { return Ok(None) };
     std::fs::remove_file(file)?;
-    Ok(Some("`cfork init` no longer trusts hooks by itself.".into()))
+    Ok(Some(format!("`{CFORK} init` no longer trusts hooks by itself.")))
 }
 
 /// Whether an agent is calling. Its word is not the person's.
@@ -150,7 +155,7 @@ pub fn save(repo: &Repo, folder: bool) -> Result<Vec<String>> {
     );
     let mut said = vec![format!(
         "Codex runs Clusterfork's {} hooks in {root} without asking, also in T3 Code, from the next \
-         session on. That is saved in {}; `cfork trust --undo` takes it back.",
+         session on. That is saved in {}; `{CFORK} trust --undo` takes it back.",
         ours.len(),
         file.display()
     )];
@@ -166,11 +171,15 @@ pub fn save(repo: &Repo, folder: bool) -> Result<Vec<String>> {
     Ok(said)
 }
 
-pub const FOLDER: &str = "\
+pub const FOLDER: &str = concat!(
+    "\
 But Codex doesn't trust the folder itself yet, and until then it ignores every hook in it. `codex` \
 asks you about that when you start it there; T3 Code and `codex exec` don't ask, and leave the hooks \
-out. `cfork trust --folder` settles it. It also makes Codex follow the project's own \
-.codex/config.toml, so do that only for a project you would trust with that.";
+out. `",
+    cfork!(),
+    " trust --folder` settles it. It also makes Codex follow the project's own \
+.codex/config.toml, so do that only for a project you would trust with that."
+);
 
 /// Takes hooks out of Codex's settings, if they are still as we put them there.
 fn forget(server: &mut Server, saved: &Saved, keys: &[String]) -> Result<usize> {
@@ -221,17 +230,30 @@ pub fn undo(repo: &Repo) -> Result<Vec<String>> {
 
 /// What keeps Codex from running our hooks here, if it is started like any other program.
 pub fn lacking(repo: &Repo) -> Result<Option<String>> {
-    let launch::Trust(ours) = launch::trust(repo)?;
+    let trust = launch::trust(repo)?;
+    let ours = &trust.0;
     let mut server = Server::start(&repo.root, &[], None)?;
     let now = entries(&server.ask("config/read", json!({}))?, ["hooks", "state"]);
     let hooks = ours.iter().all(|(k, hash)| now[k]["trusted_hash"] == hash[..]);
-    let folder = !server.hooks(&repo.root)?.untrusted;
+    let found = server.hooks(&repo.root)?;
+    let folder = !found.untrusted;
+    #[cfg(feature = "relay")]
+    if folder {
+        if found.bash_env != Some(crate::codex_config::script(repo)) {
+            return Ok(Some("Codex is not using the project's BASH_ENV. Check your Codex settings and restart Codex.".into()));
+        }
+        if hooks && !trust.runs(&found) {
+            return Ok(Some(
+                "Codex is skipping some relay hooks. Check /hooks, then restart Codex.".into(),
+            ));
+        }
+    }
     Ok(match (hooks, folder) {
         (true, true) => None,
         (true, false) => Some(FOLDER.trim_start_matches("But ").into()),
         (false, _) => Some(format!(
             "Plain `codex` and T3 Code don't run Clusterfork's hooks here until you have trusted \
-             them: `cfork trust{}`, or /hooks in Codex.",
+             them: `{CFORK} trust{}`, or /hooks in Codex.",
             if folder { "" } else { " --folder" }
         )),
     })

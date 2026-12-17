@@ -422,6 +422,8 @@ A landing with a test reserves the next Clusterfork commit. You can keep editing
 
 ## Codex
 
+This section describes the ordinary build. The [relay build](../../docs/relay.md#codex) also supports Codex on Linux with Bash. Use `cfork-relay init --codex`, then `cfork-relay codex` in a trusted folder, or `cfork-relay trust` for T3 Code. Restart existing sessions. The relay applies patches in the hook and denies the original call with a “Done” message. A single crashed or timed-out hook can still let Codex apply a patch itself.
+
 ```sh
 cfork codex                      # instead of `codex`
 cfork codex exec "Fix the tests"  # everything behind it goes to Codex
@@ -524,6 +526,8 @@ Found out with codex-cli 0.177.4:
 
 - `session_id` is the thread. Tool calls of subagents have the session of their parent, plus `agent_id` and `agent_type`.
 - The environment of hooks has no ID. That of shell commands has `CODEX_SESSION_ID`, the main session, and `CODEX_THREAD_ID`, which in a subagent is its own. In T3 Code all threads share one Codex process, so only commands have `T3CODE_THREAD_ID`.
+- A shared MCP server gets the identity on each `tools/call` in `params._meta`. Its `callId` matches `tool_use_id`, `threadId` identifies the caller including a subagent, and `sessionId` identifies the main session. The server doesn't get those IDs in its environment. Pass through `XDG_RUNTIME_DIR` so it finds the same daemon socket as the hooks.
+- Codex skips untrusted hooks. A failed, timed-out or malformed PreToolUse response lets the original call run. Bash reads the project's `BASH_ENV` independently, including for non-login commands, TTYs and background jobs. The built-in patch tool runs outside Bash.
 - `thread/start` trusts the folder for good if the thread may write from its start. A sandbox that comes with `turn/start`, as from T3 Code, does not have that effect.
 - `apply_patch` has the whole patch in `tool_input.command`, and the result is a text without the old contents. If the patch doesn't fit, nothing is written and there is no PostToolUse.
 - A patch written as a heredoc in the shell arrives as an `apply_patch` call of its own, and the shell command around it gets no PostToolUse.

@@ -44,7 +44,7 @@ Your `CLAUDE.md` and `AGENTS.md` survive this. `cfork init` adds one marked bloc
 
 On macOS it builds, but some of its tests failed there when the last release was made, so there is no download. On Windows itself it won't build. WSL 2 should do, but nobody has tried that; keep the project in the Linux file system, not under `/mnt/c`.
 
-It works with Claude Code and Codex, also at the same table. Start Codex with `cfork codex`: it runs Clusterfork's hooks without asking you to review them, and nobody else's. For T3 Code and plain `codex`, run `cfork trust --folder` once, or its agents get no notes. [What else is different there](crates/cfork/README.md#codex). `cfork init --t3` is for T3 Code. `cfork init --mcp` offers tools for reading and editing to all other agents; they can also keep their own, but then Clusterfork only sees what ends up on disk. Sessions that were already running have to be restarted once.
+It works with Claude Code and Codex, also at the same table. Start Codex with `cfork codex`: it runs Clusterfork's hooks without asking you to review them, and nobody else's. For T3 Code and plain `codex`, run `cfork trust --folder` once, or its agents get no notes. [What else is different there](crates/cfork/README.md#codex). For the experimental relay build, see [Codex with `cfork-relay`](docs/relay.md#codex). `cfork init --t3` is for T3 Code. `cfork init --mcp` offers tools for reading and editing to all other agents; they can also keep their own, but then Clusterfork only sees what ends up on disk. Sessions that were already running have to be restarted once.
 
 | | |
 |---|---|

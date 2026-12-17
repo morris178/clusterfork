@@ -1,10 +1,9 @@
 //! The relay build, `--features relay`: an agent can't change the project itself, it asks cfork to.
 //!
-//! In the ordinary build agents write files and Clusterfork finds out whose change it was, for
-//! shell commands from what the command looks like. Here there is nothing to find out. Claude
-//! Code's own edit tools are refused, its commands see the project read-only (`confine.rs`), and
-//! what changes a file is a request (`request.rs`) that says whose it is. So whatever else
-//! changes on disk is the person's.
+//! Claude Code's own edit tools are refused. For Codex, Clusterfork applies a patch during
+//! PreToolUse, then denies the built-in write. A missed hook can still let that write through.
+//! Bash sees the project read-only (`confine.rs`) independently of each tool's hook. A request
+//! (`request.rs`) says whose change it is.
 //!
 //! Only what both builds need is in this file.
 
@@ -90,6 +89,14 @@ pub fn is_confined(root: &Path) -> bool {
 pub const ONLY_BY_ASKING: &str = concat!(
     "Your own file tools and your commands can't change files of this project, so that each change \
      has its right author. ",
+    how!()
+);
+
+pub const CODEX_HOW: &str = concat!(
+    "Use Bash. Shell commands see the project read-only. You can use apply_patch. ",
+    cfork!(),
+    " applies it for you and blocks the built-in call. A 'Done' denial means success, don't retry. \
+     In a sandbox use the cfork MCP tools if the command can't reach the daemon. ",
     how!()
 );
 

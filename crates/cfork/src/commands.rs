@@ -46,6 +46,15 @@ impl Core {
             Err(_) if looks.contains(&name) || runs.contains(&name) => None,
             caller => caller?,
         };
+        if crate::relay::ON
+            && !looks.contains(&name)
+            && !matches!(name, "log" | "diff" | "read" | "tell" | "check_prepare" | "whose")
+            && let Some(agent) = caller.as_ref().and_then(|k| self.agents.get(k))
+            && let Some(warning) =
+                self.agents.get(&agent.session).unwrap_or(agent).missing_codex_hooks()
+        {
+            bail!("{warning}");
+        }
         let me = match &caller {
             Some(key) => self.agents[key].branch.clone(),
             None => self.human.clone(),

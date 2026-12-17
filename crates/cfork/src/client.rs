@@ -2,7 +2,7 @@
 
 use crate::daemon::{Request, Response, build, program, replaced};
 use crate::hooks::{EDITS, deny};
-use crate::relay::{self, CFORK, cfork};
+use crate::relay::{self, CFORK};
 use crate::repo::Repo;
 use crate::shell::{self, PASSED_ON};
 use anyhow::{Context, Result, anyhow, bail};
@@ -66,9 +66,22 @@ const NOT_FROM_HERE: &str = "Clusterfork's daemon is not running, and a command 
                              start it. Run the command again: the next step starts it";
 
 pub fn ask(repo: &Repo, name: &str, args: Value) -> Result<Response> {
+    ask_from(repo, name, args, None)
+}
+
+/// Codex can share a server among threads. The identity belongs to one MCP message,
+/// never to the environment of the server or the tool's arguments.
+pub fn ask_from(repo: &Repo, name: &str, args: Value, codex: Option<&Value>) -> Result<Response> {
     let until = Instant::now() + UNCLEAR;
     let r = loop {
-        let mut env = environment_of_command();
+        let mut env = match codex {
+            Some(meta) => json!({
+                "CODEX_SESSION_ID": meta["sessionId"],
+                "CODEX_THREAD_ID": meta["threadId"],
+                "CFORK_HARNESS": "codex",
+            }),
+            None => environment_of_command(),
+        };
         // A CLI invocation (init, for instance) can make multiple requests.
         // MCP supplies a call field even when the harness omitted its ID.
         if args.get("call").is_none() && !matches!(name, "dev-note" | "app-health") {
@@ -80,7 +93,9 @@ pub fn ask(repo: &Repo, name: &str, args: Value) -> Result<Response> {
         }
         std::thread::sleep(Duration::from_millis(60));
     };
-    if let Some(warning) = &r.warning {
+    if let Some(warning) = &r.warning
+        && r.error.as_ref() != Some(warning)
+    {
         eprintln!("{warning}");
     }
     match r.error {
@@ -324,13 +339,13 @@ fn note_confined(repo: &Repo, args: &Value, is: bool) {
 fn refusal(repo: &Repo, args: &Value, codex: bool) -> Option<&'static str> {
     let tool = args["tool_name"].as_str()?;
     if codex {
-        return matches!(tool, "Bash" | "apply_patch").then_some(concat!(
-            "Nothing was run. This is the relay build of Clusterfork, which works with Claude Code \
-             only: what Codex does here could not be kept from changing files unseen. Tell the \
-             person. `",
-            cfork!(),
-            " init --remove` takes this build out of the project.",
-        ));
+        #[cfg(feature = "relay")]
+        if tool == "Bash" && crate::codex_config::check_lock(repo).is_err() {
+            return Some(
+                "Nothing was run. Codex's Bash lock is missing or changed. Ask the person to run `cfork-relay init --codex` and restart Codex.",
+            );
+        }
+        return None;
     }
     (tool == "Bash" && !confined_note(repo, args).is_file()).then_some(
         "Nothing was run. This session began before Clusterfork was set up here, so its commands \
@@ -364,10 +379,20 @@ pub fn hook(codex: bool) {
     // Codex may have been started by Claude Code, for another project.
     let project = std::env::var("CLAUDE_PROJECT_DIR").ok().filter(|_| !codex);
     let start = project.or_else(|| args["cwd"].as_str().map(String::from));
-    let Some(repo) = start.and_then(|s| Repo::find(s.as_ref()).ok()) else { return };
-    if !repo.initialised() {
+    let before_codex = relay::ON && codex && args["hook_event_name"] == "PreToolUse";
+    let patch = before_codex && args["tool_name"] == "apply_patch";
+    let repo = start.and_then(|s| Repo::find(s.as_ref()).ok());
+    let Some(repo) = repo.filter(Repo::initialised) else {
+        if patch || before_codex && args["tool_name"] == "Bash" {
+            println!(
+                "{}",
+                deny(
+                    "Clusterfork cannot find the project. Restart Codex in the folder set up with `cfork-relay init --codex`."
+                )
+            );
+        }
         return;
-    }
+    };
     let mut env = environment();
     env["CFORK_HARNESS"] = if codex { "codex" } else { "claude" }.into();
     let event = args["hook_event_name"].as_str().unwrap_or_default();
@@ -430,6 +455,9 @@ pub fn hook(codex: bool) {
                 if queued {
                     let _ = std::fs::remove_file(waiting.join(&name));
                 }
+                if patch && r.data["hookSpecificOutput"]["permissionDecision"] != "deny" {
+                    break;
+                }
                 if !r.data.is_null() {
                     println!("{}", r.data);
                 }
@@ -440,6 +468,15 @@ pub fn hook(codex: bool) {
             Err(e) if e.is::<HungUp>() && Instant::now() < until => {}
             Err(_) => break,
         }
+    }
+    if patch {
+        println!(
+            "{}",
+            deny(
+                "[clusterfork] No answer about this patch. Check the files before retrying. Codex must not apply it again."
+            )
+        );
+        return;
     }
     if relay::ON && event == "PreToolUse" && edits_project(&repo, &args) {
         let why = "Nothing was changed, because Clusterfork's daemon gave no answer. Try again.";

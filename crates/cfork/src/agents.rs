@@ -219,13 +219,32 @@ impl Agent {
         self.acted || self.thread.is_some() || self.sub.is_some()
     }
 
+    /// A relay request from Codex should follow at least one hook, even for
+    /// ephemeral sessions. Don't use liveness (only a display heuristic) as permission.
+    pub fn missing_codex_hooks(&self) -> Option<String> {
+        (crate::relay::ON && self.harness == Harness::Codex && !matches!(self.hooks, Hooks::Seen))
+            .then(|| format!(
+                "Warning for {}: no hook events from this session. Clusterfork refuses changes. \
+                 Ask the person to check `cfork-relay doctor`, trust the folder and hooks with \
+                 `cfork-relay trust --folder` if appropriate, then restart Codex.",
+                self.name
+            ))
+    }
+
     pub fn hook_warning(&self) -> Option<String> {
-        (self.live() && self.sub.is_none() && matches!(self.hooks, Hooks::Missing)).then(|| format!(
+        if !self.live() || self.sub.is_some() || !matches!(self.hooks, Hooks::Missing) {
+            return None;
+        }
+        if crate::relay::ON && self.harness == Harness::Codex {
+            return self.missing_codex_hooks();
+        }
+        Some(format!(
             "Warning for {}: no hook events from this session. Shell edits may be credited to the person. {}",
             self.name,
             match self.harness {
                 Harness::Claude => "Restart the agent in this project with cfork hooks enabled.",
-                Harness::Codex => "`cfork trust` lets Codex run them, or start it with `cfork codex`.",
+                Harness::Codex =>
+                    "`cfork trust` lets Codex run them, or start it with `cfork codex`.",
             }
         ))
     }

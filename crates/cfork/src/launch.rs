@@ -39,12 +39,26 @@ pub fn codex(dir: &Path, args: &[String]) -> Result<(Command, Vec<String>)> {
             let mut options = vec!["-c", &option];
             options.extend(passed.options.iter().map(String::as_str));
             match hooks(&passed.dir, &options) {
-                Ok(found) => said = trust.check(&found, passed.unseen),
+                Ok(found) => {
+                    #[cfg(feature = "relay")]
+                    {
+                        ensure!(
+                            trust.runs(&found),
+                            "Codex is not running the relay hooks. Check `cfork-relay doctor`. If you trust this folder and its settings, run `cfork-relay trust --folder`."
+                        );
+                        ensure!(
+                            found.bash_env == Some(crate::codex_config::script(&repo)),
+                            "Codex is not using the project's BASH_ENV. Check your Codex settings and command-line overrides."
+                        );
+                    }
+                    said = trust.check(&found, passed.unseen);
+                }
+                Err(e) if crate::relay::ON => return Err(e.context("cannot check the relay hooks")),
                 Err(e) => said.push(format!("could not ask Codex which hooks it will run: {e:#}")),
             }
             command.args(["-c", &option]);
         }
-        Err(e) if e.is::<NotSetUp>() => return Err(e),
+        Err(e) if crate::relay::ON || e.is::<NotSetUp>() => return Err(e),
         Err(e) => said.push(format!(
             "Codex did not say how to trust Clusterfork's hooks, so it will ask you: {e:#}"
         )),
@@ -95,8 +109,11 @@ struct NotSetUp;
 
 impl std::fmt::Display for NotSetUp {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        f.write_str(
-            "the hooks of this cfork are not in .codex/hooks.json; run `cfork init --codex` first",
+        write!(
+            f,
+            "the hooks of this {} are not in .codex/hooks.json; run `{} init --codex` first",
+            crate::relay::CFORK,
+            crate::relay::CFORK
         )
     }
 }
@@ -120,9 +137,14 @@ pub fn trust(repo: &Repo) -> Result<Trust> {
             Some((event.as_str(), at))
         })
         .collect();
-    if !repo.initialised() || places.is_empty() {
+    if !repo.initialised()
+        || places.is_empty()
+        || crate::relay::ON && !places.contains_key("PreToolUse")
+    {
         bail!(NotSetUp);
     }
+    #[cfg(feature = "relay")]
+    crate::codex_config::check(repo)?;
     let file = file.to_str().context("the path of the project is not UTF-8")?;
     let trust = hashes(&ours)?.into_iter().filter_map(|(event, hash)| {
         let (_, at) = places.iter().find(|(name, _)| snake(name) == event)?;
@@ -167,6 +189,19 @@ fn hashes(ours: &Value) -> Result<BTreeMap<String, String>> {
 }
 
 impl Trust {
+    #[cfg(feature = "relay")]
+    pub fn runs(&self, found: &Found) -> bool {
+        !found.untrusted
+            && self.0.keys().any(|k| k.contains(":pre_tool_use:"))
+            && self.0.keys().all(|key| {
+                found.hooks.iter().any(|h| {
+                    h["key"] == *key
+                        && h["enabled"] == true
+                        && (h["trustStatus"] == "trusted" || h["trustStatus"] == "managed")
+                })
+            })
+    }
+
     /// For `-c`. The same quotes are right in JSON and in TOML.
     fn option(&self) -> String {
         let all = self.0.iter().map(|(k, h)| format!("{}={{trusted_hash={}}}", json!(k), json!(h)));
@@ -233,6 +268,8 @@ pub struct Found {
     pub hooks: Vec<Value>,
     /// The project's own settings are left out, because the folder is not trusted.
     pub untrusted: bool,
+    #[cfg(feature = "relay")]
+    pub bash_env: Option<PathBuf>,
 }
 
 /// The hooks that Codex would have in a directory. It starts no session and runs none of them.
@@ -301,11 +338,22 @@ impl Server {
             bail!("this version of Codex doesn't list hooks as expected");
         };
         let config = self.ask("config/read", json!({ "cwd": dir, "includeLayers": true }));
+        #[cfg(feature = "relay")]
+        let bash_env = config
+            .as_ref()
+            .ok()
+            .and_then(|c| c["config"]["shell_environment_policy"]["set"]["BASH_ENV"].as_str())
+            .map(PathBuf::from);
         let layers = config.map(|mut c| c["layers"].take()).unwrap_or_default();
         let untrusted = layers.as_array().is_some_and(|l| {
             l.iter().any(|l| l["name"]["type"] == "project" && l["disabledReason"].is_string())
         });
-        Ok(Found { hooks, untrusted })
+        Ok(Found {
+            hooks,
+            untrusted,
+            #[cfg(feature = "relay")]
+            bash_env,
+        })
     }
 }
 

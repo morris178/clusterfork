@@ -6,6 +6,7 @@ mod caller;
 mod client;
 mod code;
 mod codex;
+mod codex_config;
 mod commands;
 #[cfg(feature = "relay")]
 mod confine;
@@ -113,8 +114,7 @@ enum Cmd {
         /// Trust the project's folder too, and with it the project's own settings for Codex
         #[arg(long)]
         folder: bool,
-        /// Let `cfork init` do this for its hooks in every project from now on
-        #[arg(long)]
+        #[arg(long, help = format!("Let `{CFORK} init` do this for its hooks in every project from now on"))]
         always: bool,
         /// Take it back
         #[arg(long, conflicts_with = "folder")]
@@ -391,9 +391,12 @@ fn run(cli: Cli) -> Result<ExitCode> {
             ));
         }
         Cmd::Init { t3, codex, no_codex, mcp, no_instructions, .. } => {
+            let codex = codex || !no_codex && init::codex_in_use(&repo);
             #[cfg(feature = "relay")]
             {
-                ensure!(!codex, "the relay build is for Claude Code only so far");
+                if codex {
+                    init::check_codex_config(&repo)?;
+                }
                 confine::check(&repo.root)
                     .context("agents can't be kept from writing files on this computer")?;
             }
@@ -403,11 +406,11 @@ fn run(cli: Cli) -> Result<ExitCode> {
             }
             // What changes now is our doing and nobody's work.
             ask("ping", json!({ "init": true }))?;
-            let codex = !relay::ON && (codex || !no_codex && init::codex_in_use(&repo));
             let mcp = mcp || relay::ON;
             let options = init::Options { codex, t3, mcp, instructions: !no_instructions };
-            let did = init::install(&repo, &options)?;
+            let installed = init::install(&repo, &options);
             ask("ping", json!({ "init": false }))?;
+            let did = installed?;
             print(&format!("{} is ready for several agents:", repo.root.display()));
             did.iter().for_each(|d| print(&format!("  {d}")));
             print(&ask("status", json!({}))?.text);
@@ -843,15 +846,20 @@ fn doctor(repo: &Repo) -> Result<ExitCode> {
     match command(".codex/hooks.json", " hook codex") {
         Some(c) => {
             line(Path::new(&c).is_file(), format!("Codex's hooks call {c}"));
+            #[cfg(feature = "relay")]
+            match codex_config::check(repo) {
+                Ok(()) => line(true, "Codex's Bash lock and MCP server are set up".into()),
+                Err(e) => line(false, format!("{e:#}")),
+            }
             match trust::lacking(repo) {
                 Ok(None) => line(true, "Codex runs them, also in T3 Code".into()),
                 Ok(Some(said)) => print(&format!("note  {said}")),
                 Err(e) => print(&format!("note  {e:#}")),
             }
         }
-        None if !relay::ON && init::codex_in_use(repo) => {
-            print("note  no hooks in .codex/hooks.json; for Codex, run `cfork init --codex`")
-        }
+        None if init::codex_in_use(repo) => print(&format!(
+            "note  no hooks in .codex/hooks.json; for Codex, run `{CFORK} init --codex`"
+        )),
         None => {}
     }
     #[cfg(feature = "relay")]

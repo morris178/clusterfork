@@ -352,7 +352,7 @@ impl Mcp {
         self.ask(json!({ "name": name, "arguments": args, "_meta": of }))
     }
 
-    fn ask(&mut self, params: Value) -> String {
+    pub fn ask(&mut self, params: Value) -> String {
         let message =
             json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params });
         writeln!(self.child.stdin.as_mut().unwrap(), "{message}").unwrap();

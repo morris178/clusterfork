@@ -224,6 +224,11 @@ impl Store {
         events: &[(&Event, &Meta)],
         blobs: &[(String, &[u8])],
     ) -> Result<()> {
+        // A savepoint commits like a transaction on its own. Inside one patch it
+        // leaves all files pending until the last one has also been accepted.
+        #[cfg(feature = "relay")]
+        let tx = self.log.savepoint()?;
+        #[cfg(not(feature = "relay"))]
         let tx = self.log.transaction()?;
         let mut last = self.last.clone();
         {
@@ -243,6 +248,32 @@ impl Store {
         tx.commit()?;
         self.last = last;
         Ok(())
+    }
+
+    /// A patch and its receipt must survive a restart together, also for a no-op
+    /// and after landing starts a new epoch.
+    #[cfg(feature = "relay")]
+    pub fn patched(&self, id: &str) -> Result<bool> {
+        Ok(self
+            .log
+            .query_row("SELECT EXISTS(SELECT 1 FROM meta WHERE key=?1)", [id], |r| r.get(0))?)
+    }
+
+    #[cfg(feature = "relay")]
+    pub fn begin_patch(&self) -> Result<()> {
+        Ok(self.log.execute_batch("BEGIN IMMEDIATE")?)
+    }
+
+    #[cfg(feature = "relay")]
+    pub fn commit_patch(&self, id: &str) -> Result<()> {
+        self.log.execute("INSERT INTO meta VALUES(?1, 1)", [id])?;
+        Ok(self.log.execute_batch("COMMIT")?)
+    }
+
+    /// The caller reloads the model (including the checksum) before using it again.
+    #[cfg(feature = "relay")]
+    pub fn abort_patch(&self) -> Result<()> {
+        Ok(self.log.execute_batch("ROLLBACK")?)
     }
 
     /// All events of the current epoch, with their checksums verified.

@@ -3,6 +3,8 @@
 //! The daemon makes the change in the log, under the name of whoever asked, and writes the folder
 //! from there, as it does when it merges. So the watcher finds nothing that it has to explain.
 
+mod patch;
+
 use crate::builds::{self, Kept};
 use crate::client;
 use crate::commands::{NO_SESSION, Reply, say};

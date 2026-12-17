@@ -167,6 +167,11 @@ impl Core {
             return old;
         }
         let call = input["tool_use_id"].as_str().unwrap_or_default();
+        // If Codex missed the denial, do not replay what the relay already applied.
+        #[cfg(feature = "relay")]
+        if self.model.store.patched(&format!("patch:{key}:{call}")).unwrap_or(false) {
+            return old;
+        }
         let mut parts = self.take_patch(call);
         if parts.is_empty() {
             // The daemon was not there when it started.

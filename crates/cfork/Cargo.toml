@@ -30,4 +30,5 @@ serde_json = { version = "1", features = ["preserve_order"] }
 signal-hook = { version = "0.3", default-features = false, features = ["iterator"] }
 similar = { version = "3", features = ["bytes", "inline"] }
 tempfile = "3"
+toml_edit = "0.25"
 unicode-normalization = "0.1"

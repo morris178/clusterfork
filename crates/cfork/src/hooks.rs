@@ -258,42 +258,7 @@ impl Core {
         let key = match sub {
             None => session.to_string(),
             Some(sub) => {
-                let key = format!("{session}/{sub}");
-                if !self.agents.contains_key(&key) {
-                    let lead = self.agents.get(session)?.clone();
-                    let kind = input["agent_type"].as_str().unwrap_or("helper");
-                    let plain = matches!(kind, "general-purpose" | "default");
-                    let kind = if plain { "helper" } else { kind };
-                    let kind = util::slug(kind).unwrap_or_else(|| "helper".into());
-                    let mut taken = self.taken();
-                    taken.extend(self.agents.values().map(|a| a.name.clone()));
-                    let name = util::unique(&format!("{}/{kind}", lead.branch), &taken);
-                    // In a private copy there is one branch. There it works with whoever started
-                    // it, or it would not see what it is to go on with.
-                    let hidden = self.model.is_hidden(&lead.branch);
-                    let agent = Agent {
-                        key: key.clone(),
-                        sub: Some(sub.into()),
-                        branch: if hidden { lead.branch.clone() } else { name.clone() },
-                        name,
-                        introduced: false,
-                        since: now,
-                        idle: false,
-                        rewrites: Default::default(),
-                        // What the other one is at may be any part of it.
-                        doing: String::new(),
-                        was: BTreeSet::new(),
-                        inbox: vec![],
-                        watch: BTreeSet::new(),
-                        shown: BTreeSet::new(),
-                        leans: BTreeSet::new(),
-                        helpers: BTreeSet::new(),
-                        knows: Default::default(),
-                        ..lead
-                    };
-                    self.agents.insert(key.clone(), agent);
-                }
-                key
+                self.subagent_key(session, sub, input["agent_type"].as_str().unwrap_or("helper"))?
             }
         };
         let agent = self.agents.get_mut(&key)?;
@@ -309,6 +274,44 @@ impl Core {
             // Whoever started it has something more for it. It still knows the files as they were.
             agent.watch.extend(agent.knows.keys().cloned());
             agent.since = now;
+        }
+        Some(key)
+    }
+
+    pub fn subagent_key(&mut self, session: &str, sub: &str, kind: &str) -> Option<String> {
+        let key = format!("{session}/{sub}");
+        if !self.agents.contains_key(&key) {
+            let lead = self.agents.get(session)?.clone();
+            let plain = matches!(kind, "general-purpose" | "default");
+            let kind = if plain { "helper" } else { kind };
+            let kind = util::slug(kind).unwrap_or_else(|| "helper".into());
+            let mut taken = self.taken();
+            taken.extend(self.agents.values().map(|a| a.name.clone()));
+            let name = util::unique(&format!("{}/{kind}", lead.branch), &taken);
+            // In a private copy there is one branch. There it works with whoever started
+            // it, or it would not see what it is to go on with.
+            let hidden = self.model.is_hidden(&lead.branch);
+            let agent = Agent {
+                key: key.clone(),
+                sub: Some(sub.into()),
+                branch: if hidden { lead.branch.clone() } else { name.clone() },
+                name,
+                introduced: false,
+                since: util::now_ms(),
+                idle: false,
+                rewrites: Default::default(),
+                // What the other one is at may be any part of it.
+                doing: String::new(),
+                was: BTreeSet::new(),
+                inbox: vec![],
+                watch: BTreeSet::new(),
+                shown: BTreeSet::new(),
+                leans: BTreeSet::new(),
+                helpers: BTreeSet::new(),
+                knows: Default::default(),
+                ..lead
+            };
+            self.agents.insert(key.clone(), agent);
         }
         Some(key)
     }
@@ -477,6 +480,10 @@ impl Core {
             return deny(&reason);
         }
         if tool == "apply_patch" {
+            #[cfg(feature = "relay")]
+            if self.is_codex(key) {
+                return self.relay_patch(key, input);
+            }
             return self.before_patch(key, input);
         }
         if self.private.contains_key(&branch) {
@@ -1026,6 +1033,43 @@ impl Core {
         self.sync_paths(&BTreeSet::from([path.to_string()]));
         let agent = self.agents.get(key)?;
         let by = model::agent(&agent.name, &agent.branch);
+        let (seen, new) = self.on_copy(key, path, tool, args)?;
+        let from = self.model.pos();
+        let meta = Meta { how: how.into(), call: Some(call.into()), ..Meta::default() };
+        let exec = (relay::ON && args["executable"] == true).then_some(true);
+        let change = Change::Write { path, bytes: &new, exec };
+        let done = match self.apply(Some(key), &by, change, seen.as_ref(), meta) {
+            Ok(done) => done,
+            Err(e) => {
+                eprintln!("{path}: {e:#}");
+                return None;
+            }
+        };
+        self.after_write(Some(key), path, &done, Some((tool, args)));
+        self.settle(from, BTreeSet::from([path.to_string()]), "");
+        let mine =
+            |c: &Clash| c.dependents.iter().chain([&c.loser]).any(|e| done.edits.contains(e));
+        let lost: Vec<Id> = done.clashes.iter().filter(|c| mine(c)).map(|c| c.loser).collect();
+        for &loser in &lost {
+            // Also if it has been told before: this edit is left out as well.
+            if let Some(agent) = self.agents.get_mut(key) {
+                agent.push(Item::Clash { loser, lost: true });
+            }
+        }
+        Some(!lost.is_empty())
+    }
+
+    /// Find a version this applies to, without recording anything yet. A relay
+    /// patch needs to do this for every file before changing the first one.
+    pub fn on_copy(
+        &self,
+        key: &str,
+        path: &str,
+        tool: &str,
+        args: &Value,
+    ) -> Option<(Option<At>, Vec<u8>)> {
+        let agent = self.agents.get(key)?;
+        let by = model::agent(&agent.name, &agent.branch);
         let home = self.model.home(&agent.branch);
         let mut copies: Vec<(At, Vec<u8>)> = Vec::new();
         let know = agent.knows.get(path);
@@ -1076,40 +1120,17 @@ impl Core {
         let (seen, before, new) = carried.unwrap_or((seen, before, new));
         // The engine compares with its own idea of the copy. If that differs from what the model
         // had, use the changes alone.
-        let (seen, new) = match seen {
+        match seen {
             Some(at)
                 if tool == "Write" || self.model.content(&at, path).as_ref() == Some(&before) =>
             {
-                (Some(at), new)
+                Some((Some(at), new))
             }
             _ => {
                 let current = self.model.content(&home, path).unwrap_or_default();
-                (Some(home.clone()), util::merge3(&before, &current, &new)?)
-            }
-        };
-        let from = self.model.pos();
-        let meta = Meta { how: how.into(), call: Some(call.into()), ..Meta::default() };
-        let exec = (relay::ON && args["executable"] == true).then_some(true);
-        let change = Change::Write { path, bytes: &new, exec };
-        let done = match self.apply(Some(key), &by, change, seen.as_ref(), meta) {
-            Ok(done) => done,
-            Err(e) => {
-                eprintln!("{path}: {e:#}");
-                return None;
-            }
-        };
-        self.after_write(Some(key), path, &done, Some((tool, args)));
-        self.settle(from, BTreeSet::from([path.to_string()]), "");
-        let mine =
-            |c: &Clash| c.dependents.iter().chain([&c.loser]).any(|e| done.edits.contains(e));
-        let lost: Vec<Id> = done.clashes.iter().filter(|c| mine(c)).map(|c| c.loser).collect();
-        for &loser in &lost {
-            // Also if it has been told before: this edit is left out as well.
-            if let Some(agent) = self.agents.get_mut(key) {
-                agent.push(Item::Clash { loser, lost: true });
+                Some((Some(home), util::merge3(&before, &current, &new)?))
             }
         }
-        Some(!lost.is_empty())
     }
 
     /// Between two turns none of its tools run, even if the end of one was never reported.
