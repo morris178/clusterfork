@@ -93,6 +93,36 @@ Whole-folder Git commands by agents (`git stash`, `git reset --hard`, `git check
 | `cfork stop` | Stop the daemon; the next command starts it again |
 | `cfork eject` | Stop, remove the hooks, move the log to `.git/cfork-ejected-…` |
 
+### Sharing checks
+
+For several agents on one project, choose a **repeatable, non-interactive** command that validates the whole project. For example, in a pnpm project you could set the local Git options below.
+
+```sh
+git config cfork.sharedCheck 'pnpm check && pnpm test'
+git config cfork.checkJobs 2
+```
+
+With a shared command, the default is two slots. Run `cfork init` again to update the project instructions for agents. The ordinary `cfork check merged -- <command>` still runs exactly the command you give it. Only `--shared` can use someone else's result.
+
+| During development | What happens |
+|---|---|
+| `cfork check --mine --affected` | Suggest test files for this branch. No tests run. |
+| `cfork check --mine --affected -- pnpm test` | Append suggested paths as separate arguments. If in doubt, run the command without extra paths. Use a runner that runs the full suite with no paths. |
+| `cfork check --mine --quick -- pnpm test src/cart.test.ts` | Use a separate copy for a short test, even while the same view has a longer check running. |
+| `cfork check --shared --background` | Request full validation of merged and return immediately. The agent gets the result in a note. |
+| `cfork check --shared` | Wait for full validation, printing the combined output when it finishes and returning the command's exit code. |
+| `cfork check --shared --fresh` | Ignore a previously completed pass. Can still join a check in progress. |
+
+**What gets tested.** The suggestions follow JS and TS imports and re-exports back to test files in the exact requested view, relative to HEAD. Changed tests count too. Changes to a schema, configuration or test setup, removed files, unresolved test imports and changes with no known tests call for the full suite. Import analysis can miss dependencies such as files opened by name. Use focused tests for feedback and shared validation before finishing.
+
+**Which result counts.** Callers for the same validator take turns in one build directory. Each asks for the latest merged tree when it gets there. If merged changed during a run, the worker discards the result and runs again on the latest tree, collecting intervening edits into one run. After three superseded attempts it stops with no current result. Each attempt uses the `cfork.landTimeout` limit. A check doesn't reserve a commit. A tested landing always runs its own test on the tree being committed.
+
+A simultaneous caller can receive the same pass or failure. A pass stays available for 30 seconds. Sharing checks the Git tree, HEAD, validator command, build of Clusterfork, environment apart from session identifiers and shell bookkeeping, and install and environment file timestamps. The validator must not depend on the caller, a mutable database, network state or other inputs outside those checks. Avoid secrets in the output. The last combined log is kept under `.checks` in the project cache. `cfork clean` removes it and the result when idle.
+
+**Where the time goes.** `cfork status` shows running checks, waiters and the last shared outcome with its tree. A failure pointing at an agent's line also reaches that agent. `cfork report --json` lists individual attempts in `checks`, including queue, setup and execution milliseconds, tree, command hash, exit code and whether a result was joined, reused or superseded.
+
+You can set `cfork.checkJobs` alone to a positive number. Checks and landing tests share these slots. Quick checks and full checks can borrow each other's idle capacity. When a slot opens, the kind without a running check has priority, then the oldest request whose view is free. Commands run directly in a shell, `cfork-relay run` and live servers have their own processes outside this limit. To turn sharing and scheduling off, unset both local options and refresh the agent instructions.
+
 ### Is it me or them?
 
 In a folder that everybody works in, a build fails at somebody else's half-written file sooner or later. `cfork check --mine -- npm test` runs it on a copy without that. The copy has the latest commit, your work and

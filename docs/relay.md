@@ -45,7 +45,11 @@ The relay leaves `.git`, paths outside the project and existing Git-ignored file
 
 ## Testing
 
-Besides `--bins`, the suites for this build are `relay_confine`, `relay_request`, `relay_codex`, `giving` and `reservation`. Run `cargo test -p cfork --features relay --bins --test relay_confine --test relay_request --test relay_codex --test giving --test reservation`. The others use native edits, which are refused here.
+Besides `--bins`, the suites for this build are `relay_confine`, `relay_request`, `relay_codex`, `giving`, `reservation` and `shared_checks`. Run `cargo test -p cfork --features relay --bins --test relay_confine --test relay_request --test relay_codex --test giving --test reservation --test shared_checks`. The others use native edits, which are refused here.
+
+## Sharing checks
+
+[Shared validation and focused tests](../crates/cfork/README.md#sharing-checks) work in this build too. With a local `cfork.sharedCheck`, use `cfork-relay check --shared` for full validation and `cfork-relay check --mine --quick -- <command>` for short tests. Tests run in copies and keep the agent's read-only project lock. Use `cfork-relay run` when you intend to bring changes back into the project.
 
 ## When several agents land
 
@@ -61,6 +65,7 @@ While `cfork-relay land` runs a test, it reserves the next commit. If your comma
 - Only the person can run `init` and `eject`, and an agent's command can't start the daemon: the next step of an agent does.
 - A new ignored folder can't be made in the project by a plain command. Build in a copy, with `cfork-relay check`.
 - A program that puts files beside an ignored one can't do that in a folder of the project. SQLite does when it writes a database. Let it work outside the project, then `cfork-relay write data/dev.db < copy.db`.
+- The check limit covers `cfork-relay check` and landing tests. Commands run directly in a shell or through `cfork-relay run` can still compete for CPU and memory.
 - `cfork-relay rm` and `cfork-relay mv` don't take ignored files.
 - What you type after `!` in Claude Code is read-only as well.
 - Tools of other MCP servers are not stopped from writing files. Such a change is put down to the agent whose call was running, as in the ordinary build.

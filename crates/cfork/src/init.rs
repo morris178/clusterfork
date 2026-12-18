@@ -25,10 +25,7 @@ You share this worktree with other agents. Clusterfork tells you when their chan
     cfork!(),
     " tell`.
 - If you get a clash note, fix it before moving on.
-- Format only files you changed. A formatter over the whole project rewrites other agents' work.
-- Before you finish, run the project's checks on merged, which is everybody's work together: `",
-    cfork!(),
-    " check merged -- <command>`."
+- Format only files you changed. A formatter over the whole project rewrites other agents' work."
 );
 
 const EDITORS: &str = "Read|Edit|Write|MultiEdit|NotebookEdit|Bash|mcp__.*";
@@ -184,14 +181,24 @@ fn record(repo: &Repo) -> PathBuf {
     repo.state().join("installed.json")
 }
 
-fn instructions(codex: bool) -> String {
-    if relay::ON && codex {
-        format!("{INSTRUCTIONS}\n- {}", relay::CODEX_HOW)
-    } else if relay::ON {
-        format!("{INSTRUCTIONS}\n- {}", relay::ONLY_BY_ASKING)
+fn instructions(codex: bool, shared: bool) -> String {
+    let tool = relay::CFORK;
+    let checks = if shared {
+        format!(
+            "- While editing, use `{tool} check --mine --affected` to suggest test files. Run short tests with `{tool} check --mine --quick -- <command>`.\n\
+             - Before finishing, use `{tool} check --shared` for the project's full checks on merged. It can join another agent's validation. Add `--background` to keep working, then confirm the current result with `{tool} check --shared` before relying on it."
+        )
     } else {
-        INSTRUCTIONS.into()
+        format!(
+            "- Before you finish, run the project's checks on merged, which is everybody's work together: `{tool} check merged -- <command>`."
+        )
+    };
+    let mut text = format!("{INSTRUCTIONS}\n{checks}");
+    if relay::ON {
+        text.push_str("\n- ");
+        text.push_str(if codex { relay::CODEX_HOW } else { relay::ONLY_BY_ASKING });
     }
+    text
 }
 
 /// Check before taking down an existing installation, or starting a new daemon.
@@ -330,6 +337,7 @@ pub fn install(repo: &Repo, options: &Options) -> Result<Vec<String>> {
     }
 
     if options.instructions {
+        let shared = crate::check_queue::command(repo).is_some();
         for name in instruction_files(root, options.codex) {
             change(&mut touched, &root.join(&name), |old| {
                 if old.split_once(START).is_some_and(|(_, rest)| rest.contains(END)) {
@@ -343,7 +351,7 @@ pub fn install(repo: &Repo, options: &Options) -> Result<Vec<String>> {
                 };
                 Ok(format!(
                     "{old}{gap}{START}\n{}\n{END}\n",
-                    instructions(options.codex && name == "AGENTS.md")
+                    instructions(options.codex && name == "AGENTS.md", shared)
                 ))
             })?;
             said.push(format!("instructions for agents in {name}"));

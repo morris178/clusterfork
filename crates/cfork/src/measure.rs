@@ -18,6 +18,7 @@ use std::collections::{BTreeMap, BTreeSet};
 /// - `read`: `tool` is `first`, `changed` or `same`, after what the agent already knew.
 /// - `refused`: an edit a tool refused. `detail` says what became of it.
 /// - `command`: `cfork <tool>` run by an agent.
+/// - `check`: `detail` contains the view, tree, timings and outcome without the command or its output.
 /// - `wrong`: the engine did not record what was written.
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct Measure {
@@ -282,6 +283,32 @@ impl Core {
                 time(waits.iter().sum::<i64>() / 1000)
             ),
         );
+        let checks: Vec<Value> = of("check")
+            .filter_map(|m| {
+                let mut item: Value = serde_json::from_str(&m.detail).ok()?;
+                item["by"] = json!(m.agent);
+                item["finished"] = m.time.into();
+                Some(item)
+            })
+            .collect();
+        if !checks.is_empty() {
+            let sum = |name: &str| time(checks.iter().filter_map(|m| m[name].as_i64()).sum());
+            let saved = checks
+                .iter()
+                .filter(|m| m["result"] == "joined" || m["result"] == "reused")
+                .count();
+            let stale = checks.iter().filter(|m| m["result"] == "superseded").count();
+            line(
+                "checks",
+                format!(
+                    "{} attempts, {} queued, {} setup, {} running, {saved} shared results, {stale} superseded",
+                    checks.len(),
+                    sum("queue_ms"),
+                    sum("setup_ms"),
+                    sum("run_ms")
+                ),
+            );
+        }
         let width = rows.keys().map(String::len).max().unwrap_or(0).max(5);
         out.push_str(&format!(
             "\n{:width$}  edits  files  refused  lost/won  notes         reads  needless  waited\n",
@@ -315,7 +342,7 @@ impl Core {
         }
         let data = json!({
             "length": length, "agents": rows, "clashes": clashes, "edits": events,
-            "measures": all,
+            "measures": all, "checks": checks,
         });
         Ok((out, data))
     }

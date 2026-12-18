@@ -1464,8 +1464,16 @@ impl Core {
         let (at, needs) = self.view_to_check(args, me)?;
         let files = land_files(&self.model, &self.repo, &self.model.landed_at(), &at)?;
         let tree = write_tree(&self.repo, self.model.head.as_deref(), &files)?;
-        export(&self.repo, &tree, &self.copy_given(args)?)?;
+        if args["inspect"] != true {
+            export(&self.repo, &tree, &self.copy_given(args)?)?;
+        }
         let mut data = self.view_told(&at);
+        data["tree"] = tree.into();
+        data["head"] = json!(self.model.head);
+        data["incomplete"] = (!unread.is_empty() || !self.stuck.is_empty()).into();
+        if args["affected"] == true {
+            data["changes"] = json!(files.iter().map(|(path, _)| path).collect::<Vec<_>>());
+        }
         data["view"] = self.name_to_check(args, me)?.into();
         let mut text = being_written(&unread);
         let with: Vec<&str> =
@@ -1578,10 +1586,22 @@ fn is_landing(pid: u32) -> bool {
 // ---- in the command's own process ----
 
 /// Takes a copy for one command. Whoever wants the same view waits and is told for whom.
-pub fn hold(repo: &Repo, copy: &Value, command: &str) -> Result<Kept> {
+pub fn hold(
+    repo: &Repo,
+    copy: &Value,
+    command: &str,
+    watch: crate::output::Watch<'_>,
+) -> Result<Kept> {
     let short: String = command.lines().next().unwrap_or_default().chars().take(80).collect();
     let who = format!("{}, who runs `{short}`", copy["by"].as_str().unwrap_or_default());
-    Kept::take(repo, builds::RUN, copy["view"].as_str().context("no view")?, &who, true)
+    Kept::take_while(
+        repo,
+        builds::RUN,
+        copy["view"].as_str().context("no view")?,
+        &who,
+        true,
+        watch,
+    )
 }
 
 /// The whole turn is bounded, including retries.

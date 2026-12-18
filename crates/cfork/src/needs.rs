@@ -422,7 +422,7 @@ pub fn told(works: &Works) -> String {
 #[derive(Default)]
 pub struct Failure {
     /// The places in files that it names.
-    places: Vec<(String, usize)>,
+    pub places: Vec<(String, usize)>,
     missing: Vec<Missing>,
 }
 
@@ -437,6 +437,10 @@ pub fn run(
     if status.success() {
         return Ok((status, Failure::default()));
     }
+    Ok((status, diagnose(dir, &lines)))
+}
+
+pub fn diagnose(dir: &Path, lines: &[String]) -> Failure {
     let root = format!("{}/", dir.display());
     let has = |p: &str| dir.join(p).is_file() && !p.starts_with('/');
     let place = |line: &str| {
@@ -445,8 +449,8 @@ pub fn run(
             .or_else(|| location(&line, &has).map(|(p, n)| (p.to_string(), n)));
         found.map(|(p, n)| (p.trim_start_matches("./").to_string(), n))
     };
-    let missing = missing(&lines, place);
-    Ok((status, Failure { places: places(dir, lines.iter()), missing }))
+    let missing = missing(lines, place);
+    Failure { places: places(dir, lines.iter()), missing }
 }
 
 /// The places in a directory that an output names, each once.

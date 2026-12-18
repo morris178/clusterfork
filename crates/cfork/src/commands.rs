@@ -60,6 +60,9 @@ impl Core {
             None => self.human.clone(),
         };
         let author = caller.as_ref().map_or(self.human.clone(), |k| self.agents[k].name.clone());
+        if name == "check_done" {
+            return self.check_done(args, caller.as_deref(), &author);
+        }
         let text = |name: &str| args[name].as_str().unwrap_or_default();
         if !matches!(name, "read" | "edit" | "write") {
             self.sync();
@@ -95,7 +98,13 @@ impl Core {
             "hide" | "unhide" => self.hide(&author, &me, args, name == "hide"),
             "yield" => self.yield_(&author, &me, text("clash")),
             "try" => self.try_hidden(caller.as_deref(), &author, args["name"].as_str()),
-            "copy" => self.copy_named(args, &me, &author),
+            "copy" => {
+                let mut reply = self.copy_named(args, &me, &author)?;
+                if args["background"] == true {
+                    reply.data["caller"] = json!(caller);
+                }
+                Ok(reply)
+            }
             "land_prepare" => self.land_prepare(args, &me, caller, &author, env),
             "land_finish" => self.finish_test(args, &author, env),
             "land_after" => self.land_after(args, &me, caller, &author),
@@ -216,6 +225,16 @@ impl Core {
         let names: BTreeMap<_, _> = files.iter().map(|(p, f)| (*f, p.clone())).collect();
         let head = self.model.head.as_deref().map_or("no commit yet", |h| &h[..h.len().min(9)]);
         let mut out = format!("{} is the merged view, on {head}\n", self.repo.root.display());
+        let checks = crate::check_queue::active(&self.repo)?;
+        for job in &checks {
+            out.push_str(&format!("  {}\n", job.describe()));
+        }
+        if let Some(last) = &self.last_validation {
+            out.push_str(&format!(
+                "  last shared check: {}\n",
+                last["message"].as_str().unwrap_or_default()
+            ));
+        }
         let testing = self.testing_branch();
         if let Some(branch) = testing {
             out.push_str(&format!("  {branch} is testing the next commit\n"));
@@ -376,6 +395,7 @@ impl Core {
             out.push_str(&format!("{warning}\n"));
         }
         let data = json!({
+            "checks": checks, "last_validation": self.last_validation,
             "warnings": warnings,
             "root": self.repo.root, "head": self.model.head, "position": merged.pos,
             "branches": rows, "clashes": open, "messages": messages, "stuck": self.stuck,

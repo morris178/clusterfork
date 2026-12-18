@@ -1,8 +1,11 @@
 //! Clusterfork: many coding agents in one worktree.
 
+mod affected;
 mod agents;
 mod builds;
 mod caller;
+mod check_queue;
+mod checks;
 mod client;
 mod code;
 mod codex;
@@ -204,6 +207,23 @@ enum Cmd {
         /// Also the uncommitted work of this branch or in this file, finished or not
         #[arg(long, value_name = "BRANCH OR FILE", conflicts_with = "without")]
         with: Vec<String>,
+        /// Run the project's shared validation on merged (cfork.sharedCheck)
+        #[arg(long, conflicts_with_all = ["mine","branch","without","with","with_subagents","command","quick","affected"])]
+        shared: bool,
+        /// Return immediately and send the shared result to your session
+        #[arg(long, requires = "shared")]
+        background: bool,
+        /// Ignore a previously completed pass
+        #[arg(long, requires = "shared")]
+        fresh: bool,
+        #[arg(long, hide = true, requires = "shared", conflicts_with = "background")]
+        notify: bool,
+        /// Use a separate build copy for a short check
+        #[arg(long)]
+        quick: bool,
+        /// Suggest affected JS/TS tests, or append their paths to an explicit test command
+        #[arg(long)]
+        affected: bool,
         /// Default: `git config cfork.test`
         #[arg(last = true)]
         command: Vec<String>,
@@ -523,7 +543,25 @@ fn run(cli: Cli) -> Result<ExitCode> {
             return Ok(code(status.with_context(|| program.clone())?));
         }
         Cmd::Dev(args) => return dev::run(&repo, &here, args),
-        Cmd::Check { view, mine, with_subagents: group, branch, without, with, command } => {
+        Cmd::Check {
+            view,
+            mine,
+            with_subagents: group,
+            branch,
+            without,
+            with,
+            command,
+            shared,
+            background,
+            fresh,
+            notify,
+            quick,
+            affected,
+        } => {
+            if shared {
+                ensure!(view.is_empty() || view == ["merged"], "shared validation runs on merged");
+                return checks::shared(&repo, background, fresh, notify);
+            }
             // Without the dashes a command looks like a view.
             let typed = view.join(" ");
             let dashes =
@@ -543,7 +581,10 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 _ => Some(typed.clone()),
             };
             let typed_command = command.clone();
-            let command = if command.is_empty() {
+            let suggest = affected && command.is_empty();
+            let command = if affected {
+                command
+            } else if command.is_empty() {
                 let Some(c) = test_command(&repo) else {
                     ensure!(known, "which command? {dashes}");
                     let view = if typed.is_empty() { "merged" } else { &typed };
@@ -566,26 +607,20 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 let start = format!("{CFORK} check {which}{group}{}", with.collect::<String>());
                 [start].into_iter().chain(typed_command.clone()).collect::<Vec<_>>()
             });
-            let mut args =
-                json!({ "branch": branch, "without": without, "group": group, "with": with });
+            let args = json!({ "branch": branch, "without": without, "group": group, "with": with, "affected":affected });
+            if suggest {
+                return affected::suggest(&repo, args);
+            }
             let copy = ask("copy", args.clone());
             let copy = if known { copy } else { copy.context(dashes) }?.data;
-            // Before the files are changed, which may be under somebody's running build.
-            let held = landing::hold(&repo, &copy, command.last().expect("not empty"))?;
-            let dir = &held.path;
-            args["dir"] = dir.to_str().context("a path that is not text")?.into();
-            let r = landing::prepare(&repo, "check_prepare", &args)?;
-            eprintln!(
-                "cfork: running on {} in {}{}",
-                r.data["view"].as_str().unwrap_or_default(),
-                dir.display(),
-                r.text
+            return checks::run(
+                &repo,
+                args,
+                copy,
+                command,
+                again.unwrap_or_default(),
+                quick || affected,
             );
-            give_modules(&repo, dir);
-            let done = needs::run(dir, Command::new(&command[0]).args(&command[1..]), None);
-            let (status, failure) = done.with_context(|| command[0].clone())?;
-            needs::tell_whose(&repo, &r.data, &failure, &again.unwrap_or_default());
-            return Ok(code(status));
         }
         Cmd::Land { waited: Some(branch), .. } => {
             let landed = || -> Result<()> {
@@ -723,9 +758,12 @@ fn land(repo: &Repo, mut args: Value, test: Option<String>) -> Result<String> {
         check()?;
         let copy = match &held {
             Some(copy) => copy,
-            None => {
-                held.insert(landing::hold(repo, &json!({"view":"land", "by":plan["by"]}), test)?)
-            }
+            None => held.insert(landing::hold(
+                repo,
+                &json!({"view":"land", "by":plan["by"]}),
+                test,
+                &mut check,
+            )?),
         };
         let dir = &copy.path;
         git_out::export(repo, plan["tree"].as_str().context("missing tree")?, dir)?;

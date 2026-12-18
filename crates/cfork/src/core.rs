@@ -63,6 +63,8 @@ pub struct Core {
     pub issues: BTreeMap<String, Issue>,
     /// What running servers say of the app.
     pub apps: Apps,
+    /// Last observation, never used to approve a different tree.
+    pub last_validation: Option<serde_json::Value>,
     pub titles: Vec<crate::titles::Ask>,
     /// T3 Code's threads to be found for agents that don't know theirs.
     pub threads: Vec<crate::titles::Ask>,
@@ -257,6 +259,7 @@ impl Core {
             dev_notes: BTreeMap::new(),
             issues: issues.unwrap_or_default(),
             apps: Apps::default(),
+            last_validation: None,
             titles: vec![],
             threads: vec![],
             silence: Default::default(),

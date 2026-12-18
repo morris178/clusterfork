@@ -53,6 +53,7 @@ pub struct Kept {
     pub path: PathBuf,
     /// None inside of a command that has it already.
     pub lock: Option<File>,
+    _permit: Option<crate::check_queue::Permit>,
     repo: Repo,
 }
 
@@ -61,14 +62,31 @@ impl Kept {
     /// most of what is needed. `who` is told to whoever waits for it. Without `wait` a second one
     /// is made for the same view.
     pub fn take(repo: &Repo, purpose: &str, view: &str, who: &str, wait: bool) -> Result<Self> {
-        let kept = |path, lock| Self { path, lock, repo: repo.clone() };
+        Self::take_while(repo, purpose, view, who, wait, &mut || Ok(()))
+    }
+
+    /// Keep a landing's deadline and reservation checks live while it waits.
+    pub fn take_while(
+        repo: &Repo,
+        purpose: &str,
+        view: &str,
+        who: &str,
+        wait: bool,
+        watch: crate::output::Watch<'_>,
+    ) -> Result<Self> {
         if let Some(dir) = std::env::var_os(INSIDE).map(PathBuf::from)
             && is_kept(repo, &dir)
             && name(&dir).starts_with(purpose)
             && view_of(dir.parent().context("no parent")?) == view
+            && view != "shared"
         {
-            return Ok(kept(dir, None));
+            return Ok(Self { path: dir, lock: None, repo: repo.clone(), _permit: None });
         }
+        let permit = if purpose == RUN {
+            crate::check_queue::Permit::take(repo, view, who, watch)?
+        } else {
+            None
+        };
         let mut told = String::new();
         let (slot, mut lock) = loop {
             let all = Locked::new(repo)?;
@@ -89,6 +107,7 @@ impl Kept {
             }
             if let Some(mut lock) = busy {
                 drop(all);
+                watch()?;
                 let mut who = String::new();
                 lock.read_to_string(&mut who)?;
                 if !who.is_empty() && who != told {
@@ -135,7 +154,7 @@ impl Kept {
         // Left by a Git that was killed. Nobody else is in here.
         let _ = fs::remove_file(beside(&path, ".index.lock"));
         fs::create_dir_all(&path)?;
-        Ok(kept(path, Some(lock)))
+        Ok(Self { path, lock: Some(lock), repo: repo.clone(), _permit: permit })
     }
 }
 
@@ -297,6 +316,7 @@ pub fn describe(repo: &Repo) -> Result<String> {
 pub fn clean(repo: &Repo) -> Result<String> {
     let _all = Locked::new(repo)?;
     let (mut freed, mut busy) = (0, 0);
+    crate::check_queue::clear_receipt(repo)?;
     for slot in all(repo)? {
         let lock = lock_of(&slot)?;
         if try_lock(&lock)? {
