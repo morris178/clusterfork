@@ -714,3 +714,178 @@ fn restarting_with_a_prediction_does_not_publish_it_or_lose_the_request() {
     history(&p, "Two\nbase\n");
     assert_eq!(p.file("../trials"), "both\nalone\n");
 }
+
+fn shared_train(command: &str) -> Project {
+    let p = project();
+    p.git(&["config", "cfork.sharedOverlap", "true"]);
+    p.git(&["config", "cfork.checkJobs", "2"]);
+    p.git(&["config", "cfork.landTimeout", "20"]);
+    p.git(&[
+        "config",
+        "cfork.sharedCheck",
+        &command.replace("ROOT", &p.root.display().to_string()),
+    ]);
+    p
+}
+
+fn status(p: &Project) -> serde_json::Value {
+    serde_json::from_str(&p.cfork(&["status", "--json"])).unwrap()
+}
+
+#[test]
+fn shared_train_pipelines_automatic_retries_and_after_in_two_slots() {
+    let p = shared_train(
+        r#"
+        test -f ROOT/../allow || exit 2
+        test -f one && test ! -f later || exit 3
+        echo "$TMPDIR" >> ROOT/../dirs
+        if test -f three; then
+            test -f two && touch ROOT/../third
+        elif test -f two; then
+            touch ROOT/../second
+            until test -f ROOT/../go2; do sleep .02; done
+        else
+            touch ROOT/../runs
+            until test -f ROOT/../go; do sleep .02; done
+        fi
+    "#,
+    );
+    let temp = p.root.with_file_name("temp");
+    std::fs::create_dir(&temp).unwrap();
+    p.git(&["config", "cfork.checkTmpdir", temp.to_str().unwrap()]);
+    if cfg!(feature = "relay") {
+        let cmd = p.git(&["config", "cfork.sharedCheck"]);
+        p.git(&[
+            "config",
+            "cfork.sharedCheck",
+            &format!("test ! -w {}/README || exit 4; {cmd}", p.root.display()),
+        ]);
+    }
+    let (mut a, mut b, mut c) = (p.agent("First"), p.agent("Second"), p.agent("Third"));
+    write(&mut a, "one");
+    write(&mut b, "two");
+    write(&mut c, "three");
+    for agent in [&a, &b, &c] {
+        assert!(agent.bash("cfork check --shared").contains("FAILED"));
+    }
+    p.put("../allow", "");
+    let first = a.start("cfork land -m One");
+    started(&p);
+    assert!(b.bash("cfork land -m Two").contains("queued"));
+    wait_for(|| p.exists("../second"), LONG);
+    assert!(c.bash("cfork land --after second -m Three").contains("as soon as"));
+    write(&mut c, "later");
+    let live = status(&p);
+    assert_eq!(live["testing_ahead"], "second");
+    assert_eq!(live["checks"].as_array().unwrap().len(), 2);
+    assert!(!p.exists("../third"));
+    go(&p);
+    assert!(a.finish(first).contains("Landed first"));
+    wait_for(|| p.exists("../third"), LONG);
+    assert_eq!(p.git(&["log", "--format=%s"]), "One\nbase\n");
+    assert_eq!(status(&p)["testing_ahead"], "third");
+    p.put("../go2", "");
+    history(&p, "Three\nTwo\nOne\nbase\n");
+    assert_eq!(p.git(&["status", "--short"]), "?? later\n");
+    let dirs = p.file("../dirs");
+    assert_eq!(dirs.lines().collect::<std::collections::BTreeSet<_>>().len(), 3);
+    for path in dirs.lines().map(std::path::Path::new) {
+        assert_eq!(path.parent(), Some(temp.as_path()));
+        assert!(!path.exists());
+    }
+    let report: serde_json::Value = serde_json::from_str(&p.cfork(&["report", "--json"])).unwrap();
+    let rows = report["checks"].as_array().unwrap();
+    assert_eq!(rows.len(), 6, "{rows:?}");
+    for (who, rev) in [("first", "HEAD~2"), ("second", "HEAD~1"), ("third", "HEAD")] {
+        let row = rows.iter().find(|r| r["by"] == who && r["view"] == "land").unwrap();
+        assert_eq!(row["ahead"], who != "first");
+        assert_eq!(row["exit"], 0);
+        assert_eq!(row["tree"], p.git(&["rev-parse", &format!("{rev}^{{tree}}")]).trim());
+        assert_eq!(row["head"], p.git(&["rev-parse", &format!("{rev}^")]).trim());
+    }
+}
+
+#[test]
+fn shared_train_releases_a_failed_prerequisite_without_dropping_the_follower() {
+    let p = shared_train(
+        "if test -f two; then echo run >> ROOT/../trials; test -f one; else touch ROOT/../runs; until test -f ROOT/../go; do sleep .02; done; test -f ROOT/../fixed; fi",
+    );
+    let (mut a, mut b) = (p.agent("First"), p.agent("Second"));
+    write(&mut a, "one");
+    write(&mut b, "two");
+    let first = a.start("cfork land --shared -m One");
+    started(&p);
+    assert!(b.bash("cfork land --after first --shared -m Two").contains("as soon as"));
+    wait_for(|| p.exists("../trials"), LONG);
+    go(&p);
+    assert!(a.finish(first).contains("not landed"));
+    wait_for(|| status(&p)["testing_ahead"].is_null(), LONG);
+    assert_eq!(p.git(&["log", "--format=%s"]), "base\n");
+    assert!(status(&p)["branches"].as_array().unwrap().iter().any(|b| b["lands_after"] == "first"));
+    p.put("../fixed", "");
+    assert!(a.bash("cfork land --shared -m One").contains("Landed first"));
+    history(&p, "Two\nOne\nbase\n");
+    assert_eq!(p.file("../trials"), "run\nrun\n");
+}
+
+#[test]
+fn shared_train_never_extends_permission_to_custom_tests_or_overrides_an_opt_out() {
+    for mode in ["custom", "serial", "one-slot", "disabled"] {
+        let p = shared_train(
+            "if test -f two; then touch ROOT/../second; else touch ROOT/../runs; until test -f ROOT/../go; do sleep .02; done; fi",
+        );
+        match mode {
+            "serial" => {
+                p.git(&["config", "cfork.mergeTrain", "false"]);
+            }
+            "one-slot" => {
+                p.git(&["config", "cfork.checkJobs", "1"]);
+            }
+            "disabled" => {
+                p.git(&["config", "cfork.sharedOverlap", "false"]);
+            }
+            _ => {}
+        }
+        let (mut a, mut b) = (p.agent("First"), p.agent("Second"));
+        write(&mut a, "one");
+        write(&mut b, "two");
+        let first = a.start("cfork land --shared -m One");
+        started(&p);
+        let said = if mode == "custom" {
+            b.bash(&format!("cfork land --test 'touch {}/../second' -m Two", p.root.display()))
+        } else {
+            b.bash("cfork land --shared -m Two")
+        };
+        assert!(said.contains("queued"), "{said}");
+        assert!(status(&p)["testing_ahead"].is_null());
+        assert!(!p.exists("../second"));
+        go(&p);
+        assert!(a.finish(first).contains("Landed first"));
+        history(&p, "Two\nOne\nbase\n");
+        assert!(p.exists("../second"));
+    }
+}
+
+#[test]
+fn shared_train_rechecks_configuration_after_an_early_pass() {
+    let p = shared_train(
+        "if test -f two; then touch ROOT/../second; else touch ROOT/../runs; until test -f ROOT/../go; do sleep .02; done; fi",
+    );
+    p.git(&["config", "cfork.mergeTrain", "true"]);
+    let (mut a, mut b) = (p.agent("First"), p.agent("Second"));
+    write(&mut a, "one");
+    write(&mut b, "two");
+    let first = a.start(&format!("cfork land --test '{}' -m One", test(&p, "true")));
+    started(&p);
+    assert!(b.bash("cfork land --shared -m Two").contains("queued"));
+    wait_for(|| p.exists("../second") && status(&p)["checks"].as_array().unwrap().len() == 1, LONG);
+    p.git(&["config", "cfork.sharedCheck", "exit 7"]);
+    go(&p);
+    assert!(a.finish(first).contains("Landed first"));
+    wait_for(
+        || status(&p)["queued"] == serde_json::json!([]) && status(&p)["testing"].is_null(),
+        LONG,
+    );
+    assert_eq!(p.git(&["log", "--format=%s"]), "One\nbase\n");
+    assert!(b.bash("true").contains("cfork.sharedCheck changed"));
+}

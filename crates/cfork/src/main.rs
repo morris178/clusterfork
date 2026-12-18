@@ -658,7 +658,16 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Cmd::Land { waited: Some(branch), .. } => {
             let landed = || -> Result<()> {
                 let mut args = ask("land_waited", json!({ "waited": branch }))?.data;
-                let test = args["test"].as_str().map(String::from);
+                // An early automatic retry belongs to this worker only. If its
+                // prerequisite fails, the queued request keeps its original guard.
+                let test =
+                    if let Some(cmd) = args["prediction"]["retest"].as_str().map(String::from) {
+                        args["untested"] = false.into();
+                        args["shared_retest"] = true.into();
+                        Some(cmd)
+                    } else {
+                        args["test"].as_str().map(String::from)
+                    };
                 args["waited"] = branch.clone().into();
                 land(&repo, args, test).map(|_| ())
             };
@@ -788,13 +797,13 @@ fn queued_test(
 
 /// Test one possible successor in a separate build directory. This function
 /// never asks to commit. Keep even a failure private until the plan is known.
-fn test_ahead(
+fn test_ahead<'a>(
     repo: &Repo,
-    args: &Value,
+    args: &'a Value,
     test: &str,
     timeout: Duration,
     cancelled: &std::sync::atomic::AtomicBool,
-) -> Result<()> {
+) -> Result<Option<checks::Validator<'a>>> {
     let tree = args["prediction"]["tree"].as_str().context("missing predicted tree")?;
     let deadline = Instant::now() + timeout;
     let mut next = Instant::now();
@@ -820,11 +829,21 @@ fn test_ahead(
         Ok(())
     };
     check()?;
-    let copy = builds::Kept::take(repo, builds::RUN, "land-ahead", test, false)?;
+    let mut time = checks::Timing::new(&[test.to_string()]);
+    // A promoted worker can still be testing when its successor starts.
+    // They share the job budget but must not contend for the same view.
+    let view = format!("land-ahead-{}", std::process::id());
+    let copy = landing::hold(repo, &json!({"view":view, "by":args["by"]}), test, &mut check)?;
+    time.acquired();
     git_out::export(repo, tree, &copy.path)?;
+    if args["shared"] == true || args["shared_retest"] == true {
+        let plan = json!({"tree":tree, "parent":args["prediction"]["parent"], "ahead":true});
+        return checks::retest(repo, &copy.path, &plan, args, time, &mut check).map(Some);
+    }
     give_modules(repo, &copy.path);
     check()?;
-    queued_test(repo, args["agent"] == true, &copy.path, test, &mut check)
+    queued_test(repo, args["agent"] == true, &copy.path, test, &mut check)?;
+    Ok(None)
 }
 
 /// A test reserves the next commit. Git itself can still move HEAD.
@@ -913,7 +932,10 @@ fn land(repo: &Repo, mut args: Value, test: Option<String>) -> Result<String> {
         check()?;
         let uses = plan["uses"].as_str().unwrap_or_default();
         if let Some(result) = early {
-            result.map_err(|e| anyhow::anyhow!("{e:#}{uses}"))?;
+            if let Some(validator) = result.map_err(|e| anyhow::anyhow!("{e:#}{uses}"))? {
+                // An early pass may have been waiting for the front commit.
+                validator.unchanged(repo)?;
+            }
             return Ok(client::ask(repo, "land_finish", plan)?.text);
         }
         let copy = match &held {

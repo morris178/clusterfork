@@ -43,9 +43,9 @@ impl Core {
         // preparation loop. Don't scan the worktree until it has the turn.
         if name == "land_prepare"
             && let Some(branch) = args["waited"].as_str()
-            && self.wait_for_turn(branch, env)?
+            && let Some(reply) = self.wait_for_turn(branch, env)?
         {
-            return Ok(Reply { text: String::new(), data: json!({"wait":true, "turn":true}) });
+            return Ok(reply);
         }
         // Who has asked for a run is known from its start.
         let runs = ["run_prepare", "run_finish"];
@@ -242,8 +242,8 @@ impl Core {
         let names: BTreeMap<_, _> = files.iter().map(|(p, f)| (*f, p.clone())).collect();
         let head = self.model.head.as_deref().map_or("no commit yet", |h| &h[..h.len().min(9)]);
         let mut out = format!("{} is the merged view, on {head}\n", self.repo.root.display());
-        let active_checks = crate::check_queue::active(&self.repo)?;
-        for job in &active_checks {
+        let checks = crate::check_queue::active(&self.repo)?;
+        for job in &checks {
             out.push_str(&format!("  {}\n", job.describe()));
         }
         if let Some(last) = &self.last_validation {
@@ -256,8 +256,8 @@ impl Core {
         if let Some(branch) = testing {
             out.push_str(&format!("  {branch} is testing the next commit\n"));
         }
-        let ahead = self.testing_ahead();
-        if let Some(branch) = ahead {
+        let testing_ahead = self.testing_ahead();
+        if let Some(branch) = testing_ahead {
             out.push_str(&format!("  {branch} testing ahead of its turn\n"));
         }
         let queued: Vec<_> = self
@@ -416,11 +416,12 @@ impl Core {
             out.push_str(&format!("{warning}\n"));
         }
         let data = json!({
-            "checks": active_checks, "last_validation": self.last_validation,
+            "checks": checks, "last_validation": self.last_validation,
             "warnings": warnings,
             "root": self.repo.root, "head": self.model.head, "position": merged.pos,
             "branches": rows, "clashes": open, "messages": messages, "stuck": self.stuck,
-            "broken": broken, "testing": testing, "queued": queued, "testing_ahead": ahead,
+            "broken": broken, "testing": testing, "queued": queued,
+            "testing_ahead": testing_ahead,
         });
         Ok(Reply { text: out, data })
     }

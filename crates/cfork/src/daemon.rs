@@ -295,9 +295,10 @@ fn serve(core: &Shared, stream: UnixStream) -> Result<()> {
     };
     // A follower may have just queued, or the next candidate may now be
     // known. Start promptly, even if a test takes less than one sweep.
-    if request.name == "land_prepare"
-        && response.error.is_none()
-        && (response.data["queued"] == true || response.data["tree"].is_string())
+    if response.error.is_none()
+        && (request.name == "land_after"
+            || request.name == "land_prepare"
+                && (response.data["queued"] == true || response.data["tree"].is_string()))
         && let Some((branch, child)) = guard.start_ahead()
     {
         look_after(core, branch, child);

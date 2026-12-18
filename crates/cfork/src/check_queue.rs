@@ -122,7 +122,7 @@ pub fn command(repo: &Repo) -> Option<String> {
     repo.text(&["config", "--local", "cfork.sharedCheck"]).ok().filter(|s| !s.is_empty())
 }
 
-fn budget(repo: &Repo) -> Result<Option<usize>> {
+pub(crate) fn budget(repo: &Repo) -> Result<Option<usize>> {
     let Ok(value) = repo.text(&["config", "--local", "cfork.checkJobs"]) else {
         return Ok(command(repo).map(|_| 2));
     };

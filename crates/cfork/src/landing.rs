@@ -43,6 +43,8 @@ pub struct Candidate {
     base: Option<String>,
     commit: String,
     edits: BTreeSet<Id>,
+    /// Overlap permission for the local validator never extends to arbitrary tests.
+    shared_only: bool,
 }
 
 /// A queued worker can test this tree before its turn, but must obtain a
@@ -51,6 +53,9 @@ pub struct Candidate {
 struct Prediction {
     parent: String,
     tree: String,
+    /// An automatic retry has no explicit test stored on the queued request.
+    #[serde(default)]
+    retest: Option<String>,
 }
 
 fn caller_pid(env: &Value) -> Result<u32> {
@@ -925,11 +930,24 @@ impl Core {
                     .context("test timeout too long")?,
             });
         }
-        self.candidate = self
-            .repo
-            .text(&["config", "--bool", "cfork.mergeTrain"])
-            .is_ok_and(|v| v == "true")
-            .then(|| Candidate { pid, base: self.model.head.clone(), commit, edits: set.clone() });
+        // Permission to overlap shared validators also covers two exact
+        // invocations of that validator. An explicit mergeTrain setting wins.
+        let train = self.repo.command().args(["config", "--bool", "cfork.mergeTrain"]).output();
+        let shared_only = train.as_ref().is_ok_and(|v| v.status.code() == Some(1))
+            && (args["shared"] == true || args["shared_retest"] == true)
+            && self
+                .repo
+                .text(&["config", "--local", "--bool", "cfork.sharedOverlap"])
+                .is_ok_and(|v| v == "true");
+        self.candidate = (shared_only
+            || train.is_ok_and(|v| v.status.success() && v.stdout == b"true\n"))
+        .then(|| Candidate {
+            pid,
+            base: self.model.head.clone(),
+            commit,
+            edits: set.clone(),
+            shared_only,
+        });
         data["tree"] = tree.into();
         data["by"] = by.into();
         data["daemon"] = std::process::id().into();
@@ -1343,9 +1361,11 @@ impl Core {
     }
 
     pub fn testing_branch(&self) -> Option<&str> {
-        self.reserved()
-            .map(|r| r.branch.as_str())
-            .or_else(|| self.worker().filter(|w| w.test.is_some()).map(|w| w.branch.as_str()))
+        self.reserved().map(|r| r.branch.as_str()).or_else(|| {
+            self.worker()
+                .filter(|w| w.test.is_some() || self.active_candidate().is_some())
+                .map(|w| w.branch.as_str())
+        })
     }
 
     fn active_candidate(&self) -> Option<&Candidate> {
@@ -1358,25 +1378,46 @@ impl Core {
         self.waiting.iter().find(|w| w.prediction.is_some()).map(|w| w.branch.as_str())
     }
 
+    /// Evaluate readiness either at HEAD or after the proposed first commit.
+    /// A prediction never changes what the actual queue considers landed.
+    fn ready_after(&self, w: &Waiting, ahead: Option<&Candidate>) -> bool {
+        let open =
+            |e: &Id| !self.model.landed.contains(e) && !ahead.is_some_and(|c| c.edits.contains(e));
+        if w.queued() {
+            return true;
+        }
+        if !w.asked.is_empty() {
+            return w
+                .asked
+                .iter()
+                .all(|e| !open(e) || self.model.branch_of(*e) == Some(&w.branch[..]));
+        }
+        // A partial landing may still lack what the follower builds on.
+        let needed = self.model.land_set_of(w.edits.clone());
+        (w.landed || !w.theirs.iter().any(open))
+            && !needed.iter().any(|e| open(e) && self.model.branch_of(*e) == Some(&w.after[..]))
+    }
+
     /// The oldest ready request goes first. A dependency never holds up its prerequisite.
-    fn next_landing(&self) -> Option<usize> {
-        let open = |e: &Id| !self.model.landed.contains(e);
+    fn next_after(&self, ahead: Option<&Candidate>) -> Option<usize> {
         self.waiting.iter().position(|w| {
             if w.pid.is_some() && w.prediction.is_none() {
-                return false; // already has the turn
+                return false;
             }
-            if w.queued() {
-                return true;
+            // Only project a blocked dependency if it has a test to run.
+            // Other requests can still test provisionally in the meantime.
+            if ahead.is_some()
+                && !w.queued()
+                && (!w.asked.is_empty() || w.test.is_none() && !w.untested)
+            {
+                return false;
             }
-            if !w.asked.is_empty() {
-                let has = |e: &Id| !open(e) || self.model.branch_of(*e) == Some(&w.branch[..]);
-                return w.asked.iter().all(has);
-            }
-            // Landed in part only, it may still lack what this one builds on.
-            let needed = self.model.land_set_of(w.edits.clone());
-            (w.landed || !w.theirs.iter().any(open))
-                && !needed.iter().any(|&e| self.model.branch_of(e) == Some(&w.after[..]))
+            self.ready_after(w, ahead)
         })
+    }
+
+    fn next_landing(&self) -> Option<usize> {
+        self.next_after(None)
     }
 
     /// What a landing waited for is committed, and nothing is left for it.
@@ -1390,37 +1431,64 @@ impl Core {
 
     /// Called under the same lock as land_prepare. A worker that finishes first
     /// still waits for the real turn, including older requests that became ready.
-    pub fn wait_for_turn(&mut self, branch: &str, env: &Value) -> Result<bool> {
+    pub fn wait_for_turn(&mut self, branch: &str, env: &Value) -> Result<Option<Reply>> {
         self.check_worker(branch, env)?;
-        if self.waited(branch)?.prediction.is_none() {
-            return Ok(false);
+        let w = self.waited(branch)?;
+        if w.prediction.is_none() {
+            return Ok(None);
         }
+        let wait = || Some(Reply { text: String::new(), data: json!({"wait":true, "turn":true}) });
         if self.reserved().is_some() || self.worker().is_some() {
-            return Ok(true);
+            return Ok(wait());
+        }
+        if !self.ready_after(w, None) {
+            // The predicted prerequisite didn't land. Retire only this
+            // worker. The original --after request must still be able to run.
+            let w = self.waiting.iter_mut().find(|w| w.branch == branch).unwrap();
+            w.pid = None;
+            w.prediction = None;
+            self.save_waiting();
+            return Ok(Some(Reply { text: String::new(), data: json!({"done":""}) }));
         }
         let Some(i) = self.next_landing().filter(|&i| self.waiting[i].branch == branch) else {
-            return Ok(true);
+            return Ok(wait());
         };
         self.waiting[i].prediction = None;
         self.save_waiting();
-        Ok(false)
+        Ok(None)
     }
 
-    /// At most one test ahead. Only a plain, ready request can go early.
-    /// If planning this combined view fails, leave it in the serial queue.
+    /// Predict only the next ready request. A direct --after dependency
+    /// may be satisfied by the front commit. Never predict a handover.
     pub fn start_ahead(&mut self) -> Option<(String, Child)> {
         let c = self.active_candidate()?;
-        if self.testing_ahead().is_some() {
+        if self.testing_ahead().is_some() || crate::check_queue::budget(&self.repo).ok()? == Some(1)
+        {
             return None;
         }
-        let i = self.next_landing()?;
+        let i = self.next_after(Some(c))?;
         let w = &self.waiting[i];
-        if !w.queued() || w.all || w.test.is_none() || w.pid.is_some() {
+        if w.all || !w.asked.is_empty() || w.pid.is_some() {
             return None;
         }
-        let args = json!({"waited": w.branch, "lacking": w.lacking});
+        let mut args = json!({"waited": w.branch, "lacking": w.lacking});
+        if !w.queued() {
+            args["after"] = w.after.clone().into();
+        }
         let next = self.plan_landing(&args, &w.branch).ok()?;
         if !next.stops.is_empty() || next.consent.is_some() || next.set.is_subset(&c.edits) {
+            return None;
+        }
+        let retest = if w.test.is_none() {
+            let remaining = next.set.difference(&c.edits).copied().collect();
+            if !w.untested || !self.needs_shared_retest(&remaining).ok()? {
+                return None;
+            }
+            Some(crate::check_queue::command(&self.repo)?)
+        } else {
+            None
+        };
+        if c.shared_only && !w.shared && retest.is_none() {
             return None;
         }
         let edits = self.model.landed.iter().chain(&c.edits).chain(&next.set).copied();
@@ -1430,7 +1498,7 @@ impl Core {
         }
         let files = land_files(&self.model, &self.repo, &self.model.landed_at(), &at).ok()?;
         let tree = write_tree(&self.repo, c.base.as_deref(), &files).ok()?;
-        let prediction = Prediction { parent: c.commit.clone(), tree };
+        let prediction = Prediction { parent: c.commit.clone(), tree, retest };
         self.spawn_landing(i, Some(prediction))
     }
 
