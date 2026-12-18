@@ -1391,7 +1391,9 @@ impl Core {
             if self.repo.head()? != self.model.head {
                 continue;
             }
-            if !at_work {
+            // While opening, what is in the folder counts as it is. Without a list of commands
+            // a young Git folder is taken for Git at work, and opening makes it young itself.
+            if !at_work || self.opening && !locked {
                 if !locked {
                     self.index = stamp;
                 }

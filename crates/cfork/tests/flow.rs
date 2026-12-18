@@ -668,7 +668,9 @@ fn a_dirty_start_loses_nothing() {
     assert_eq!(p.git(&["diff", "--cached"]), staged);
     let log = p.cfork(&["log"]);
     for what in ["a.txt +1 -1", "new.txt created", "gone.txt deleted", "pic.bin"] {
-        assert!(log.contains(what), "{what}: {log}");
+        // What was there before is the start, not somebody's later work.
+        let line = log.lines().find(|l| l.contains(what));
+        assert!(line.is_some_and(|l| l.ends_with("(init)")), "{what}: {log}");
     }
     assert!(!log.contains(".env.local"), "{log}");
     p.cfork(&["land", "human", "-m", "wip"]);
