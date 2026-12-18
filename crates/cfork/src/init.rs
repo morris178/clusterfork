@@ -185,8 +185,9 @@ fn instructions(codex: bool, shared: bool) -> String {
     let tool = relay::CFORK;
     let checks = if shared {
         format!(
-            "- While editing, use `{tool} check --mine --affected` to suggest test files. Run short tests with `{tool} check --mine --quick -- <command>`.\n\
-             - Before finishing, use `{tool} check --shared` for the project's full checks on merged. It can join another agent's validation. Add `--background` to keep working, then confirm the current result with `{tool} check --shared` before relying on it."
+            "- Use `{tool} check --mine --quick -- <command>` while editing only if the result will guide your next edit. For JS/TS, `{tool} check --mine --affected` can suggest test files.\n\
+             - Review your changes before the final check. When ready to land, go straight to `{tool} check --shared` once. It can join a running check. Use `{tool} check --shared --brief` for short output with the same exit code and coverage. If your edits passed, land promptly. If you edit again, validate the revised work. For stricter checks on dependencies, use `{tool} check --shared --snapshot`.\n\
+             - On failure, use the attribution or `{tool} why <file:line>`. Fix failures of yours. If only another agent's work failed, tell them and try `{tool} check --shared --join-only --brief` once. This never starts another check. If no check matches, only other work still fails or your edits were missed, a plain landing tests your proposed commit."
         )
     } else {
         format!(

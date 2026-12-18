@@ -69,6 +69,15 @@ impl Core {
         };
         let author = caller.as_ref().map_or(self.human.clone(), |k| self.agents[k].name.clone());
         if name == "check_done" {
+            // A background landing has no session. Use the original requester
+            // only for measurements from the worker we launched for that job.
+            if args["timing"]["view"] == "land"
+                && let Some(pid) = env["cli_pid"].as_u64()
+                && let Some(w) = self.waiting.iter().find(|w| w.is_run_by(pid as u32))
+            {
+                let by = w.by.clone();
+                return self.check_done(args, None, &by);
+            }
             return self.check_done(args, caller.as_deref(), &author);
         }
         let text = |name: &str| args[name].as_str().unwrap_or_default();
@@ -233,8 +242,8 @@ impl Core {
         let names: BTreeMap<_, _> = files.iter().map(|(p, f)| (*f, p.clone())).collect();
         let head = self.model.head.as_deref().map_or("no commit yet", |h| &h[..h.len().min(9)]);
         let mut out = format!("{} is the merged view, on {head}\n", self.repo.root.display());
-        let checks = crate::check_queue::active(&self.repo)?;
-        for job in &checks {
+        let active_checks = crate::check_queue::active(&self.repo)?;
+        for job in &active_checks {
             out.push_str(&format!("  {}\n", job.describe()));
         }
         if let Some(last) = &self.last_validation {
@@ -407,7 +416,7 @@ impl Core {
             out.push_str(&format!("{warning}\n"));
         }
         let data = json!({
-            "checks": checks, "last_validation": self.last_validation,
+            "checks": active_checks, "last_validation": self.last_validation,
             "warnings": warnings,
             "root": self.repo.root, "head": self.model.head, "position": merged.pos,
             "branches": rows, "clashes": open, "messages": messages, "stuck": self.stuck,

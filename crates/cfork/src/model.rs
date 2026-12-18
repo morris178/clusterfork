@@ -611,6 +611,56 @@ impl Model {
         self.engine.clashes(at)
     }
 
+    /// A commit may need one hunk of a text edit while its other hunks lost.
+    /// Require the *same* losses to have been explicitly settled against the
+    /// winners in this commit, both in merged and in the proposed next commit.
+    pub fn text_resolutions(&self, c: &Clash, at: &At, next: &At) -> Option<BTreeSet<Id>> {
+        use cfork_core::Status;
+        let edit = self.engine.edit(c.loser)?;
+        if edit.kind != Kind::Text || !c.dependents.is_empty() || c.ops.is_empty() {
+            return None;
+        }
+        let current = self.engine.status(at, c.loser).ok()?;
+        if !current.contains(&Status::Applied) {
+            return None;
+        }
+        let merged = self.merged();
+        for view in [&merged, next] {
+            if self.engine.path_in(view, c.file).as_ref() != Some(&c.path)
+                || self.clashes_at(view).iter().any(|other| other.file == c.file)
+            {
+                return None;
+            }
+        }
+        let now = self.engine.status(&merged, c.loser).ok()?;
+        let then = self.engine.status(next, c.loser).ok()?;
+        let mut edits = BTreeSet::new();
+        for &op @ (id, index) in &c.ops {
+            if id != c.loser {
+                return None;
+            }
+            let i = index as usize;
+            let Status::Lost { to } = current[i] else { return None };
+            let Status::Settled { by } = now[i] else { return None };
+            if then[i] != now[i] {
+                return None;
+            }
+            let decision = self.engine.edit(by)?;
+            if decision.kind != Kind::Text
+                || decision.file != c.file
+                || !decision.ops.iter().any(|o| {
+                    o.context.as_ref().is_some_and(|cx| {
+                        cx.decisions.contains(&(op, to)) && !cx.unconfirmed.contains(&op)
+                    })
+                })
+            {
+                return None;
+            }
+            edits.insert(by);
+        }
+        Some(edits)
+    }
+
     pub fn blame(&self, at: &At, path: &str) -> Vec<Why> {
         self.engine.blame(at, path).unwrap_or_default()
     }
@@ -631,6 +681,84 @@ impl Model {
             *paths = (self.pos(), files.into_iter().map(|(p, f)| (f, p)).collect());
         }
         paths.1.get(&file).cloned()
+    }
+
+    /// A passing tree may still cover these edits after another branch
+    /// changed unrelated lines in the same file. Require a continuous log
+    /// of text edits, no dependence on our changes and no change of file.
+    /// The client also checks both actual Git blobs against these hashes.
+    pub fn independent_changes(
+        &self,
+        own: &BTreeSet<Id>,
+        tested: Id,
+    ) -> BTreeMap<String, [String; 2]> {
+        if tested >= self.pos() || own.last().is_none_or(|&e| e > tested) {
+            return BTreeMap::new();
+        }
+        let then = At::merged(tested);
+        let now = self.merged();
+        let mut candidates = BTreeSet::new();
+        let mut unsafe_files = BTreeSet::new();
+        for &id in own {
+            let Some(edit) = self.engine.edit(id) else { return BTreeMap::new() };
+            if edit.kind != Kind::Text
+                || [&then, &now].iter().any(|at| {
+                    !self.engine.status(at, id).is_ok_and(|ops| {
+                        !ops.is_empty() && ops.iter().all(|op| *op == cfork_core::Status::Applied)
+                    })
+                })
+            {
+                unsafe_files.insert(edit.file);
+            } else {
+                candidates.insert(edit.file);
+            }
+        }
+        let mut changed = BTreeSet::new();
+        for id in tested + 1..=self.pos() {
+            // Hiding, restoring and yielding can alter older edits too.
+            let Some(edit) = self.engine.edit(id) else { return BTreeMap::new() };
+            if !candidates.contains(&edit.file) {
+                continue;
+            }
+            if edit.kind != Kind::Text
+                || !self.engine.dependencies(id).is_ok_and(|deps| deps.is_disjoint(own))
+            {
+                unsafe_files.insert(edit.file);
+            }
+            changed.insert(edit.file);
+        }
+        let clashes = self.clashes_at(&then);
+        changed
+            .difference(&unsafe_files)
+            .filter_map(|&file| {
+                let path = self.engine.path_in(&then, file)?;
+                if self.path_of(file)? != path
+                    || clashes.iter().any(|c| c.file == file || c.path == path)
+                {
+                    return None;
+                }
+                let old = self.content(&then, &path)?;
+                let new = self.content(&now, &path)?;
+                Some((path, [util::hash(&old), util::hash(&new)]))
+            })
+            .collect()
+    }
+
+    /// Keep both sides of moves, even when somebody renamed the file again.
+    pub fn touched_paths(&self, edits: &BTreeSet<Id>) -> Option<BTreeSet<String>> {
+        let mut paths = BTreeSet::new();
+        for &id in edits {
+            let edit = self.engine.edit(id)?;
+            let before = self.engine.path_in(&edit.seen, edit.file);
+            let after = self.engine.path_in(&edit.seen.clone().plus(id), edit.file);
+            if before.is_none() && after.is_none() {
+                return None;
+            }
+            paths.extend(before);
+            paths.extend(after);
+            paths.extend(self.path_of(edit.file));
+        }
+        Some(paths)
     }
 
     /// Where an edit's file is now, or was when the edit was made.

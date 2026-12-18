@@ -41,6 +41,182 @@ fn history(p: &Project, expected: &str) {
 }
 
 #[test]
+fn the_branch_in_front_takes_the_lines_it_needs_without_waiting_back() {
+    let p = project();
+    let (mut fees, mut export) = (p.agent("Fees"), p.agent("Export"));
+    let change = |a: &mut Agent, from: &str, to: &str| {
+        if cfg!(feature = "relay") {
+            a.bash(&format!("cfork edit README --old {from} --new {to}"))
+        } else {
+            a.read("README");
+            a.edit("README", from, to)
+        }
+    };
+    change(&mut fees, "hello", "fees");
+    change(&mut export, "fees", "fees_csv");
+    write(&mut export, "download");
+    let queued = export.bash("cfork land --after fees -m Export --test 'test -f download'");
+    assert!(queued.contains("as soon as fees"), "{queued}");
+    let note = change(&mut fees, "fees_csv", "renamed_csv");
+    let dry = fees.bash("cfork land --dry-run");
+    for text in [note, dry] {
+        assert!(text.contains("export is already waiting for fees"), "{text}");
+        assert!(!text.contains("--after export"), "{text}");
+    }
+    assert!(fees.fails(&["land", "--after", "export"]).contains("already waits"));
+    fees.bash("cfork land -m Fees --test 'grep -q renamed_csv README && ! test -f download'");
+    history(&p, "Export\nFees\nbase\n");
+    assert_eq!(p.git(&["show", "HEAD^:README"]), "renamed_csv\n");
+    assert_eq!(p.git(&["status", "--porcelain"]), "");
+}
+
+fn change_readme(agent: &mut Agent, from: &str, to: &str) {
+    if cfg!(feature = "relay") {
+        agent.bash_as_agent(&["edit", "README", "--old", from, "--new", to]);
+    } else {
+        agent.edit("README", from, to);
+    }
+}
+
+const ORIGINAL: &str = "dues\nseparator\nkeys dues\n";
+const FEES: &str = "fees\nseparator\nkeys fees games\n";
+const BOTH: &str = "fees games\nseparator\nkeys fees games\n";
+
+fn overlapping_edits(fees: &mut Agent, export: &mut Agent) {
+    fees.read("README");
+    export.read("README");
+    change_readme(fees, "dues\nseparator", "fees\nseparator");
+    // Export loses on the first line but wins on the last one.
+    change_readme(export, ORIGINAL, "dues games\nseparator\nkeys dues games\n");
+    fees.read("README");
+    change_readme(fees, "keys dues games", "keys fees games");
+}
+
+fn resolve_and_queue(export: &mut Agent) {
+    export.read("README");
+    change_readme(export, "fees\nseparator", "fees games\nseparator");
+    write(export, "download");
+    let queued = export.bash("cfork land --after fees -m Export --test 'grep -qx \"fees games\" README && test -f download'");
+    assert!(queued.contains("as soon as fees"), "{queued}");
+}
+
+#[test]
+fn the_queued_branch_keeps_its_resolution_of_a_partial_dependency() {
+    let p = Project::new(&[("README", ORIGINAL)]);
+    let (mut fees, mut export) = (p.agent("Fees"), p.agent("Export"));
+    overlapping_edits(&mut fees, &mut export);
+    assert_eq!(p.file("README"), FEES);
+    assert!(p.cfork(&["status"]).contains("clash"));
+    assert!(export.fails(&["land", "--after", "fees"]).contains("unsettled"));
+    let blocked = fees.fails(&["land"]);
+    assert!(blocked.contains("export needs to settle") && !blocked.contains("yield"), "{blocked}");
+    resolve_and_queue(&mut export);
+    assert_eq!(p.file("README"), BOTH);
+    assert!(!p.cfork(&["status"]).contains("clash"));
+    export.stop();
+    let dry = fees.bash("cfork land --dry-run");
+    assert!(dry.contains("stays in export") && !dry.contains("yield"), "{dry}");
+    let said = fees.bash("cfork land -m Fees --test 'grep -qx fees README && grep -qx \"keys fees games\" README && ! test -f download'");
+    assert!(said.contains("Landed fees"), "{said}");
+    history(&p, "Export\nFees\nbase\n");
+    assert_eq!(p.git(&["show", "HEAD^:README"]), FEES);
+    assert_eq!(p.git(&["show", "HEAD:README"]), BOTH);
+    assert_eq!(p.git(&["status", "--porcelain"]), "");
+}
+
+#[test]
+fn cancelling_the_resolution_during_the_first_test_stops_the_commit() {
+    let p = Project::new(&[("README", ORIGINAL)]);
+    let (mut fees, mut export) = (p.agent("Fees"), p.agent("Export"));
+    overlapping_edits(&mut fees, &mut export);
+    resolve_and_queue(&mut export);
+    let first = fees.start(&format!("cfork land -m Fees --test '{}'", test(&p, "true")));
+    started(&p);
+    export.bash("cfork land --cancel");
+    go(&p);
+    let said = fees.finish(first);
+    assert!(said.contains("queued resolution") && said.contains("changed"), "{said}");
+    assert_eq!(p.git(&["log", "--format=%s"]), "base\n");
+    let said = fees.fails(&["land"]);
+    assert!(said.contains("only in this proposed commit") && !said.contains("yield"), "{said}");
+    assert_eq!(p.file("README"), BOTH);
+    p.sound();
+}
+
+#[test]
+fn a_second_collision_while_settling_the_first_keeps_both_resolutions() {
+    let base = "mayDues\ncomment dues\nA\nkeys dues\nB\nmayDues dues\n";
+    let p = Project::new(&[("README", base)]);
+    let (mut fees, mut export) = (p.agent("Fees"), p.agent("Export"));
+    fees.read("README");
+    export.read("README");
+    change_readme(&mut fees, base, "mayFees\ncomment fees\nA\nkeys dues\nB\nmayFees dues\n");
+    change_readme(
+        &mut export,
+        base,
+        "mayDues\ncomment games dues\nA\nkeys games dues\nB\ngames mayDues dues\n",
+    );
+    let seen = "mayFees\ncomment fees\nA\nkeys games dues\nB\nmayFees dues\n";
+    assert_eq!(p.file("README"), seen);
+    export.read("README");
+    fees.read("README");
+    let first = "mayFees\ncomment fees\nA\nkeys games fees\nB\nmayFees fees\n";
+    change_readme(&mut fees, seen, first);
+    change_readme(
+        &mut export,
+        seen,
+        "mayFees\ncomment games fees\nA\nkeys games dues\nB\ngames mayFees dues\n",
+    );
+    assert!(p.cfork(&["status"]).contains("clash"));
+    assert_eq!(
+        p.file("README"),
+        "mayFees\ncomment games fees\nA\nkeys games fees\nB\nmayFees fees\n"
+    );
+    export.read("README");
+    change_readme(&mut export, "mayFees fees\n", "games mayFees fees\n");
+    let merged = "mayFees\ncomment games fees\nA\nkeys games fees\nB\ngames mayFees fees\n";
+    assert_eq!(p.file("README"), merged);
+    assert!(!p.cfork(&["status"]).contains("clash"));
+    let said = export.bash("cfork land --after fees -m Export");
+    assert!(said.contains("as soon as fees"), "{said}");
+    export.stop();
+    let said = fees.bash("cfork land -m Fees");
+    assert!(said.contains("Landed fees"), "{said}");
+    history(&p, "Export\nFees\nbase\n");
+    assert_eq!(p.git(&["show", "HEAD^:README"]), first);
+    assert_eq!(p.git(&["show", "HEAD:README"]), merged);
+    assert_eq!(p.git(&["status", "--porcelain"]), "");
+}
+
+#[test]
+fn the_second_commit_can_fail_its_test_and_retry_without_losing_the_resolution() {
+    let p = Project::new(&[("README", ORIGINAL)]);
+    let (mut fees, mut export) = (p.agent("Fees"), p.agent("Export"));
+    overlapping_edits(&mut fees, &mut export);
+    export.read("README");
+    change_readme(&mut export, "fees\nseparator", "fees games\nseparator");
+    let mut third = p.agent("Third");
+    write(&mut third, "unrelated");
+    let queued = export.bash("cfork land --after third -m Export");
+    assert!(queued.contains("as soon as third"), "{queued}");
+    assert!(fees.fails(&["land"]).contains("only in this proposed commit"));
+    export.bash("cfork land --cancel");
+    let queued = export.bash("cfork land --after fees -m Export --test false");
+    assert!(queued.contains("as soon as fees"), "{queued}");
+    let said = fees.bash("cfork land -m Fees");
+    assert!(said.contains("Landed fees"), "{said}");
+    wait_for(|| export.bash("true").contains("export could not land"), LONG);
+    assert_eq!(p.git(&["show", "HEAD:README"]), FEES);
+    assert_eq!(p.file("README"), BOTH);
+    p.restart();
+    let said = export.bash("cfork land -m Export --test 'grep -qx \"fees games\" README'");
+    assert!(said.contains("Landed export"), "{said}");
+    history(&p, "Export\nFees\nbase\n");
+    assert_eq!(p.git(&["show", "HEAD:README"]), BOTH);
+    assert_eq!(p.git(&["status", "--porcelain"]), "?? unrelated\n");
+}
+
+#[test]
 fn the_oldest_ready_landing_goes_next() {
     let p = project();
     let (mut a, mut b, mut c, mut d) =

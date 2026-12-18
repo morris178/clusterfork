@@ -12,7 +12,7 @@ use std::process::ExitCode;
 pub fn suggest(repo: &Repo, mut args: Value) -> Result<ExitCode> {
     args["inspect"] = true.into();
     let plan = landing::prepare(repo, "check_prepare", &args)?;
-    for path in select(repo, &plan.data)? {
+    for path in select(repo, &plan.data, true)? {
         println!("{path}");
     }
     Ok(ExitCode::SUCCESS)
@@ -46,13 +46,18 @@ fn broad(path: &str) -> bool {
         })
 }
 
-fn full(reason: &str) -> Vec<String> {
-    eprintln!("cfork: run the full suite ({reason})");
-    Vec::new()
-}
-
 /// Return literal argv elements. An empty list means run the whole command.
-pub fn select(repo: &Repo, plan: &Value) -> Result<Vec<String>> {
+pub fn select(repo: &Repo, plan: &Value, suggest: bool) -> Result<Vec<String>> {
+    let full = |reason: &str| {
+        if suggest {
+            eprintln!(
+                "cfork: no safe selection ({reason}). Pick focused tests for your changes and leave the full suite for final validation."
+            );
+        } else {
+            eprintln!("cfork: running the full suite ({reason})");
+        }
+        Vec::new()
+    };
     if plan["incomplete"] == true {
         return Ok(full("unread files"));
     }

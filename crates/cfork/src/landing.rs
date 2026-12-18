@@ -18,7 +18,7 @@ use crate::relay::CFORK;
 use crate::repo::Repo;
 use crate::util::{self, plural};
 use anyhow::{Context, Result, bail, ensure};
-use cfork_core::{At, Id, Target, View};
+use cfork_core::{At, Clash, Id, Target, View};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -67,6 +67,9 @@ pub struct Waiting {
     pub all: bool,
     #[serde(default)]
     untested: bool,
+    /// A requested shared validator is mandatory even if a merged pass arrives later.
+    #[serde(default)]
+    shared: bool,
     /// Who asked: an agent's key, or `None` for the person.
     key: Option<String>,
     pub by: String,
@@ -114,7 +117,15 @@ struct Along {
     because: String,
 }
 
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Deferred {
+    loser: Id,
+    owner: String,
+    resolutions: BTreeSet<Id>,
+}
+
 struct Plan {
+    deferred: Vec<Deferred>,
     branch: String,
     /// That and its subagents', if they were asked for.
     group: BTreeSet<String>,
@@ -148,16 +159,20 @@ struct Plan {
 impl Waiting {
     fn new(plan: &Plan, args: &Value, key: Option<String>, by: &str) -> Self {
         let text = |name: &str| args[name].as_str().map(String::from);
+        // A reservation can intervene between discovering a failed check and
+        // asking to retest. Reassess an automatic guard when our turn comes.
+        let automatic = args["shared_retest"] == true;
         Self {
             branch: plan.branch.clone(),
             all: plan.all,
-            untested: args["untested"] == true,
+            untested: automatic || args["untested"] == true,
+            shared: args["shared"] == true,
             key,
             by: by.into(),
             edits: plan.own.clone(),
             lacking: plan.lacking,
             message: text("message"),
-            test: text("test"),
+            test: if automatic { None } else { text("test") },
             path: text("path"),
             ..Self::default()
         }
@@ -194,6 +209,57 @@ impl Core {
     }
 
     // ---- what a landing contains ----
+
+    /// A frozen --after landing can hold the resolution of a clash that
+    /// appears only when its prerequisite takes an earlier, mixed edit.
+    /// Leave the winning lines in the prerequisite and the resolution in
+    /// the second commit. Neither commit gains any edits by doing this.
+    fn queued_resolution(
+        &self,
+        branch: &str,
+        set: &BTreeSet<Id>,
+        at: &At,
+        c: &Clash,
+    ) -> Option<Deferred> {
+        let owner = self.model.branch_of(c.loser)?;
+        if owner == branch || !set.contains(&c.loser) {
+            return None;
+        }
+        let w = self.waiting.iter().find(|w| {
+            w.branch == owner
+                && w.after == branch
+                && !w.landed
+                && w.pid.is_none()
+                && w.asked.is_empty()
+                && w.edits.contains(&c.loser)
+        })?;
+        if !c.winners.iter().all(|&id| {
+            w.theirs.contains(&id) && set.contains(&id) && self.model.branch_of(id) == Some(branch)
+        }) || !self.model.away().is_disjoint(&w.edits)
+        {
+            return None;
+        }
+        let following = self.model.land_set_of(w.edits.clone());
+        // Match next_landing: a partial commit that leaves another prerequisite
+        // out wouldn't release this request.
+        if following.difference(set).any(|&id| self.model.branch_of(id) == Some(branch)) {
+            return None;
+        }
+        let next = At::set(
+            self.model.landed.iter().chain(set).chain(&following).copied(),
+            self.model.pos(),
+        );
+        let resolutions = self.model.text_resolutions(c, at, &next)?;
+        if !resolutions.iter().all(|&id| {
+            w.edits.contains(&id)
+                && !set.contains(&id)
+                && !self.model.landed.contains(&id)
+                && self.model.branch_of(id) == Some(owner)
+        }) {
+            return None;
+        }
+        Some(Deferred { loser: c.loser, owner: owner.to_owned(), resolutions })
+    }
 
     fn plan_landing(&self, args: &Value, me: &str) -> Result<Plan> {
         let waited = args["waited"].as_str().map(|b| self.waited(b)).transpose()?;
@@ -304,10 +370,37 @@ impl Core {
         }
         let at = At::set(self.model.landed.iter().chain(&set).copied(), self.model.pos());
         let mut blocking = BTreeSet::new();
-        // Also without what came later, which a landing that waited does not have.
-        for c in self.model.clashes().into_iter().chain(self.model.clashes_at(&at)) {
-            if std::iter::once(&c.loser).chain(&c.dependents).any(|e| set.contains(e)) {
-                blocking.insert(self.describe_clash(&c, true));
+        let mut deferred = Vec::new();
+        let involved =
+            |c: &Clash| set.contains(&c.loser) || c.dependents.iter().any(|id| set.contains(id));
+        let open = self.model.clashes();
+        for c in open.iter().filter(|c| involved(c)) {
+            let owner = self.model.branch_of(c.loser).unwrap_or(UNATTRIBUTED);
+            blocking.insert(if owner == me {
+                self.describe_clash(c, true)
+            } else {
+                format!(
+                    "clash {} at {} is still open. {owner} needs to settle it.",
+                    self.clash_id(c.loser),
+                    self.place(c)
+                )
+            });
+        }
+        // A subset can omit the edit that settled a loss. There is then
+        // nothing to yield in merged, even for the author of the losing edit.
+        for c in self.model.clashes_at(&at).iter().filter(|c| involved(c)) {
+            if open.iter().any(|other| other.loser == c.loser && involved(other)) {
+                continue;
+            }
+            if !own.contains(&c.loser)
+                && let Some(proof) = self.queued_resolution(&branch, &set, &at, c)
+            {
+                deferred.push(proof);
+            } else {
+                blocking.insert(format!(
+                    "clash {} in {} appears only in this proposed commit. Check `{CFORK} log -- {}` for the edits that settled it and include them in the landing plan.",
+                    self.clash_id(c.loser), c.path, util::quoted(&c.path)
+                ));
             }
         }
         if !blocking.is_empty() {
@@ -335,6 +428,7 @@ impl Core {
         }
         let along = if all { vec![] } else { self.along(&group, &own, &set, &at) };
         Ok(Plan {
+            deferred,
             branch,
             group,
             all,
@@ -484,12 +578,24 @@ impl Core {
                     a.branch, a.path, a.added, a.removed, a.because
                 ));
             }
-            let first = &plan.along[0].branch;
-            out.push_str(&format!(
-                "\nTo let them commit those first: `{CFORK} land {} --after {first}`. To commit \
-                 the rest now: `--without {}`",
-                plan.branch, plan.along[0].path
-            ));
+            // Lines brought along by an edit are already in the plan. Waiting
+            // for their owner is optional, and can be impossible in this order.
+            if let Some(other) =
+                plan.along.iter().find(|a| self.waits_behind(&a.branch, &plan.branch))
+            {
+                out.push_str(&format!(
+                    "\n{} is already waiting for {} to land. This plan includes the lines above. \
+                     Keep the current order and omit `--after`.",
+                    other.branch, plan.branch
+                ));
+            } else {
+                let first = &plan.along[0].branch;
+                out.push_str(&format!(
+                    "\nTo let them commit those first: `{CFORK} land {} --after {first}`. To commit \
+                     the rest now: `--without {}`",
+                    plan.branch, plan.along[0].path
+                ));
+            }
         }
         out.push_str(&self.not_there(plan, me));
         if plan.all {
@@ -545,6 +651,12 @@ impl Core {
         let hidden = part(&|n| plan.lacking && n.sure && !n.hidden.is_empty());
         let maybe = part(&|n| !n.sure);
         let mut out = String::new();
+        for proof in &plan.deferred {
+            out.push_str(&format!(
+                "\n{} keeps the winning lines in {}. The resolution of {} stays in {}'s queued landing.",
+                plan.branch, self.model.path_of_edit(proof.loser), self.clash_id(proof.loser), proof.owner
+            ));
+        }
         for (what, start) in [
             (there, "Not in it, though it uses that, as it is not committed yet"),
             (hidden, "Not in it, though it uses that, as it is hidden"),
@@ -732,6 +844,14 @@ impl Core {
         {
             return self.queue(args, &plan, key, by);
         }
+        // A shell may have reported success for `check --shared | tail`.
+        // Decide here for the actual edits, including queued and combined work.
+        if args["untested"] == true
+            && !args["test"].is_string()
+            && self.needs_shared_retest(&plan.set)?
+        {
+            return Ok(Reply { text: String::new(), data: json!({"retest":true}) });
+        }
         let Plan { branch, group, all, own, set, files, .. } = &plan;
         let tree = write_tree(&self.repo, self.model.head.as_deref(), files)?;
         let with: BTreeSet<&str> = if *all {
@@ -772,6 +892,7 @@ impl Core {
         let mut data = json!({
             "branch": branch, "commit": commit, "parent": self.model.head, "edits": set,
             "files": paths, "with": with, "along": plan.along, "wrote": wrote, "owners": owners,
+            "deferred": plan.deferred,
             "left": plan.left, "hidden": plan.hidden, "asked": plan.asked,
             "group": group, "below": plan.below,
             "waited": args["waited"], "untested": args["untested"],
@@ -783,6 +904,11 @@ impl Core {
             let landed = self.land_finish(&data, by)?;
             return Ok(Reply { text, data: json!({ "done": landed.text }) });
         }
+        // A queue worker has no session. Show the requester in the live check queue.
+        let by = match waited {
+            Some(branch) => self.waited(branch)?.by.clone(),
+            None => by.to_owned(),
+        };
         if waited.is_none() && args["retry"] != true {
             let pid = pid as i32;
             let owner = crate::running::stat(pid).map(|p| p.0).unwrap_or(crate::running::Process {
@@ -846,6 +972,25 @@ impl Core {
         };
         if !owners.iter().all(same) {
             bail!("{GIVEN}; run it again");
+        }
+        // A queued resolution can be cancelled, replaced, hidden or handed
+        // off while this commit is being tested. Recheck before moving HEAD.
+        let deferred: Vec<Deferred> = serde_json::from_value(args["deferred"].clone())?;
+        if !deferred.is_empty() {
+            let at = At::set(self.model.landed.iter().chain(&edits).copied(), self.model.pos());
+            let clashes = self.model.clashes_at(&at);
+            for proof in &deferred {
+                let current = clashes
+                    .iter()
+                    .find(|c| c.loser == proof.loser)
+                    .and_then(|c| self.queued_resolution(branch, &edits, &at, c));
+                ensure!(
+                    current.as_ref() == Some(proof),
+                    "not landed: {}'s queued resolution of {} changed during the test. Review `{CFORK} land {branch} --dry-run`.",
+                    proof.owner,
+                    self.clash_id(proof.loser)
+                );
+            }
         }
         let reason = format!("cfork land {branch}");
         let old = parent.unwrap_or("0000000000000000000000000000000000000000");
@@ -1153,7 +1298,7 @@ impl Core {
         let data = json!({
             "prediction": w.prediction,
             "message": w.message, "test": w.test, "lacking": w.lacking, "all": w.all,
-            "untested": w.untested, "agent": w.key.is_some(),
+            "untested": w.untested, "agent": w.key.is_some(), "shared":w.shared, "by":w.by,
         });
         Ok(Reply { text: String::new(), data })
     }
@@ -1455,10 +1600,17 @@ impl Core {
         let new: Vec<String> =
             on.into_iter().filter(|b| agent.leans.insert((b.clone(), path.into()))).collect();
         for other in new {
-            agent.push(Item::News(format!(
-                "your edit to {path} builds on uncommitted lines of {other}. If you land first, \
-                 they come along; `{CFORK} land {branch} --after {other}` waits for theirs"
-            )));
+            let note = if self.waits_behind(&other, &branch) {
+                format!(
+                    "{other} is already waiting for {branch} to land. Your edit to {path} includes the lines it builds on from {other}. Land without `--after`."
+                )
+            } else {
+                format!(
+                    "your edit to {path} builds on uncommitted lines of {other}. If you land first, \
+                     they come along; `{CFORK} land {branch} --after {other}` waits for theirs"
+                )
+            };
+            self.agents.get_mut(key).expect("known agent").push(Item::News(note));
         }
         self.touch(key);
     }
@@ -1557,8 +1709,61 @@ impl Core {
         all.filter(|e| !away.contains(e)).collect()
     }
 
+    /// A live shared run answers for the requesting branch's own files.
+    /// Other branches' work, including imports, can move independently.
+    fn caller_files(&self, me: &str, merged: &At, tested: &Value) -> Option<Value> {
+        let own = self.model.unlanded(me);
+        if own.is_empty() || self.model.is_hidden(me) || !own.is_disjoint(&self.model.away()) {
+            return None;
+        }
+        let paths = self.model.touched_paths(&own)?;
+        if self.model.clashes_at(merged).iter().any(|c| {
+            paths.contains(&c.path)
+                || own.contains(&c.loser)
+                || c.winners.iter().chain(&c.dependents).any(|e| own.contains(e))
+        }) {
+            return None;
+        }
+        let mut scope = json!({"paths": paths, "last":own.last()});
+        if tested["log"] == self.model.label(1)
+            && let Some(pos) = tested["pos"].as_u64()
+        {
+            scope["independent"] = json!(self.model.independent_changes(&own, pos));
+        }
+        Some(scope)
+    }
+
+    /// Compare whole files, including both sides of renames. Only offer
+    /// historical feedback when all unlanded work in --mine is visible.
+    fn snapshot_scope(&self, me: &str, merged: &At) -> Option<Value> {
+        let own = self.model.unlanded(me);
+        if own.is_empty() || self.model.is_hidden(me) || !self.model.clashes_at(merged).is_empty() {
+            return None;
+        }
+        let (mine, _) = self.view_to_check(&json!({"branch":"me"}), me).ok()?;
+        let edits = self.open_in(&mine);
+        if !own.is_subset(&edits)
+            || !edits.is_subset(&self.open_in(merged))
+            || !self.model.clashes_at(&mine).is_empty()
+        {
+            return None;
+        }
+        let mut paths = self.model.differing(&self.model.landed_at(), &mine);
+        paths.extend(edits.iter().map(|&e| self.model.path_of_edit(e)));
+        paths.sort();
+        paths.dedup();
+        Some(json!({"paths":paths,"last":edits.last()?}))
+    }
+
     /// A real directory with one view, to run something in.
     pub fn check_prepare(&mut self, args: &Value, me: &str) -> Result<Reply> {
+        #[cfg(feature = "relay")]
+        if args["patient"] == true
+            && args["shared_worker"] == true
+            && let Some(by) = self.publishing_run()?
+        {
+            return Ok(Reply { text: String::new(), data: json!({"wait":true,"publishing":by}) });
+        }
         let unread = self.unread();
         if args["patient"] == true && !self.unread_yet(&unread).is_empty() {
             return Ok(Reply { text: String::new(), data: json!({ "wait": true }) });
@@ -1573,6 +1778,16 @@ impl Core {
         data["tree"] = tree.into();
         data["head"] = json!(self.model.head);
         data["incomplete"] = (!unread.is_empty() || !self.stuck.is_empty()).into();
+        let scope = if args["caller_files"] == true {
+            self.caller_files(me, &at, &args["tested"])
+        } else if args["snapshot"] == true {
+            self.snapshot_scope(me, &at)
+        } else {
+            None
+        };
+        if let Some(scope) = scope {
+            data["scope"] = scope;
+        }
         if args["affected"] == true {
             data["changes"] = json!(files.iter().map(|(path, _)| path).collect::<Vec<_>>());
         }
@@ -1620,14 +1835,24 @@ pub fn being_written(unread: &BTreeSet<String>) -> String {
     )
 }
 
+pub const PREPARE_WAIT: Duration = Duration::from_secs(3);
+
 /// Asks for a view of what is there now. Who has just written a file wants it to be in there, so
 /// this waits for it a little.
 pub fn prepare(repo: &Repo, name: &str, args: &Value) -> Result<Response> {
-    let until = Instant::now() + Duration::from_secs(3);
+    let until = Instant::now() + PREPARE_WAIT;
+    let mut mentioned_run = false;
     let mut args = args.clone();
     loop {
         args["patient"] = (Instant::now() < until).into();
         let reply = crate::client::ask(repo, name, args.clone())?;
+        if !mentioned_run && let Some(by) = reply.data["publishing"].as_str() {
+            eprintln!(
+                "cfork: giving {by} up to {}s to finish `{CFORK} run` before shared validation",
+                PREPARE_WAIT.as_secs()
+            );
+            mentioned_run = true;
+        }
         if reply.data["wait"] != true {
             return Ok(reply);
         }

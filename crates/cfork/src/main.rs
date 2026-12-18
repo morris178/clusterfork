@@ -207,12 +207,24 @@ enum Cmd {
         /// Also the uncommitted work of this branch or in this file, finished or not
         #[arg(long, value_name = "BRANCH OR FILE", conflicts_with = "without")]
         with: Vec<String>,
-        /// Run the project's shared validation on merged (cfork.sharedCheck)
+        /// Join the project's validation on merged for your current files (cfork.sharedCheck)
         #[arg(long, conflicts_with_all = ["mine","branch","without","with","with_subagents","command","quick","affected"])]
         shared: bool,
+        /// Show a short shared log and keep the validator's exit status
+        #[arg(long, requires = "shared", conflicts_with = "background")]
+        brief: bool,
+        /// Require the current merged tree, HEAD and matching environment
+        #[arg(long, requires = "shared", conflicts_with = "snapshot")]
+        current: bool,
+        /// Request a short log and accept older passes only for unchanged --mine files
+        #[arg(long, requires = "shared")]
+        snapshot: bool,
         /// Return immediately and send the shared result to your session
         #[arg(long, requires = "shared")]
         background: bool,
+        /// Join a live run on the current tree without starting one or requesting a follow-up
+        #[arg(long, requires = "shared", conflicts_with_all = ["background","notify","fresh"])]
+        join_only: bool,
         /// Ignore a previously completed pass
         #[arg(long, requires = "shared")]
         fresh: bool,
@@ -249,6 +261,9 @@ enum Cmd {
         test: Option<String>,
         #[arg(long, conflicts_with = "test")]
         no_test: bool,
+        /// Run cfork.sharedCheck on exactly the proposed commit, including when queued
+        #[arg(long, conflicts_with_all = ["test", "no_test", "cancel", "dry_run"])]
+        shared: bool,
         /// Also commit this file or edit (e12), recorded as the person's or as unattributed
         /// although it is yours. Or an edit of another agent, with `--ask`
         #[arg(long, value_name = "FILE|EDIT", conflicts_with = "all")]
@@ -552,7 +567,11 @@ fn run(cli: Cli) -> Result<ExitCode> {
             with,
             command,
             shared,
+            brief,
+            current,
+            snapshot,
             background,
+            join_only,
             fresh,
             notify,
             quick,
@@ -560,7 +579,21 @@ fn run(cli: Cli) -> Result<ExitCode> {
         } => {
             if shared {
                 ensure!(view.is_empty() || view == ["merged"], "shared validation runs on merged");
-                return checks::shared(&repo, background, fresh, notify);
+                let scope = if current {
+                    checks::Scope::Current
+                } else if snapshot {
+                    checks::Scope::Snapshot
+                } else {
+                    checks::Scope::Branch
+                };
+                let mode = if join_only {
+                    checks::Request::JoinOnly
+                } else if fresh {
+                    checks::Request::Fresh
+                } else {
+                    checks::Request::Normal
+                };
+                return checks::shared(&repo, background, mode, notify, scope, brief);
             }
             // Without the dashes a command looks like a view.
             let typed = view.join(" ");
@@ -644,6 +677,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             message,
             test,
             no_test,
+            shared,
             with,
             without,
             leave,
@@ -653,14 +687,23 @@ fn run(cli: Cli) -> Result<ExitCode> {
             ask: asks,
             ..
         } => {
-            let untested = test.is_none() && !no_test && test_command(&repo).is_none();
-            let test = if no_test { None } else { test.or_else(|| test_command(&repo)) };
+            let test = if shared {
+                Some(
+                    check_queue::command(&repo)
+                        .context("land --shared requires a local cfork.sharedCheck")?,
+                )
+            } else if no_test {
+                None
+            } else {
+                test.or_else(|| test_command(&repo))
+            };
+            let untested = test.is_none() && !no_test;
             let without: Vec<String> = without.iter().map(|w| from_here(&repo, &here, w)).collect();
             let args = json!({
                 "without": without,
                 "branch": branch, "all": all, "group": group, "unfinished": unfinished,
                 "message": message, "with": with, "leave": leave, "lacking": lacking,
-                "dry": dry, "untested": untested,
+                "dry": dry, "untested": untested, "shared": shared,
             });
             if dry {
                 print(&landing::prepare(&repo, "land_prepare", &args)?.text);
@@ -829,6 +872,18 @@ fn land(repo: &Repo, mut args: Value, test: Option<String>) -> Result<String> {
         if !text.is_empty() {
             eprintln!("cfork: landing{text}");
         }
+        if plan["retest"] == true {
+            let validator = check_queue::command(repo).context(
+                "not landed: the last shared check did not pass. Supply a landing test with --test",
+            )?;
+            eprintln!(
+                "cfork: shared validation did not pass. Testing the exact commit before landing."
+            );
+            let mut retry = args.clone();
+            retry["untested"] = false.into();
+            retry["shared_retest"] = true.into();
+            return land(repo, retry, Some(validator));
+        }
         if let Some(done) = plan["done"].as_str() {
             return Ok(done.into());
         }
@@ -836,6 +891,8 @@ fn land(repo: &Repo, mut args: Value, test: Option<String>) -> Result<String> {
         let deadline = *until.get_or_insert_with(|| Instant::now() + timeout);
         let parent = plan["parent"].as_str();
         let daemon = plan["daemon"].to_string();
+        let mut timing = (args["shared"] == true || args["shared_retest"] == true)
+            .then(|| checks::Timing::new(&[test.to_string()]));
         let mut next = Instant::now() + Duration::from_secs(1);
         let mut check = || -> Result<()> {
             ensure!(
@@ -869,7 +926,15 @@ fn land(repo: &Repo, mut args: Value, test: Option<String>) -> Result<String> {
             )?),
         };
         let dir = &copy.path;
+        if let Some(time) = &mut timing {
+            time.acquired();
+        }
         git_out::export(repo, plan["tree"].as_str().context("missing tree")?, dir)?;
+        if let Some(time) = timing {
+            checks::retest(repo, dir, &plan, &args, time, &mut check)?;
+            check()?;
+            return Ok(client::ask(repo, "land_finish", plan)?.text);
+        }
         give_modules(repo, dir);
         check()?;
         eprintln!("cfork: testing exactly what will be committed: {test}");

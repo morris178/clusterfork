@@ -419,7 +419,7 @@ pub fn told(works: &Works) -> String {
 // ---- in the command's own process ----
 
 /// What the output of a failed command says.
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub struct Failure {
     /// The places in files that it names.
     pub places: Vec<(String, usize)>,

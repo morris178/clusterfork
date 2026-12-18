@@ -87,6 +87,31 @@ impl Kept {
         } else {
             None
         };
+        Self::allocate(repo, purpose, view, who, wait, watch, permit)
+    }
+
+    /// The shared coordinator has already admitted this caller. Subscribers
+    /// never acquire a second permit or take a build directory.
+    pub fn shared(
+        repo: &Repo,
+        by: &str,
+        _permit: &crate::check_queue::Permit,
+        overlap: bool,
+    ) -> Result<Self> {
+        let who = format!("{by}, who runs shared validation");
+        let view = if overlap { "shared-next" } else { "shared" };
+        Self::allocate(repo, RUN, view, &who, true, &mut || Ok(()), None)
+    }
+
+    fn allocate(
+        repo: &Repo,
+        purpose: &str,
+        view: &str,
+        who: &str,
+        wait: bool,
+        watch: crate::output::Watch<'_>,
+        permit: Option<crate::check_queue::Permit>,
+    ) -> Result<Self> {
         let mut told = String::new();
         let (slot, mut lock) = loop {
             let all = Locked::new(repo)?;

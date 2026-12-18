@@ -231,7 +231,12 @@ fn run_on_copy(repo: &Repo, here: &Path, dry: bool, command: &[String]) -> Resul
     ensure!(held.lock.is_some(), NESTED);
     let dir = &held.path;
     let place = dir.to_str().context("a path that is not text")?;
-    let ready = landing::prepare(repo, "run_prepare", &json!({ "id": id, "dir": place }))?;
+    let publisher = (!dry).then(std::process::id);
+    let ready = landing::prepare(
+        repo,
+        "run_prepare",
+        &json!({ "id": id, "dir": place, "publisher": publisher }),
+    )?;
     eprintln!("cfork: running on a copy of everybody's work, in {place}{}", ready.text);
     crate::give_modules(repo, dir);
     let root = Path::new(asked["root"].as_str().unwrap_or_default());
@@ -411,6 +416,9 @@ struct Run {
 /// The copy that was made for it.
 #[derive(Serialize, Deserialize)]
 struct Made {
+    /// The CLI that will send run_finish. Dry runs never publish.
+    #[serde(default)]
+    publisher: Option<crate::running::Process>,
     dir: PathBuf,
     /// What its author has in front of them.
     at: At,
@@ -994,6 +1002,25 @@ impl Core {
         Ok(run)
     }
 
+    /// A shared snapshot taken while a short generator runs can include
+    /// the new inputs and the old output. Only wait for a live publisher
+    /// that already has its copy and can change the merged view.
+    pub fn publishing_run(&self) -> Result<Option<String>> {
+        let now = util::now_ms();
+        let log = self.model.label(1);
+        for run in self.model.store.load::<Run>("run:")? {
+            if run.log == log
+                && (0..landing::PREPARE_WAIT.as_millis() as i64).contains(&(now - run.began()))
+                && !self.model.is_hidden(&run.who.branch)
+                && let Some(process) = run.made.and_then(|m| m.publisher)
+                && process.is_there()
+            {
+                return Ok(Some(run.who.name));
+            }
+        }
+        Ok(None)
+    }
+
     /// Makes the copy to run something in.
     fn run_prepare(&mut self, args: &Value) -> Result<Reply> {
         let mut run = self.run_named(args)?;
@@ -1012,7 +1039,11 @@ impl Core {
                 self.model.store.forget(&old.stored())?;
             }
         }
-        run.made = Some(Made { dir, at, exec, odd });
+        let publisher = args["publisher"]
+            .as_i64()
+            .and_then(|pid| crate::running::stat(pid as i32))
+            .map(|(process, _)| process);
+        run.made = Some(Made { publisher, dir, at, exec, odd });
         self.model.store.save(&run.stored(), &run)?;
         say(landing::being_written(&unread))
     }
@@ -1085,7 +1116,8 @@ impl Core {
     fn run_finish(&mut self, args: &Value) -> Result<Reply> {
         let Run { id, mut who, command, call, made, .. } = self.run_named(args)?;
         self.model.store.forget(&format!("run:{id}"))?;
-        let Made { dir, at, exec: modes, odd: before } = made.context("there is no copy yet")?;
+        let Made { dir, at, exec: modes, odd: before, .. } =
+            made.context("there is no copy yet")?;
         // It may have got another name meanwhile, but it is the same agent.
         if let Some(agent) = who.key().and_then(|k| self.agents.get(k)) {
             (who.name, who.branch) = (agent.name.clone(), agent.branch.clone());
