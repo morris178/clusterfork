@@ -14,7 +14,8 @@
 set -eu
 cd "$(dirname "$0")/../../.."
 dir=$(mktemp -d)
-trap 'rm -rf "$dir"' EXIT
+# Go makes its module cache read-only, and a test with Go leaves one in its home here.
+trap 'chmod -R u+w "$dir" 2>/dev/null || :; rm -rf "$dir"' EXIT
 long=$dir/folders/zz/zyxvpxvq6csfxvn_n0000000000000/T
 mkdir -p "$long"
 export CFORK_LIKE_MACOS=1

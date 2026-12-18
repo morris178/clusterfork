@@ -21,25 +21,36 @@ jobs:
       - if: github.ref_type == 'tag'
         run: grep -qxF "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
 
+  # Each build in a job of its own: the ordinary one, and the relay build (docs/relay.md).
   linux:
     needs: version
     strategy:
       matrix:
+        arch: [x86_64, aarch64]
+        build: [cfork, cfork-relay]
         include:
           - { arch: x86_64, runner: ubuntu-24.04 }
           - { arch: aarch64, runner: ubuntu-24.04-arm }
+          - { build: cfork, flag: "" }
+          - { build: cfork-relay, flag: --relay }
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 25
     env:
       TARGET: ${{ matrix.arch }}-unknown-linux-musl
-      NAME: cfork-linux-${{ matrix.arch }}
+      NAME: ${{ matrix.build }}-linux-${{ matrix.arch }}
     steps:
       - uses: actions/checkout@v7
       # SQLite is C and needs a compiler for musl, too.
       - run: sudo apt-get update && sudo apt-get install --yes musl-tools
       - run: rustup toolchain install stable --profile minimal --target "$TARGET"
       - run: rustup default stable
-      - run: .github/package.sh "$TARGET" "$NAME" dist
+      # The relay build needs namespaces without root, which AppArmor keeps from them on Ubuntu.
+      - if: matrix.build == 'cfork-relay'
+        run: |
+          if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+      - run: .github/package.sh ${{ matrix.flag }} "$TARGET" "$NAME" dist
         timeout-minutes: 18
       - uses: actions/upload-artifact@v7
         with:
