@@ -437,6 +437,14 @@ A landing with a test reserves the next Clusterfork commit. You can keep editing
 - Restarting the daemon ends a foreground reservation. Queued work survives, including an already running background landing.
 - Plain Git can still commit. If HEAD moves, Clusterfork stops the outdated test and tries again on the new base, up to ten attempts in all.
 
+### Experimental parallel merge train
+
+With `git config cfork.mergeTrain true`, two landing tests can run at once. The first tests its own commit. The next ready branch tests both sets of edits together in a separate build directory. `cfork status` shows which branch is testing ahead. When the first lands, a third can start testing while the second is still running.
+
+Only the branch at the front can commit. Clusterfork plans the landing again when its turn comes. It uses the early pass or failure only if **both the parent commit and the Git tree match**. If the first test fails, for example, the second branch tests again without the first branch's changes. Requests waiting for a handover or another branch, `--all`, and untested landings don't start early.
+
+This is off by default. Try it with tests that can run twice and alongside another copy of themselves. Fixed ports, shared databases and a busy machine can make it slower or cause failures. Each early test has its own `cfork.landTimeout` limit. A discarded prediction leaves the regular test budget intact. Set `git config cfork.mergeTrain false` to return to one test at a time for new landings.
+
 ## Good to know
 
 - **Ignored files** are never recorded, and `node_modules`, `.next`, `.svelte-kit`, `.turbo` and similar are ignored even before there is a `.gitignore`.

@@ -39,6 +39,14 @@ impl Core {
         if name == "land_waited" {
             return self.land_waited(args["waited"].as_str().context("waited")?, env);
         }
+        // A speculative worker may need to wait much longer than the ordinary
+        // preparation loop. Don't scan the worktree until it has the turn.
+        if name == "land_prepare"
+            && let Some(branch) = args["waited"].as_str()
+            && self.wait_for_turn(branch, env)?
+        {
+            return Ok(Reply { text: String::new(), data: json!({"wait":true, "turn":true}) });
+        }
         // Who has asked for a run is known from its start.
         let runs = ["run_prepare", "run_finish"];
         let looks = ["ping", "status", "why", "doctor", "report", "stop"];
@@ -239,6 +247,10 @@ impl Core {
         if let Some(branch) = testing {
             out.push_str(&format!("  {branch} is testing the next commit\n"));
         }
+        let ahead = self.testing_ahead();
+        if let Some(branch) = ahead {
+            out.push_str(&format!("  {branch} testing ahead of its turn\n"));
+        }
         let queued: Vec<_> = self
             .waiting
             .iter()
@@ -399,7 +411,7 @@ impl Core {
             "warnings": warnings,
             "root": self.repo.root, "head": self.model.head, "position": merged.pos,
             "branches": rows, "clashes": open, "messages": messages, "stuck": self.stuck,
-            "broken": broken, "testing": testing, "queued": queued,
+            "broken": broken, "testing": testing, "queued": queued, "testing_ahead": ahead,
         });
         Ok(Reply { text: out, data })
     }

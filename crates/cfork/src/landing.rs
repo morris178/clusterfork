@@ -36,6 +36,23 @@ pub struct Reservation {
     branch: String,
 }
 
+/// A real reservation or queue worker is testing this commit. No commit is
+/// published early. Its edit set lets us predict the tree of the next request.
+pub struct Candidate {
+    pid: u32,
+    base: Option<String>,
+    commit: String,
+    edits: BTreeSet<Id>,
+}
+
+/// A queued worker can test this tree before its turn, but must obtain a
+/// fresh, ordinary landing plan before it can use the result.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Prediction {
+    parent: String,
+    tree: String,
+}
+
 fn caller_pid(env: &Value) -> Result<u32> {
     env["cli_pid"].as_u64().map(|n| n as u32).context("no landing process")
 }
@@ -78,6 +95,10 @@ pub struct Waiting {
     /// Told that the other one was taken out of the folder, where nothing of it can land.
     #[serde(default)]
     hidden: bool,
+    /// While present the worker has no right to commit. Persist this with
+    /// the pid so a daemon restart cannot accidentally promote it.
+    #[serde(default)]
+    prediction: Option<Prediction>,
     /// The process that tests and commits it.
     #[serde(default)]
     pid: Option<u32>,
@@ -778,6 +799,11 @@ impl Core {
                     .context("test timeout too long")?,
             });
         }
+        self.candidate = self
+            .repo
+            .text(&["config", "--bool", "cfork.mergeTrain"])
+            .is_ok_and(|v| v == "true")
+            .then(|| Candidate { pid, base: self.model.head.clone(), commit, edits: set.clone() });
         data["tree"] = tree.into();
         data["by"] = by.into();
         data["daemon"] = std::process::id().into();
@@ -787,11 +813,13 @@ impl Core {
     pub fn finish_test(&mut self, args: &Value, by: &str, env: &Value) -> Result<Reply> {
         if let Some(branch) = args["waited"].as_str() {
             self.check_worker(branch, env)?;
+            ensure!(self.waited(branch)?.prediction.is_none(), "not this worker's turn to land");
         } else {
             self.check_turn(args["branch"].as_str().context("branch")?, caller_pid(env)?)?;
         }
         let reply = self.land_finish(args, by)?;
         self.testing = None;
+        self.candidate = None;
         Ok(reply)
     }
 
@@ -1123,6 +1151,7 @@ impl Core {
         self.check_worker(branch, env)?;
         let w = self.waited(branch)?;
         let data = json!({
+            "prediction": w.prediction,
             "message": w.message, "test": w.test, "lacking": w.lacking, "all": w.all,
             "untested": w.untested, "agent": w.key.is_some(),
         });
@@ -1165,7 +1194,7 @@ impl Core {
     }
 
     fn worker(&self) -> Option<&Waiting> {
-        self.waiting.iter().find(|w| w.pid.is_some_and(is_landing))
+        self.waiting.iter().find(|w| w.prediction.is_none() && w.pid.is_some_and(is_landing))
     }
 
     pub fn testing_branch(&self) -> Option<&str> {
@@ -1174,10 +1203,23 @@ impl Core {
             .or_else(|| self.worker().filter(|w| w.test.is_some()).map(|w| w.branch.as_str()))
     }
 
+    fn active_candidate(&self) -> Option<&Candidate> {
+        let c = self.candidate.as_ref()?;
+        let pid = self.reserved().map(|r| r.owner.pid as u32).or_else(|| self.worker()?.pid)?;
+        (pid == c.pid && self.model.head == c.base).then_some(c)
+    }
+
+    pub fn testing_ahead(&self) -> Option<&str> {
+        self.waiting.iter().find(|w| w.prediction.is_some()).map(|w| w.branch.as_str())
+    }
+
     /// The oldest ready request goes first. A dependency never holds up its prerequisite.
     fn next_landing(&self) -> Option<usize> {
         let open = |e: &Id| !self.model.landed.contains(e);
         self.waiting.iter().position(|w| {
+            if w.pid.is_some() && w.prediction.is_none() {
+                return false; // already has the turn
+            }
             if w.queued() {
                 return true;
             }
@@ -1201,6 +1243,52 @@ impl Core {
         format!("{} no longer waits to be landed: {why}", w.branch)
     }
 
+    /// Called under the same lock as land_prepare. A worker that finishes first
+    /// still waits for the real turn, including older requests that became ready.
+    pub fn wait_for_turn(&mut self, branch: &str, env: &Value) -> Result<bool> {
+        self.check_worker(branch, env)?;
+        if self.waited(branch)?.prediction.is_none() {
+            return Ok(false);
+        }
+        if self.reserved().is_some() || self.worker().is_some() {
+            return Ok(true);
+        }
+        let Some(i) = self.next_landing().filter(|&i| self.waiting[i].branch == branch) else {
+            return Ok(true);
+        };
+        self.waiting[i].prediction = None;
+        self.save_waiting();
+        Ok(false)
+    }
+
+    /// At most one test ahead. Only a plain, ready request can go early.
+    /// If planning this combined view fails, leave it in the serial queue.
+    pub fn start_ahead(&mut self) -> Option<(String, Child)> {
+        let c = self.active_candidate()?;
+        if self.testing_ahead().is_some() {
+            return None;
+        }
+        let i = self.next_landing()?;
+        let w = &self.waiting[i];
+        if !w.queued() || w.all || w.test.is_none() || w.pid.is_some() {
+            return None;
+        }
+        let args = json!({"waited": w.branch, "lacking": w.lacking});
+        let next = self.plan_landing(&args, &w.branch).ok()?;
+        if !next.stops.is_empty() || next.consent.is_some() || next.set.is_subset(&c.edits) {
+            return None;
+        }
+        let edits = self.model.landed.iter().chain(&c.edits).chain(&next.set).copied();
+        let at = At::set(edits, self.model.pos());
+        if !self.model.clashes_at(&at).is_empty() {
+            return None;
+        }
+        let files = land_files(&self.model, &self.repo, &self.model.landed_at(), &at).ok()?;
+        let tree = write_tree(&self.repo, c.base.as_deref(), &files).ok()?;
+        let prediction = Prediction { parent: c.commit.clone(), tree };
+        self.spawn_landing(i, Some(prediction))
+    }
+
     /// Starts the next waiting landing whose time has come, in a process of its own: a test can
     /// take long, and it outlives a daemon that is replaced. One at a time, as each moves HEAD.
     /// Returns the process to look after.
@@ -1210,7 +1298,7 @@ impl Core {
         }
         // A dead worker may have run a test with side effects. Even after a restart,
         // report it once instead of starting it a second time.
-        if let Some(w) = self.waiting.iter().find(|w| w.pid.is_some()) {
+        if let Some(w) = self.waiting.iter().find(|w| w.pid.is_some_and(|pid| !is_landing(pid))) {
             let args = json!({"waited": w.branch, "text": "its process ended without a result"});
             let _ = self.land_failed(&args);
         }
@@ -1229,6 +1317,18 @@ impl Core {
             self.warn_of_the_unasked();
             return None;
         };
+        if self.waiting[i].pid.is_some() {
+            // Already testing ahead. It will ask for its turn itself.
+            return None;
+        }
+        self.spawn_landing(i, None)
+    }
+
+    fn spawn_landing(
+        &mut self,
+        i: usize,
+        prediction: Option<Prediction>,
+    ) -> Option<(String, Child)> {
         let w = &mut self.waiting[i];
         let mut command = Command::new(&crate::daemon::program().0);
         command.arg("-C").arg(&self.repo.root).args(["land", "--waited", &w.branch]);
@@ -1239,10 +1339,12 @@ impl Core {
         let branch = w.branch.clone();
         match command.stdin(null()).stdout(null()).stderr(null()).spawn() {
             Ok(child) => {
+                w.prediction = prediction;
                 w.pid = Some(child.id());
                 self.save_waiting();
                 Some((branch, child))
             }
+            Err(_) if prediction.is_some() => None,
             Err(e) => {
                 let _ = self.land_failed(&json!({ "waited": branch, "text": e.to_string() }));
                 None
@@ -1529,7 +1631,8 @@ pub fn prepare(repo: &Repo, name: &str, args: &Value) -> Result<Response> {
         if reply.data["wait"] != true {
             return Ok(reply);
         }
-        std::thread::sleep(Duration::from_millis(50));
+        let delay = if reply.data["turn"] == true { 150 } else { 50 };
+        std::thread::sleep(Duration::from_millis(delay));
     }
 }
 

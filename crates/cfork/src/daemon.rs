@@ -293,6 +293,15 @@ fn serve(core: &Shared, stream: UnixStream) -> Result<()> {
             }
         }
     };
+    // A follower may have just queued, or the next candidate may now be
+    // known. Start promptly, even if a test takes less than one sweep.
+    if request.name == "land_prepare"
+        && response.error.is_none()
+        && (response.data["queued"] == true || response.data["tree"].is_string())
+        && let Some((branch, child)) = guard.start_ahead()
+    {
+        look_after(core, branch, child);
+    }
     // Keep diagnostics separate from stdout (JSON, diffs, and so on).
     // Status and doctor already include every affected session.
     if request.env.get("cli_pid").is_some() && !matches!(request.name.as_str(), "status" | "doctor")

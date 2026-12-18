@@ -712,6 +712,78 @@ fn code(status: std::process::ExitStatus) -> ExitCode {
     ExitCode::from(status.code().and_then(|c| u8::try_from(c).ok()).unwrap_or(1))
 }
 
+/// Queued tests start outside the agent's read-only mount. Both an early
+/// test and a regular one need the same confinement, logging and supervision.
+fn queued_test(
+    repo: &Repo,
+    agent: bool,
+    dir: &Path,
+    test: &str,
+    check: output::Watch<'_>,
+) -> Result<()> {
+    let mut command = if relay::ON && agent {
+        let mut command = Command::new(&daemon::program().0);
+        command.arg("confine").arg(&repo.root).args(["--", "sh"]);
+        command
+    } else {
+        Command::new("sh")
+    };
+    let log = dir.with_extension("log");
+    let file = std::fs::File::create(&log)?;
+    command.arg("-c").arg(test).stdout(file.try_clone()?).stderr(file);
+    builds::environment(&mut command, dir);
+    let status = output::logged(command.current_dir(dir), check)?;
+    check()?;
+    ensure!(
+        status.success(),
+        "not landed: `{test}` failed on the tree to be committed, in {}{}",
+        dir.display(),
+        landing::end_of(&log)
+    );
+    Ok(())
+}
+
+/// Test one possible successor in a separate build directory. This function
+/// never asks to commit. Keep even a failure private until the plan is known.
+fn test_ahead(
+    repo: &Repo,
+    args: &Value,
+    test: &str,
+    timeout: Duration,
+    cancelled: &std::sync::atomic::AtomicBool,
+) -> Result<()> {
+    let tree = args["prediction"]["tree"].as_str().context("missing predicted tree")?;
+    let deadline = Instant::now() + timeout;
+    let mut next = Instant::now();
+    let mut check = || -> Result<()> {
+        ensure!(
+            Instant::now() < deadline,
+            "not landed: test timed out after {} seconds (cfork.landTimeout)",
+            timeout.as_secs()
+        );
+        ensure!(!cancelled.load(std::sync::atomic::Ordering::Relaxed), "prediction discarded");
+        if Instant::now() >= next {
+            let state = client::ask(repo, "land_waited", json!({"waited":args["waited"]}))?;
+            // Once promoted, stop even a long test if Git moves again.
+            if state.data["prediction"].is_null() {
+                ensure!(
+                    repo.head()?.as_deref() == args["prediction"]["parent"].as_str(),
+                    "{}",
+                    landing::MOVED
+                );
+            }
+            next = Instant::now() + Duration::from_millis(250);
+        }
+        Ok(())
+    };
+    check()?;
+    let copy = builds::Kept::take(repo, builds::RUN, "land-ahead", test, false)?;
+    git_out::export(repo, tree, &copy.path)?;
+    give_modules(repo, &copy.path);
+    check()?;
+    queued_test(repo, args["agent"] == true, &copy.path, test, &mut check)
+}
+
 /// A test reserves the next commit. Git itself can still move HEAD.
 fn land(repo: &Repo, mut args: Value, test: Option<String>) -> Result<String> {
     let waited = args["waited"].is_string();
@@ -723,8 +795,34 @@ fn land(repo: &Repo, mut args: Value, test: Option<String>) -> Result<String> {
     args["path"] = std::env::var("PATH").ok().into();
     let mut attempt = || -> Result<String> {
         args["retry"] = until.is_some().into();
-        let daemon::Response { text, data: plan, .. } =
-            landing::prepare(repo, "land_prepare", &args)?;
+        let prepare = || landing::prepare(repo, "land_prepare", &args);
+        let mut early = None;
+        let daemon::Response { text, data: plan, .. } = if let Some(cmd) = test.as_deref()
+            && waited
+            && args["prediction"].is_object()
+            && until.is_none()
+        {
+            // Claim our turn even if the test is still running. This lets
+            // the next worker start as soon as the first slot opens.
+            let cancelled = std::sync::atomic::AtomicBool::new(false);
+            std::thread::scope(|scope| -> Result<_> {
+                let worker = scope.spawn(|| test_ahead(repo, &args, cmd, timeout, &cancelled));
+                let fresh = prepare();
+                let predicted = &args["prediction"];
+                if fresh.as_ref().is_ok_and(|plan| {
+                    plan.data["parent"] == predicted["parent"]
+                        && plan.data["tree"] == predicted["tree"]
+                }) {
+                    early =
+                        Some(worker.join().map_err(|_| anyhow::anyhow!("test worker panicked"))?);
+                } else {
+                    cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                fresh
+            })?
+        } else {
+            prepare()?
+        };
         if plan["queued"] == true {
             return Ok(text);
         }
@@ -756,6 +854,11 @@ fn land(repo: &Repo, mut args: Value, test: Option<String>) -> Result<String> {
             Ok(())
         };
         check()?;
+        let uses = plan["uses"].as_str().unwrap_or_default();
+        if let Some(result) = early {
+            result.map_err(|e| anyhow::anyhow!("{e:#}{uses}"))?;
+            return Ok(client::ask(repo, "land_finish", plan)?.text);
+        }
         let copy = match &held {
             Some(copy) => copy,
             None => held.insert(landing::hold(
@@ -770,38 +873,23 @@ fn land(repo: &Repo, mut args: Value, test: Option<String>) -> Result<String> {
         give_modules(repo, dir);
         check()?;
         eprintln!("cfork: testing exactly what will be committed: {test}");
-        // A queued test starts from the daemon, outside the agent's read-only mount.
-        let mut command = if relay::ON && waited && args["agent"] == true {
-            let mut command = Command::new(&daemon::program().0);
-            command.arg("confine").arg(&repo.root).args(["--", "sh"]);
-            command
+        if waited {
+            queued_test(repo, args["agent"] == true, dir, test, &mut check)
+                .map_err(|e| anyhow::anyhow!("{e:#}{uses}"))?;
         } else {
-            Command::new("sh")
-        };
-        command.arg("-c").arg(test);
-        // Nobody sees the output of a landing that waited, so its end goes into the message.
-        let log = waited.then(|| dir.with_extension("log"));
-        let status = if let Some(log) = &log {
-            let file = std::fs::File::create(log)?;
-            command.stdout(file.try_clone()?).stderr(file);
-            builds::environment(&mut command, dir);
-            output::logged(command.current_dir(dir), &mut check)?
-        } else {
+            let mut command = Command::new("sh");
+            command.arg("-c").arg(test);
             let (status, failure) = needs::run(dir, &mut command, Some(&mut check))?;
             check()?;
             let branch = plan["branch"].as_str().filter(|_| args["all"] != true);
             let again =
                 branch.map(|b| vec![format!("{CFORK} check --branch {b}"), test.to_owned()]);
             needs::tell_whose(repo, &plan["view"], &failure, &again.unwrap_or_default());
-            status
-        };
-        check()?;
-        if !status.success() {
-            bail!(
-                "not landed: `{test}` failed on the tree to be committed, in {}{}{}",
-                dir.display(),
-                log.map(|l| landing::end_of(&l)).unwrap_or_default(),
-                plan["uses"].as_str().unwrap_or_default()
+            check()?;
+            ensure!(
+                status.success(),
+                "not landed: `{test}` failed on the tree to be committed, in {}{uses}",
+                dir.display()
             );
         }
         Ok(client::ask(repo, "land_finish", plan)?.text)

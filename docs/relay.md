@@ -55,6 +55,8 @@ Besides `--bins`, the suites for this build are `relay_confine`, `relay_request`
 
 While `cfork-relay land` runs a test, it reserves the next commit. If your command says **queued to land**, you can go on working. It will land the requested edits in its turn and send you the result. Check with `cfork-relay status` or call it off with `cfork-relay land <branch> --cancel`. The [queue and test timeout](../crates/cfork/README.md#when-several-agents-land) work as in the ordinary build.
 
+The [experimental parallel merge train](../crates/cfork/README.md#experimental-parallel-merge-train) also works here. Both tests run in separate copies, with the same read-only lock on the project for agent requests.
+
 ## Limits
 
 - Linux with user namespaces. For Codex use Bash. With the project settings loaded, Bash runs the lock through `BASH_ENV` even if a hook fails. If the lock can't start the command stops. The hook also checks for a missing or changed lock file.

@@ -77,6 +77,8 @@ pub struct Core {
     pub hinted: BTreeMap<(String, String), i64>,
     /// Only a live foreground test can reserve a commit. Never saved with the queue.
     pub testing: Option<crate::landing::Reservation>,
+    /// The tested commit a second worker may build on. Only a prediction.
+    pub candidate: Option<crate::landing::Candidate>,
     /// Landings waiting for a turn, a commit or a handover.
     pub waiting: Vec<Waiting>,
     dirty_agents: BTreeSet<String>,
@@ -267,6 +269,7 @@ impl Core {
             seen: Shells::new(seen),
             hinted: BTreeMap::new(),
             testing: None,
+            candidate: None,
             waiting: vec![],
             dirty_agents: BTreeSet::new(),
             dirty_knows: BTreeSet::new(),
