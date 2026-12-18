@@ -183,23 +183,75 @@ fn record(repo: &Repo) -> PathBuf {
 
 fn instructions(codex: bool, shared: bool) -> String {
     let tool = relay::CFORK;
-    let checks = if shared {
-        format!(
-            "- Use `{tool} check --mine --quick -- <command>` while editing only if the result will guide your next edit. For JS/TS, `{tool} check --mine --affected` can suggest test files.\n\
-             - Review your changes before the final check. When ready to land, go straight to `{tool} check --shared` once. It can join a running check. Use `{tool} check --shared --brief` for short output with the same exit code and coverage. If your edits passed, land promptly. If you edit again, validate the revised work. For stricter checks on dependencies, use `{tool} check --shared --snapshot`.\n\
-             - On failure, use the attribution or `{tool} why <file:line>`. Fix failures of yours. If only another agent's work failed, tell them and try `{tool} check --shared --join-only --brief` once. This never starts another check. If no check matches, only other work still fails or your edits were missed, a plain landing tests your proposed commit."
-        )
+    let mut text = format!(
+        "{INSTRUCTIONS}\n\
+         - Review your changes and feedback from other agents. While editing, use `{tool} check --mine --quick -- <command>` for focused checks. Run any tests you add or change before landing. Lint new or substantially rewritten test files if the project has a linter. Fix failures and rerun only the affected files. For JS/TS, `{tool} check --mine --affected` can suggest test files."
+    );
+    if shared {
+        text.push_str(&format!(
+            "\n- When asked to commit, run `{tool} land --shared <branch> -m \"…\"` in the foreground with a 10-minute tool timeout. It runs the full validator on the proposed commit, including prerequisites, and commits only on success. Keep `--shared` on retries and with `--after`. Skip a separate merged check or full test run before landing.\n\
+             - To validate without committing, use `{tool} check --shared --brief`. If this checkout has no local `cfork.sharedCheck`, run the project's checks on merged with `{tool} check merged -- <command>` and omit `--shared` when landing."
+        ));
     } else {
-        format!(
-            "- Before you finish, run the project's checks on merged, which is everybody's work together: `{tool} check merged -- <command>`."
-        )
-    };
-    let mut text = format!("{INSTRUCTIONS}\n{checks}");
+        text.push_str(&format!(
+            "\n- Before finishing, run the project's checks on merged with `{tool} check merged -- <command>`. When asked to commit, use `{tool} land <branch> -m \"…\"`. If `cfork.test` is configured, landing runs it on the proposed commit. Skip a separate run of the same command before landing."
+        ));
+    }
+    text.push_str(&format!(
+        "\n- If a landing test fails, fix the failure and retry with the same options and message. For another agent's lines, use `{tool} why <file:line>` and tell the owner. If their work must land first, add `--after <their branch>`.\n\
+         - Run the landing command directly without a pipe. If your tool moves it to the background, wait for the completion notice. If Clusterfork says the landing is queued, report that and end your turn. It proceeds automatically. Don't sleep, poll or start another check."
+    ));
     if relay::ON {
         text.push_str("\n- ");
         text.push_str(if codex { relay::CODEX_HOW } else { relay::ONLY_BY_ASKING });
     }
     text
+}
+
+/// Offer local choices, without changing how a project's tests run. Even a
+/// repeatable command might use a single database or listen on a fixed port.
+fn suggest_checks(repo: &Repo, shared: bool, said: &mut Vec<String>) {
+    let unset = |key: &str| repo.text(&["config", "--get", key]).is_err();
+    if !shared {
+        said.push(format!(
+            "For a repeatable full check, set `git config --local cfork.sharedCheck '<command>'` and rerun `{} init`.",
+            relay::CFORK
+        ));
+    }
+    let Ok(slots) = crate::check_queue::budget(repo) else {
+        return;
+    };
+    if slots != Some(1) {
+        if shared && unset("cfork.sharedOverlap") {
+            said.push("If the shared validator can run twice in parallel, try `git config --local cfork.sharedOverlap true` for checks and shared landing tests.".into());
+        }
+        if unset("cfork.mergeTrain") && (shared || !unset("cfork.test")) {
+            said.push("For other landing tests safe to repeat and run in parallel, try `git config --local cfork.mergeTrain true`.".into());
+        }
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(jobs) = slots
+        && unset("cfork.checkTmpdir")
+        && room_for_tests(repo, jobs)
+    {
+        said.push("If temporary test data fits in shared memory, try `git config --local cfork.checkTmpdir /dev/shm`. Check peak use across concurrent jobs first.".into());
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn room_for_tests(repo: &Repo, jobs: usize) -> bool {
+    use rustix::fs::{Access, StatVfsMountFlags, access, statvfs};
+
+    // One GiB free per slot is a floor for a suggestion, not a reservation.
+    let Ok(dir) = fs::canonicalize("/dev/shm") else { return false };
+    dir.is_dir()
+        && !dir.starts_with(&repo.root)
+        && !dir.starts_with(&repo.git)
+        && access(&dir, Access::WRITE_OK | Access::EXEC_OK).is_ok()
+        && statvfs(&dir).is_ok_and(|s| {
+            !s.f_flag.intersects(StatVfsMountFlags::RDONLY | StatVfsMountFlags::NOEXEC)
+                && s.f_bavail.saturating_mul(s.f_frsize) / (1 << 30) >= jobs as u64
+        })
 }
 
 /// Check before taking down an existing installation, or starting a new daemon.
@@ -357,6 +409,7 @@ pub fn install(repo: &Repo, options: &Options) -> Result<Vec<String>> {
             })?;
             said.push(format!("instructions for agents in {name}"));
         }
+        suggest_checks(repo, shared, &mut said);
     }
 
     if options.t3 {

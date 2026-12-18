@@ -1310,19 +1310,69 @@ fn background_reports_only_to_requester_and_owner_of_failing_line() {
 #[test]
 fn configuration_is_local_and_changes_the_instructions_only_when_enabled() {
     let p = Project::bare(&[("README", "base\n")]);
-    p.cfork(&["init", "--no-codex"]);
-    assert!(p.file("CLAUDE.md").contains("checks on merged"));
+    let tool = if cfg!(feature = "relay") { "cfork-relay" } else { "cfork" };
+    let config = p.file(".git/config");
+    let said = p.cfork(&["init", "--no-codex"]);
+    assert!(said.contains("git config --local cfork.sharedCheck"), "{said}");
+    assert_eq!(p.file(".git/config"), config);
+    let plain = p.file("CLAUDE.md");
+    assert!(plain.contains("checks on merged"));
+    assert!(plain.contains(&format!("{tool} check merged -- <command>")));
+    assert!(plain.contains(&format!("{tool} land <branch>")));
+    assert!(plain.contains("cfork.test") && !plain.contains("--shared"));
     assert!(p.fails(&["check", "--shared"]).contains("cfork.sharedCheck"));
+
     p.git(&["config", "cfork.sharedCheck", "true"]);
+    let config = p.file(".git/config");
+    let said = p.cfork(&["init", "--codex"]);
+    assert!(said.contains("git config --local cfork.sharedOverlap true"), "{said}");
+    assert!(said.contains("git config --local cfork.mergeTrain true"), "{said}");
+    assert_eq!(p.file(".git/config"), config);
+    for file in ["CLAUDE.md", "AGENTS.md"] {
+        let text = p.file(file);
+        assert_eq!(text.matches("clusterfork:start").count(), 1);
+        assert!(text.contains(&format!("{tool} check --mine --quick -- <command>")));
+        assert!(text.contains("check --mine --affected"));
+        assert!(text.contains("Run any tests you add or change"));
+        assert!(text.contains("Lint new or substantially rewritten test files"));
+        assert!(text.contains(&format!("{tool} land --shared <branch> -m")));
+        assert!(text.contains("check --shared --brief"));
+        assert!(
+            text.contains("without committing") && text.contains("no local `cfork.sharedCheck`")
+        );
+        assert!(text.contains("retries") && text.contains("--after"));
+        assert!(text.contains("without a pipe") && text.contains("end your turn"));
+        assert!(!text.contains("check --shared` once") && !text.contains("join-only"));
+        assert!(!text.contains("pnpm"));
+    }
+    p.git(&["config", "--unset", "cfork.sharedCheck"]);
     p.cfork(&["init", "--no-codex"]);
-    assert!(p.file("CLAUDE.md").contains("check --mine --affected"));
-    assert!(p.file("CLAUDE.md").contains("check --shared"));
-    assert!(p.file("CLAUDE.md").contains("check --shared --snapshot"));
-    assert!(p.file("CLAUDE.md").contains("check --shared` once"));
-    assert!(p.file("CLAUDE.md").contains("check --shared --brief"));
-    assert!(p.file("CLAUDE.md").contains("check --shared --join-only --brief"));
+    assert_eq!(p.file("CLAUDE.md"), plain);
+    p.git(&["config", "cfork.sharedCheck", "true"]);
     p.git(&["config", "cfork.checkJobs", "0"]);
     assert!(p.fails(&["check", "--shared"]).contains("positive"));
+}
+
+#[test]
+fn init_suggests_only_unset_and_usable_check_settings() {
+    let p = Project::bare(&[("README", "base\n")]);
+    p.git(&["config", "cfork.sharedCheck", "true"]);
+    // No disk or RAM filesystem has a GiB free for each of these slots.
+    p.git(&["config", "cfork.checkJobs", &usize::MAX.to_string()]);
+    let said = p.cfork(&["init", "--no-codex"]);
+    assert!(!said.contains("cfork.checkTmpdir"), "{said}");
+    p.git(&["config", "cfork.checkJobs", "1"]);
+    let said = p.cfork(&["init", "--no-codex"]);
+    assert!(!said.contains("cfork.sharedOverlap") && !said.contains("cfork.mergeTrain"), "{said}");
+    p.git(&["config", "cfork.checkJobs", "2"]);
+    p.git(&["config", "cfork.sharedOverlap", "false"]);
+    p.git(&["config", "cfork.mergeTrain", "false"]);
+    p.git(&["config", "cfork.checkTmpdir", "/some/path"]);
+    let config = p.file(".git/config");
+    let said = p.cfork(&["init", "--no-codex"]);
+    assert!(!said.contains("cfork.sharedOverlap") && !said.contains("cfork.mergeTrain"), "{said}");
+    assert!(!said.contains("cfork.checkTmpdir"), "{said}");
+    assert_eq!(p.file(".git/config"), config);
 }
 
 #[test]
