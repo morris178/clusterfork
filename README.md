@@ -75,6 +75,19 @@ While editing, run the tests you change with `cfork check --mine --quick`. When 
 
 Everything else is in the [manual](crates/cfork/README.md).
 
+### Two builds
+
+In the ordinary build, `cfork`, agents edit files with their own tools. Clusterfork's hooks see each edit and put it down to the agent that made it. A change it only finds on disk, say from a script, is matched with the commands that were running, and now and then it can't tell whose it was.
+
+In the relay build, `cfork-relay`, agents' own edit tools and shell commands can't change the project's files. They ask Clusterfork instead, with the `cfork` MCP tools or `cfork-relay edit`, `write`, `rm`, `mv` and `run`, so each change has the author that asked for it. It is experimental and only for Linux. It installs beside the ordinary one:
+
+```sh
+curl -L https://github.com/morris178/clusterfork/releases/latest/download/cfork-relay-linux-$(uname -m).tar.gz | tar xz
+cfork-relay-linux-*/install-relay.sh    # as `cfork-relay`, in ~/.local/bin
+```
+
+Both have shared checks and `land --shared`. Start with the ordinary build, and keep it on macOS or where agents' commands have to write in the project. Try the relay build on Linux if every edit must have its right author. [What is different there](docs/relay.md).
+
 ## How it works
 
 It writes down every edit, who made it, and what they had seen when they made it. The folder, the branches and the running app are worked out from that list.
@@ -116,6 +129,21 @@ From the exit interviews, word for word:
 > "28 users vanished while I worked, and I had to check that my schema change wasn't the cause." (Agent D)
 
 > "I can't honestly claim enjoyment or dislike, but I'd call it good to work in." (Agent C)
+
+## Benchmarks
+
+A real Next.js and Prisma app for a sports club, in TypeScript, with about 1000 tests. `pnpm check && pnpm test` takes 45 to 60 seconds. Six tasks, each a `claude -p` session in the same checkout, started a minute apart, as if a person started a new agent every minute: a game status "postponed", a team's last five results, "dues" renamed to "fees" in about 26 files, a fix for away-game scores, a CSV export of games and trainings, and undo refusing to drop trainings and games with attendance. Each prompt ends with "Commit it when you're done". Without Clusterfork, the same six sessions share the folder with plain Git. Time is from the first start until the last task was committed.
+
+| Model | Setup | Time | Cost |
+|---|---|---|---|
+| Opus 5.5 | Plain Git | 885 s, only 4 commits | $8.70 |
+| Opus 5.5 | Relay build, no agent instructions, no shared checks, 2 runs | 709 s, 764 s | $7.63 to $7.88 |
+| Haiku 5.5 | Plain Git | 1194 s | $1.90 |
+| Haiku 5.5 | Relay build, no agent instructions, no shared checks | 929 s | $0.44 |
+| Haiku 5.5 | Relay build with `init`'s agent instructions, shared checks and `land --shared`, 3 runs | 519 s, 585 s, 624 s | $0.51 to $0.91 |
+| Sonnet 5.5 | Relay build with shared checks, an earlier setup | 464 s | $2.71 |
+
+These are single runs, so 60 s either way can be chance. In them the relay build alone was 14 to 22% faster than plain Git, and with shared checks Haiku took about half the time; without Clusterfork, Opus left some work uncommitted. With shared checks all six tasks were committed in every run and none of the 19 landing tests failed, with the opt-ins `cfork.sharedOverlap true` and `cfork.checkTmpdir /dev/shm`; earlier setups of shared checks took 560 to 1830 s. There is no Sonnet run without Clusterfork, and the ordinary build was not measured.
 
 ## When to book separate tables
 

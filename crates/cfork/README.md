@@ -7,13 +7,15 @@ Why it is built this way is in [`docs/spec.md`](../../docs/spec.md).
 ## Getting started
 
 ```sh
-cargo install cfork   # or a ready-made download, see the README in the root
+cargo install cfork   # or a ready-made download, see https://github.com/morris178/clusterfork#install-it-anyway
 
 cd my-project        # a Git repository, with or without commits
 cfork init           # add --t3 if you use T3 Code
 ```
 
 Then start as many Claude Code and Codex sessions in that folder as you like. A Claude Code session that was already running takes part a few seconds later, once it has read the new hooks. A Codex session has to be restarted. Start Codex with [`cfork codex`](#codex), so that it runs them.
+
+The experimental [relay build](../../docs/relay.md), `cfork-relay`, has a release archive of its own for Linux, `cfork-relay-linux-<arch>.tar.gz`. Unpack it and run the `install-relay.sh` in it.
 
 ```sh
 cfork status                               # who is doing what
@@ -136,7 +138,7 @@ If only the follow-up is still running, a new caller with edits missing from tha
 
 **Temporary test files.** Some suites create a temporary database per test file. If disk writes are expensive, set `git config --local cfork.checkTmpdir /dev/shm` on a Linux machine with enough free shared memory. You can also choose another existing, writable absolute directory outside the project. Each `cfork check` command that runs a test gets a private subdirectory as `TMPDIR`. Each shared validator gets a fresh directory, including `land --shared` and automatic landing retries. Clusterfork removes it when the check exits normally, including on test failure. A killed process may leave files behind.
 
-By default the command inherits its usual temporary directory. On Linux, `init` suggests `/dev/shm` only for a writable directory outside the project on an executable mount with at least 1 GiB free per check slot. That estimate reserves no space. Check the peak usage of concurrent jobs before enabling it. Commands must tolerate fresh temporary directories and the filesystem's size and execution limits. It leaves the build directory, the daemon, explicit landing tests (including `cfork.test`) and `cfork run` alone. Changing the setting invalidates shared results. To restore the original environment, run `git config --local --unset cfork.checkTmpdir`.
+By default the command inherits its usual temporary directory. On Linux, `init` suggests `/dev/shm` only for a writable directory outside the project on an executable mount with at least 1 GiB free per check slot. That estimate reserves no space. Check the peak usage of concurrent jobs before enabling it. Commands must tolerate fresh temporary directories and the filesystem's size and execution limits. It leaves the build directory, the daemon, explicit landing tests (including `cfork.test`) and `cfork-relay run` alone. Changing the setting invalidates shared results. To restore the original environment, run `git config --local --unset cfork.checkTmpdir`.
 
 **After a failure.** Check the exit code directly. In Bash, use `set -o pipefail` if you pipe the output through `tail`. A failed or uncovered shared check marks the branch's pending edits. A quick check cannot clear this. A later successful shared check clears the mark for that branch.
 

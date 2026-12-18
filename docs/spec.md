@@ -232,7 +232,10 @@ Notes arrive with the agent's next tool call **[P]**. A file system cannot deliv
 > - If you change something others use, tell them with `cfork tell`.
 > - If you get a clash note, fix it before moving on.
 > - Format only files you changed. A formatter over the whole project rewrites other agents' work.
-> - Before you finish, run the project's checks on merged, which is everybody's work together: `cfork check merged -- <command>`.
+> - Review your changes and feedback from other agents. While editing, use `cfork check --mine --quick -- <command>` for focused checks. Run any tests you add or change before landing. […]
+> - When asked to commit, run `cfork land --shared <branch> -m "…"` in the foreground with a 10-minute tool timeout. It runs the full validator on the proposed commit, including prerequisites, and commits only on success. […]
+
+The last lines depend on the checkout. With a local `cfork.sharedCheck` they say to land with `--shared` and to validate with `cfork check --shared --brief`. Without one, they say to run the project's checks on merged with `cfork check merged -- <command>` and to land with `cfork land`. `crates/cfork/src/init.rs` has the whole text.
 
 ## 10. Human CLI [P]
 
@@ -246,9 +249,10 @@ Notes arrive with the agent's next tool call **[P]**. A file system cannot deliv
 | `cfork yield <clash>` | Withdraw the losing edit **[N]** |
 | `cfork try --hidden` | Start a private attempt **[N]** |
 | `cfork dev <view> [--own <path>] [--build <cmd>] -- <cmd>` | Dev server on a served directory, or a program that is built there, with data of its own **[N]** |
-| `cfork snapshot` | Snapshot now |
+| `cfork check --shared` | Run or join the project's full check (`cfork.sharedCheck`) on merged **[N]** |
+| `cfork snapshot` | Snapshot now. Not built: `cfork dev snap-e12` freezes merged after an event |
 | `cfork give <e12>… --to <branch>` | Hand uncommitted edits to another agent, which lands them **[N]** |
-| `cfork land <branch>` | To Git. `--dry-run` only lists, `--after <agent>` waits for another landing. Stops if unattributed edits would be left out: `--with <file>` takes them along, `--leave` does not. `--with <e12> --ask` asks another agent for an edit of its and lands once it was given. Names files of the person that it leaves out. Refuses work that uses what others have not committed or what is hidden, unless `--lacking`. `--all` takes everybody's work and refuses while others are in the middle of a turn, unless `--unfinished`. `--with-subagents` does the same for one agent and those it started |
+| `cfork land <branch>` | To Git. `--dry-run` only lists, `--after <agent>` waits for another landing. Stops if unattributed edits would be left out: `--with <file>` takes them along, `--leave` does not. `--with <e12> --ask` asks another agent for an edit of its and lands once it was given. Names files of the person that it leaves out. Refuses work that uses what others have not committed or what is hidden, unless `--lacking`. `--all` takes everybody's work and refuses while others are in the middle of a turn, unless `--unfinished`. `--with-subagents` does the same for one agent and those it started. `--shared` tests the proposed commit with `cfork.sharedCheck` |
 
 The human is an author and wins clashes **[P]**.
 

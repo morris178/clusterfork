@@ -4,8 +4,16 @@ In this test build agents ask `cfork-relay` to change the project in their name.
 
 ## Try it
 
+Each release has it for Linux, x86_64 and aarch64:
+
+```sh
+curl -L https://github.com/morris178/clusterfork/releases/latest/download/cfork-relay-linux-$(uname -m).tar.gz | tar xz
+cfork-relay-linux-*/install-relay.sh    # installs it as `cfork-relay`, beside `cfork`
 ```
-scripts/install-relay.sh      # builds it and installs it as `cfork-relay`, beside `cfork`
+
+`scripts/install-relay.sh --from <archive>` installs it from a downloaded archive. To build it from source, run `scripts/install-relay.sh` in a checkout. Then:
+
+```
 cd <a project>
 cfork-relay init
 claude                        # or cfork-relay codex in a trusted folder

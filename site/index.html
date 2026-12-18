@@ -208,6 +208,7 @@
       <pre><code>curl -L https://github.com/morris178/clusterfork/releases/latest/download/cfork-linux-$(uname -m).tar.gz | tar xz
 install -D cfork-linux-*/cfork ~/.local/bin/cfork</code></pre>
       <p>That is for Linux, and needs nothing but Git. To build it yourself, with a recent stable Rust and a C compiler: <code>cargo install cfork</code></p>
+      <p>The experimental relay build, <code>cfork-relay</code>, has a Linux archive of its own, <code>cfork-relay-linux-$(uname -m).tar.gz</code>, with a script that installs it. <a href="https://github.com/morris178/clusterfork/blob/main/docs/relay.md">How it differs</a>.</p>
       <p>On macOS it builds, but some of its tests failed there when the last release was made, so there is no download. On Windows itself it won't build. WSL 2 should do, but nobody has tried that; keep the project in the Linux file system, not under <code>/mnt/c</code>.</p>
       <p>Then, in a Git repository of yours:</p>
       <pre><code>cd my-project
@@ -231,7 +232,7 @@ cfork status   # who is doing what</code></pre>
         <li><strong>Give everyone a part, and tell them who has the others.</strong> Let them say with <code>cfork tell</code> what they are about to do, before they do it. In our rounds that did as much as the tool. We have this from Agent B.</li>
         <li><strong>Run one app for everybody</strong> with <code>cfork dev merged</code>, not in the folder itself. For yourself, <code>cfork dev last-good -- npm run dev</code> leaves out work that fails a quick check.</li>
         <li><strong>Own data for whoever deletes things:</strong> <code>cfork dev merged --own data/app.db -- npm run dev</code>.</li>
-        <li><strong>Land small and often,</strong> so that nobody waits for anybody. With <code>git config cfork.test "npm test"</code>, every landing is tested first, on exactly the files it would commit.</li>
+        <li><strong>Land small and often,</strong> so that nobody waits for anybody. With <code>git config cfork.test "npm test"</code>, every landing is tested first, on exactly the files it would commit. With <code>git config --local cfork.sharedCheck "npm test"</code> and <code>cfork init</code> again, agents share one full check and land with <code>cfork land --shared</code>.</li>
         <li><strong>Formatters only on your own files.</strong> One <code>prettier --write .</code> and everybody has been everywhere.</li>
         <li><strong>Three or four agents</strong> is what we have tried. If you try twelve, tell us how it went, from a safe distance.</li>
       </ol>
