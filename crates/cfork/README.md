@@ -77,8 +77,10 @@ Whole-folder Git commands by agents (`git stash`, `git reset --hard`, `git check
 | `cfork yield <e12>` | Settle a clash by keeping what is in the file |
 | `cfork try --hidden <name>` | Start a private attempt that others don't see |
 | `cfork check [merged\|mine\|<branch>] -- <command>` | Run a command on an exact copy of the folder, which is merged and the default, or of one branch with what it builds on and [what it uses of others' finished work](#is-it-me-or-them). Also `--without <name>`, and `--with <branch or file>` for what [somebody is still working on](#what-your-work-uses). If the command fails, it says whose the lines are that its output names. Without a command it runs `git config cfork.test`. Two checks of the same view take turns, and the second says whom it waits for. What a compiler leaves there is [used again](#kept-builds) by the next check, also of another view. |
+| `cfork check --shared [--brief]` | Run or join the [shared check](#sharing-checks) on merged, without committing. |
 | `cfork dev <view> [--own <path>] [--fresh] [--build '<command>'] -- <command>`, `cfork dev --list` | Run a dev server on a view, or [a program that is built](#programs-that-are-built), if you like with data of its own, or list what runs in this project |
 | `cfork land <branch> -m "…" [--test "…"]` | Commit a branch together with what it builds on. Your index and everybody else's work stay as they are. The test runs on exactly the tree to be committed with its own copy of `node_modules`. Set a default with `git config cfork.test "pnpm build"`. Other landings [queue while it runs](#when-several-agents-land). |
+| `cfork land --shared <branch> -m "…"` | Run `cfork.sharedCheck` on the proposed commit and land only on success. Use the same flag with `--after` or when retrying. |
 | `cfork land <agent> --with-subagents` | One commit of what an agent and its subagents have not committed yet. Refused while some of them are in the middle of a turn, unless `--unfinished` |
 | `cfork land --dry-run` | Only say what the commit would contain: files, lines of others that come along and what of yours builds on them, what it uses and is not committed yet or hidden, what is left out, what stands in the way |
 | `cfork land --lacking` | Commit although the work [uses what others have not committed yet](#when-your-work-uses-theirs) or [what is hidden](#what-is-hidden). Without it, that is refused |
@@ -95,14 +97,19 @@ Whole-folder Git commands by agents (`git stash`, `git reset --hard`, `git check
 
 ### Sharing checks
 
-For several agents on one project, choose a **repeatable, non-interactive** command that validates the whole project. For example, in a pnpm project you could set the local Git options below.
+Choose a **repeatable, non-interactive** command for the whole project. For example, in a pnpm project you could set the local Git options below.
 
 ```sh
-git config cfork.sharedCheck 'pnpm check && pnpm test'
-git config cfork.checkJobs 2
+git config --local cfork.sharedCheck 'pnpm check && pnpm test'
+git config --local cfork.checkJobs 2  # optional, the default with sharedCheck
+cfork init
 ```
 
-With a shared command, the default is two slots. Run `cfork init` again to update the project instructions for agents. The ordinary `cfork check merged -- <command>` still runs exactly the command you give it. Only `--shared` can use someone else's result.
+`init` refreshes the instructions it installed and leaves project-owned blocks alone. It suggests settings for parallel tests and temporary files where applicable. It never sets those options for you. Without a shared command, use `cfork check merged -- <command>` for a full check and `cfork land` to commit. A configured `cfork.test` runs on the proposed commit.
+
+**When committing**, run tests you added or changed and lint new or substantially rewritten tests while editing. Then use `cfork land --shared <branch> -m "…"` in the foreground. This runs the local validator once on the proposed commit and its prerequisites, in place of `cfork.test`. Skip a separate full check on merged. A merged pass can never substitute for this test. If it fails, fix the failure and retry with the same options. Keep `--shared` when adding `--after <branch>`. A queued request keeps its edits and validator. If the configured command changes, request the landing again.
+
+**When checking without committing**, use `cfork check --shared --brief` for the whole folder. Only `check --shared` can join or reuse a merged result. Ordinary `cfork check merged -- <command>` runs exactly the command you give it.
 
 | During development | What happens |
 |---|---|
@@ -110,16 +117,40 @@ With a shared command, the default is two slots. Run `cfork init` again to updat
 | `cfork check --mine --affected -- pnpm test` | Append suggested paths as separate arguments. If in doubt, run the command without extra paths. Use a runner that runs the full suite with no paths. |
 | `cfork check --mine --quick -- pnpm test src/cart.test.ts` | Use a separate copy for a short test, even while the same view has a longer check running. |
 | `cfork check --shared --background` | Request full validation of merged and return immediately. The agent gets the result in a note. |
-| `cfork check --shared` | Wait for full validation, printing the combined output when it finishes and returning the command's exit code. |
+| `cfork check --shared` | Join the running validator or start one. Get the combined output and exit code for the tree that covered your files. |
+| `cfork check --shared --brief` | Print the beginning and end of long logs with a path to the full output. Coverage and exit status stay the same. |
+| `cfork check --shared --join-only` | Join a validator already running on the current merged tree. Never start a run or a follow-up. |
+| `cfork check --shared --current` | Require the current merged tree, HEAD and a matching environment. |
+| `cfork check --shared --snapshot` | Print a shorter log. An older pass must cover the entire `--mine` view. An older failure triggers a follow-up. |
 | `cfork check --shared --fresh` | Ignore a previously completed pass. Can still join a check in progress. |
 
-**What gets tested.** The suggestions follow JS and TS imports and re-exports back to test files in the exact requested view, relative to HEAD. Changed tests count too. Changes to a schema, configuration or test setup, removed files, unresolved test imports and changes with no known tests call for the full suite. Import analysis can miss dependencies such as files opened by name. Use focused tests for feedback and shared validation before finishing.
+**What gets tested.** The suggestions follow JS and TS imports and re-exports back to test files in the exact requested view, relative to HEAD. Changed tests count too. Changes to a schema, configuration or test setup, removed files, unresolved test imports and changes with no known tests can prevent a safe selection. If there are no suggestions, pick a focused test while editing and leave the full suite for shared validation. With an explicit runner, the fallback still runs the entire command. Import analysis can miss dependencies such as files opened by name. Use focused tests for feedback and validate the proposed commit before landing.
 
-**Which result counts.** Callers for the same validator take turns in one build directory. Each asks for the latest merged tree when it gets there. If merged changed during a run, the worker discards the result and runs again on the latest tree, collecting intervening edits into one run. After three superseded attempts it stops with no current result. Each attempt uses the `cfork.landTimeout` limit. A check doesn't reserve a commit. A tested landing always runs its own test on the tree being committed.
+**Which result counts.** A shared check runs the configured command once on a copy of merged. Everyone who joins while it runs gets to use that result. Each caller compares its own uncommitted files with the tested Git tree, including whole files, modes and both sides of moves. If they match, the caller receives the actual pass or failure, even when HEAD or somebody else's files have changed. A pass also covers independent changes in the same text file if the log shows that all of the caller's edits were already present and still apply. Later edits must not build on them, and both Git blobs must match the log. This is feedback on the caller's edits. It cannot certify interactions with new code. The message names the tree tested. Other files, including dependencies, may have changed since then.
 
-A simultaneous caller can receive the same pass or failure. A pass stays available for 30 seconds. Sharing checks the Git tree, HEAD, validator command, build of Clusterfork, environment apart from session identifiers and shell bookkeeping, and install and environment file timestamps. The validator must not depend on the caller, a mutable database, network state or other inputs outside those checks. Avoid secrets in the output. The last combined log is kept under `.checks` in the project cache. `cfork clean` removes it and the result when idle.
+Only callers whose work the first run missed need to wait for a follow-up. They share one run on the latest tree. If that still misses their work, they get an error. A caller joining a follow-up normally gets only that result. Each run has the `cfork.landTimeout` limit. A tested landing always runs its own test on the exact tree it would commit.
 
-**Where the time goes.** `cfork status` shows running checks, waiters and the last shared outcome with its tree. A failure pointing at an agent's line also reaches that agent. `cfork report --json` lists individual attempts in `checks`, including queue, setup and execution milliseconds, tree, command hash, exit code and whether a result was joined, reused or superseded.
+**Overlapping checks.** For validators that can run twice in parallel, set `git config --local cfork.sharedOverlap true`. A new caller whose edits arrived after the running snapshot and are missing from it can start the follow-up in a spare slot. Other callers can still use the first result.
+
+If only the follow-up is still running, a new caller with edits missing from that snapshot can start the next batch in the freed slot. If the slot is busy, those callers queue together. Existing callers keep their original retry limit. At most two shared validators run at once. They use separate directories and logs and both count against `cfork.checkJobs`. Overlap is off by default. Leave it off for checks that compete for a database, port or all available CPU. Enabling it also allows two invocations of the validator to overlap on the [merge train](#experimental-parallel-merge-train).
+
+**Temporary test files.** Some suites create a temporary database per test file. If disk writes are expensive, set `git config --local cfork.checkTmpdir /dev/shm` on a Linux machine with enough free shared memory. You can also choose another existing, writable absolute directory outside the project. Each `cfork check` command that runs a test gets a private subdirectory as `TMPDIR`. Each shared validator gets a fresh directory, including `land --shared` and automatic landing retries. Clusterfork removes it when the check exits normally, including on test failure. A killed process may leave files behind.
+
+By default the command inherits its usual temporary directory. On Linux, `init` suggests `/dev/shm` only for a writable directory outside the project on an executable mount with at least 1 GiB free per check slot. That estimate reserves no space. Check the peak usage of concurrent jobs before enabling it. Commands must tolerate fresh temporary directories and the filesystem's size and execution limits. It leaves the build directory, the daemon, explicit landing tests (including `cfork.test`) and `cfork run` alone. Changing the setting invalidates shared results. To restore the original environment, run `git config --local --unset cfork.checkTmpdir`.
+
+**After a failure.** Check the exit code directly. In Bash, use `set -o pipefail` if you pipe the output through `tail`. A failed or uncovered shared check marks the branch's pending edits. A quick check cannot clear this. A later successful shared check clears the mark for that branch.
+
+If the failure belongs to another agent, tell them and try `cfork check --shared --join-only --brief` once. It looks for a live validator on the current merged tree, so it can pick up a check of their fix. It returns a nonzero exit code immediately if none matches. It never uses a cached pass, starts a command or requests a follow-up. Once joined, the usual coverage and exit rules apply.
+
+If your work still needs a pass, a plain landing runs the shared command on the exact proposed commit and shows a short log. This lets your branch land independently of somebody else's broken work. An explicit `--test`, `cfork.test` or `--no-test` still controls the landing.
+
+**Choosing a scope.** Use `--current` for a result on the current merged tree. A caller without identifiable, visible uncommitted work also needs the current tree. With `--snapshot`, an older result must be a pass and all uncommitted edits in the caller's current `--mine` view must have existed when validation started. This option prints the beginning and end of long logs with a path to the full output.
+
+**Environment and reuse.** A live check uses the worker's environment. Differences between agent shells do not start a separate run. Use `--current` if your environment matters, or run a command separately with `cfork check merged -- <command>`. The validator must be independent of the caller, mutable databases, network state and other inputs outside the project. Changing the validator, Clusterfork build or dependency installation invalidates a result.
+
+After completion, only a pass can be reused, for up to 30 seconds. This requires the same Git tree, HEAD, validator, build, install and environment file timestamps, and environment apart from session identifiers and shell bookkeeping. Avoid secrets in the output. The last combined log is kept under `.checks` in the project cache. `cfork clean` removes it and the result when idle.
+
+**Where the time goes.** `cfork status` shows running checks, callers joining them and the last shared outcome with its tree. A failure pointing at an agent's line also reaches that agent. `cfork report --json` lists individual attempts in `checks`. A `land --shared` test or automatic retry appears with `view: land`, the tested tree and its own queue, setup and execution times. For queued landings, both `status` and `report` show who requested the landing even if their session ended before the test started. A joined check has zero execution time. Its queue time includes waiting for the worker. `historical` flags a result on an older snapshot, `worker_environment` indicates a different execution environment and `follow_up` marks the second run. `overlap` marks checks started alongside another validator. Within a continuous series, `round` starts at zero and increases for each new snapshot. `independent` lists files in which other agents changed separate lines. `uncovered` lists changed paths that failed the caller's file comparison. `cache_miss` and `changed` explain why reuse failed or which inputs moved, without recording environment values.
 
 You can set `cfork.checkJobs` alone to a positive number. Checks and landing tests share these slots. Quick checks and full checks can borrow each other's idle capacity. When a slot opens, the kind without a running check has priority, then the oldest request whose view is free. Commands run directly in a shell, `cfork-relay run` and live servers have their own processes outside this limit. To turn sharing and scheduling off, unset both local options and refresh the agent instructions.
 
@@ -172,6 +203,12 @@ To read along, cfork gives the command a terminal and a session of its own. You 
 - **The other way round isn't looked at.** If you change a function and its callers are committed, or are others' work that was left out, only the command tells.
 
 ### When your work uses theirs
+
+When your edit builds directly on another agent's lines, `cfork land --dry-run` shows which lines will come along. If their landing is already waiting for yours, review the plan and land in the current order with your usual test. Adding `--after` in the reverse direction would create a cycle. Other dependencies can still block the landing.
+
+Sometimes one edit changes two places. You build on one of them, and the other agent settles a clash at the other place in a later edit. If they have already queued `land --after` your branch, cfork can keep your winning lines in your commit and leave the resolution in theirs. It checks that their queued edits settle those same lines against your version, and checks again after your test. An open clash still blocks a landing that would include the losing edit.
+
+If a clash appears only in the proposed commit, there is nothing to yield in the shared folder. Check `cfork log <file>` for the missing edits and review the plan with `cfork land --dry-run --with e12` using the relevant edit number.
 
 If you call a `total` that another agent added and has not committed, a commit of your work alone would be broken. So `cfork land` refuses it, before it runs a test:
 
@@ -439,11 +476,13 @@ A landing with a test reserves the next Clusterfork commit. You can keep editing
 
 ### Experimental parallel merge train
 
-With `git config cfork.mergeTrain true`, two landing tests can run at once. The first tests its own commit. The next ready branch tests both sets of edits together in a separate build directory. `cfork status` shows which branch is testing ahead. When the first lands, a third can start testing while the second is still running.
+With `git config --local cfork.mergeTrain true`, two landing tests can run at once when the job budget allows. The first tests its own commit. The next ready branch tests both sets of edits together in a separate build directory. `cfork status` shows which branch is testing ahead. When the first lands, a third can start testing while the second is still running.
 
-Only the branch at the front can commit. Clusterfork plans the landing again when its turn comes. It uses the early pass or failure only if **both the parent commit and the Git tree match**. If the first test fails, for example, the second branch tests again without the first branch's changes. Requests waiting for a handover or another branch, `--all`, and untested landings don't start early.
+Only the branch at the front can commit. Clusterfork plans the landing again when its turn comes. It uses the early pass or failure only if **both the parent commit and the Git tree match**. If the first test fails, for example, the second branch tests again without the first branch's changes. A request with `--after` can start testing if the proposed commit would satisfy its dependency. If that commit fails, the request stays queued for its prerequisite. Requests waiting for a handover, `--all`, and untested landings don't start early.
 
-This is off by default. Try it with tests that can run twice and alongside another copy of themselves. Fixed ports, shared databases and a busy machine can make it slower or cause failures. Each early test has its own `cfork.landTimeout` limit. A discarded prediction leaves the regular test budget intact. Set `git config cfork.mergeTrain false` to return to one test at a time for new landings.
+With `cfork.sharedOverlap true`, two invocations of the shared validator can also overlap on the train. This includes `land --shared` and automatic retries of failed merged checks. Each uses its own build directory and the same job budget as other checks. `cfork report --json` marks early runs of the shared validator with `ahead: true`, including attempts whose predictions were later discarded. Setting `cfork.mergeTrain false` disables the train even for shared validators. Other test commands require `cfork.mergeTrain true`.
+
+Both options are off by default. Use them with tests that can run twice and alongside another copy of themselves. Fixed ports, shared databases and a busy machine can make it slower or cause failures. Each early test has its own `cfork.landTimeout` limit. A discarded prediction leaves the regular test budget intact. Set `git config --local cfork.mergeTrain false` to return to one test at a time for new landings.
 
 ## Good to know
 

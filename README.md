@@ -52,10 +52,26 @@ It works with Claude Code and Codex, also at the same table. Start Codex with `c
 | `cfork why bill.js:5` | Who wrote this line, for which task, and what was there before |
 | `cfork tell all "…"` | Like a standup, but somebody reads it |
 | `cfork hide checkout` | Take one agent's work out of the folder. `unhide` brings it back |
+| `cfork check --mine --quick -- npm test cart.test.js` | Run a focused test on your work and what it needs |
+| `cfork check --shared --brief` | Run or join the project's full check on everybody's work without committing |
 | `cfork dev merged -- npm run dev` | Run the app with everybody's work in it. `cargo run`, `go run .` and `./build/app` do as well |
 | `cfork land checkout -m "…"` | Commit one agent's work, with whatever it builds on. Subagents are agents too: `checkout/helper-2` lands its own, and `--with-subagents` takes them all |
+| `cfork land --shared checkout -m "…"` | Run the full check on exactly what would be committed and land it if it passes |
 | `cfork give e10 --to checkout` | Hand one uncommitted edit to another agent, which commits it now. `cfork land --with e10 --ask` asks for it |
 | `cfork eject` | Ask everybody to leave. All files stay as they are |
+
+### Checking before a commit
+
+Choose a repeatable, non-interactive command that checks the whole project. For a project where `npm test` does that, run these once in your checkout.
+
+```sh
+git config --local cfork.sharedCheck 'npm test'
+cfork init
+```
+
+While editing, run the tests you change with `cfork check --mine --quick`. When ready to commit, go straight to `cfork land --shared`. It includes the work your branch builds on and leaves out unrelated edits in progress. For feedback on how everybody's changes work together, use `cfork check --shared` instead. Without a shared command, `cfork check merged -- npm test` and ordinary `cfork land` still work.
+
+[Sharing checks](crates/cfork/README.md#sharing-checks) defaults to two slots. If your tests can run in parallel, `git config --local cfork.sharedOverlap true` lets the next [landing test](crates/cfork/README.md#experimental-parallel-merge-train) start early. Commits still happen in order. **Queued** means the request was accepted. Clusterfork sends the result when it finishes.
 
 Everything else is in the [manual](crates/cfork/README.md).
 

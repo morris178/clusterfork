@@ -49,13 +49,27 @@ Besides `--bins`, the suites for this build are `relay_confine`, `relay_request`
 
 ## Sharing checks
 
-[Shared validation and focused tests](../crates/cfork/README.md#sharing-checks) work in this build too. With a local `cfork.sharedCheck`, use `cfork-relay check --shared` for full validation and `cfork-relay check --mine --quick -- <command>` for short tests. Tests run in copies and keep the agent's read-only project lock. Use `cfork-relay run` when you intend to bring changes back into the project.
+Choose a repeatable, non-interactive full check. For a project where `pnpm check` and `pnpm test` cover it, run these commands in the checkout.
+
+```sh
+git config --local cfork.sharedCheck 'pnpm check && pnpm test'
+cfork-relay init
+```
+
+- **While editing**, use `cfork-relay check --mine --quick -- <command>` for focused checks. Run any tests you add or change. Lint new or substantially rewritten tests if the project has a linter.
+- **To commit**, go straight to `cfork-relay land --shared <branch> -m "…"`. It tests exactly the proposed commit, including prerequisites, and commits only on success. Unrelated unfinished edits stay out. Keep `--shared` on retries and with `--after`. Skip a separate full check on merged.
+- **To check without committing**, use `cfork-relay check --shared --brief`. It can join a running check on merged and reports the tested tree. `--brief` shortens the output and preserves the exit status. Use `--current` to require the current tree, HEAD and environment.
+- **Without a shared command**, run `cfork-relay check merged -- <command>` and use ordinary `cfork-relay land`. A configured `cfork.test` runs on the proposed commit.
+
+Before a shared check of merged takes its copy, it gives a recently started `cfork-relay run` up to three seconds from the start of that command to publish changes. This helps a short generator finish updating files after a schema change. A longer command can still finish after the snapshot. Quick checks and `--join-only` do not wait for generators.
+
+Tests run in copies with the agent's read-only project lock. Use `cfork-relay run` to bring changes back. The [shared check settings](../crates/cfork/README.md#sharing-checks) also apply here. A configured validator defaults to two slots. `init` can suggest overlap and a temporary directory on Linux without changing local settings.
 
 ## When several agents land
 
 While `cfork-relay land` runs a test, it reserves the next commit. If your command says **queued to land**, you can go on working. It will land the requested edits in its turn and send you the result. Check with `cfork-relay status` or call it off with `cfork-relay land <branch> --cancel`. The [queue and test timeout](../crates/cfork/README.md#when-several-agents-land) work as in the ordinary build.
 
-The [experimental parallel merge train](../crates/cfork/README.md#experimental-parallel-merge-train) also works here. Both tests run in separate copies, with the same read-only lock on the project for agent requests.
+If the shared validator is safe to repeat and run in parallel, `git config --local cfork.sharedOverlap true` lets it start testing the next proposed commit in a spare slot. Other test commands require `cfork.mergeTrain true`. The [experimental parallel merge train](../crates/cfork/README.md#experimental-parallel-merge-train) uses separate copies with the same read-only project lock. It checks the parent commit and tree again before accepting an early result. Set `cfork.mergeTrain false` to disable early landing tests.
 
 ## Limits
 
