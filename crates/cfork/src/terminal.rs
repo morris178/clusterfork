@@ -548,8 +548,10 @@ impl Echo {
 // ---- settings ----
 
 pub fn settings(of: &impl AsRawFd) -> io::Result<libc::termios> {
-    let mut set = MaybeUninit::uninit();
-    // SAFETY: it is filled if the call succeeds.
+    // musl takes it straight from the kernel, whose `c_cc` is shorter: the rest would be whatever
+    // was there before, and the same settings would look different.
+    let mut set = MaybeUninit::zeroed();
+    // SAFETY: all of it may be zero, and the rest is filled if the call succeeds.
     match unsafe { libc::tcgetattr(of.as_raw_fd(), set.as_mut_ptr()) } {
         0 => {
             let mut set = unsafe { set.assume_init() };
