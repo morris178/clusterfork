@@ -672,13 +672,18 @@ fn what_is_written_while_git_works_is_waited_for() {
     });
     assert!(p.cfork(&["check", "--", "cat src/new.py"]).contains("new = 1"));
     git.join().unwrap();
-    // One that stays is waited for only so long.
+    // One that stays is waited for only so long, also while Git reads something for somebody.
+    let mut reader = p.command("git");
+    let reader = reader.args(["cat-file", "--batch"]).stdin(std::process::Stdio::piped());
+    let mut reader = reader.spawn().unwrap();
     std::fs::write(&lock, "").unwrap();
     p.put("src/newer.py", "newer = 1\n");
     let said = p.fails(&["check", "--", "cat src/newer.py"]);
     assert!(said.contains("a Git command has: src/newer.py"), "{said}");
     let said = p.fails(&["land", "--all", "-m", "All"]);
     assert!(said.contains("just being written") && said.contains("src/newer.py"), "{said}");
+    drop(reader.stdin.take());
+    reader.wait().unwrap();
     std::fs::remove_file(&lock).unwrap();
     p.cfork(&["land", "--all", "-m", "All"]);
     assert!(p.git(&["show", "--stat"]).contains("src/newer.py"));

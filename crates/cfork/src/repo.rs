@@ -199,7 +199,9 @@ impl Repo {
 
     /// Whether a Git command is running here that writes files of the project.
     pub fn git_at_work(&self) -> bool {
-        match self.git_commands() {
+        // One that only reads takes no lock, and may run for hours. A lock is somebody else's then.
+        let running = self.git_commands().map(|r| r.into_iter().filter(|c| !only_reads(c)));
+        match running.map(Vec::from_iter) {
             Some(running) if !running.is_empty() => running.iter().any(|c| moves_files(c)),
             // A program with a Git of its own, or no way to tell. A lock that stays was left by
             // a crash. Git has one on the index while it writes files, then on what moves with
@@ -274,6 +276,43 @@ fn first_short(places: impl IntoIterator<Item = PathBuf>, name: &str) -> PathBuf
         }
     }
     last
+}
+
+/// Takes none of the locks that tell of Git at work: index, HEAD and ORIG_HEAD.
+fn only_reads(command: &str) -> bool {
+    const YES: &[&str] = &[
+        "",
+        "annotate",
+        "blame",
+        "cat-file",
+        "check-attr",
+        "check-ignore",
+        "config",
+        "count-objects",
+        "credential",
+        "diff-tree",
+        "for-each-ref",
+        "format-patch",
+        "fsck",
+        "fsmonitor--daemon",
+        "grep",
+        "hash-object",
+        "help",
+        "log",
+        "ls-files",
+        "ls-remote",
+        "ls-tree",
+        "merge-base",
+        "name-rev",
+        "rev-list",
+        "rev-parse",
+        "shortlog",
+        "show",
+        "show-ref",
+        "var",
+        "version",
+    ];
+    YES.contains(&command)
 }
 
 /// Aliases and unknown commands may.
