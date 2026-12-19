@@ -155,6 +155,10 @@ pub fn ask_within(
         if Instant::now() > patience && relay::is_confined(&repo.root) {
             bail!(NOT_FROM_HERE);
         }
+        // Every daemon it could start now is of the new build, and it would send each one away.
+        if replaced() {
+            bail!("cfork was updated while this was running; start it again");
+        }
         // The old one is on its way out; its lock tells when it has gone.
         std::thread::sleep(Duration::from_millis(20));
     }

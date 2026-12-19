@@ -439,7 +439,21 @@ fn a_program_goes_on_when_cfork_is_updated() {
     };
     install();
     let cfork = || p.command(program.to_str().unwrap());
-    let status = || assert!(cfork().arg("status").output().unwrap().status.success());
+    // Several at once, like the hooks of several sessions: whoever comes first sends the old
+    // daemon away, and the others must not be left without an answer.
+    let status = || {
+        let runs: Vec<_> = (0..4)
+            .map(|_| {
+                let mut status = cfork();
+                status.arg("status").stdout(Stdio::null()).stderr(Stdio::piped());
+                status.spawn().unwrap()
+            })
+            .collect();
+        for run in runs {
+            let out = run.wait_with_output().unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        }
+    };
     status();
     let s = Dev::start(cfork(), SMALL);
     s.expect("the program has ended", 1);

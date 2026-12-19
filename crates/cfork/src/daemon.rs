@@ -192,15 +192,32 @@ pub fn run(repo: Repo, create: bool) -> Result<()> {
             }
         });
     }
-    for stream in listener.incoming().flatten() {
-        let core = core.clone();
-        std::thread::spawn(move || {
-            if let Err(e) = serve(&core, stream) {
-                eprintln!("connection: {e:#}");
+    // Accepted only with the list of the unserved in hand, so that one who leaves misses nobody.
+    listener.set_nonblocking(true)?;
+    let _ = LISTENER.set(listener.try_clone()?);
+    let mut id = 0;
+    loop {
+        use std::os::fd::AsRawFd;
+        let fd = listener.as_raw_fd();
+        crate::terminal::poll(&mut [libc::pollfd { fd, events: libc::POLLIN, revents: 0 }], None);
+        let mut waiting = unserved();
+        while let Ok((stream, _)) = listener.accept() {
+            // Some systems pass on the listener's mode.
+            if stream.set_nonblocking(false).is_err() {
+                continue;
             }
-        });
+            id += 1;
+            if let Ok(copy) = stream.try_clone() {
+                waiting.push((id, copy));
+            }
+            let (core, unserved) = (core.clone(), Unserved(id));
+            std::thread::spawn(move || {
+                if let Err(e) = serve(&core, stream, unserved) {
+                    eprintln!("connection: {e:#}");
+                }
+            });
+        }
     }
-    Ok(())
 }
 
 /// A landing reports its own result. If its process is killed, somebody else has to.
@@ -247,8 +264,51 @@ fn leave_session() {
         .status();
 }
 
+/// Connections whose request nobody has taken up yet. A daemon that leaves for another build sends
+/// them on to the next one, so that a command started right after an update is not left without an
+/// answer: nothing of theirs has been done.
+static UNSERVED: Mutex<Vec<(usize, UnixStream)>> = Mutex::new(Vec::new());
+static LISTENER: std::sync::OnceLock<UnixListener> = std::sync::OnceLock::new();
+
+fn unserved() -> MutexGuard<'static, Vec<(usize, UnixStream)>> {
+    UNSERVED.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// A connection until its request is taken up, or it has ended.
+struct Unserved(usize);
+
+impl Unserved {
+    fn taken(&self) {
+        unserved().retain(|(id, _)| *id != self.0);
+    }
+}
+
+impl Drop for Unserved {
+    fn drop(&mut self) {
+        self.taken();
+    }
+}
+
+/// Tells everybody who is waiting, or still in the queue of the socket, to ask the next daemon.
+/// The socket is gone by then, so nobody comes after.
+fn turn_away() {
+    let mut line =
+        serde_json::to_vec(&Response { outdated: true, ..Response::default() }).unwrap_or_default();
+    line.push(b'\n');
+    let tell = |stream: &UnixStream| {
+        let _ = stream.set_nonblocking(false);
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(100)));
+        let _ = (&*stream).write_all(&line);
+    };
+    let mut waiting = unserved();
+    waiting.drain(..).for_each(|(_, stream)| tell(&stream));
+    while let Some(Ok((stream, _))) = LISTENER.get().map(UnixListener::accept) {
+        tell(&stream);
+    }
+}
+
 /// True if the daemon should stop.
-fn serve(core: &Shared, stream: UnixStream) -> Result<()> {
+fn serve(core: &Shared, stream: UnixStream, unserved: Unserved) -> Result<()> {
     let begun = Instant::now();
     let mut line = String::new();
     let mut reader = BufReader::new(stream.try_clone()?);
@@ -269,10 +329,18 @@ fn serve(core: &Shared, stream: UnixStream) -> Result<()> {
             return answer(&Response { outdated: true, ..Response::default() });
         }
         let mut core = lock(core);
+        unserved.taken();
         core.sync();
         core.seen.last_look();
         core.save();
-        leave(&core, || answer(&Response { outdated: true, ..Response::default() }));
+        leave(&core, || {
+            turn_away();
+            answer(&Response { outdated: true, ..Response::default() })
+        });
+    }
+    // These answer in a form of their own, and find the next daemon by themselves.
+    if matches!(request.name.as_str(), "dev" | "subscribe") {
+        unserved.taken();
     }
     if request.name == "dev" {
         return crate::dev::serve(core, &request.args, &request.env, stream);
@@ -281,6 +349,7 @@ fn serve(core: &Shared, stream: UnixStream) -> Result<()> {
         return subscribe(core, &request.args, &stream);
     }
     let mut guard = lock(core);
+    unserved.taken();
     guard.last_request = util::now_ms();
     let mut response = if request.name == "hook" {
         Response { data: guard.hook(&request.args, &request.env), ..Response::default() }
