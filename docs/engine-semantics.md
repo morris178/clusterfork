@@ -90,6 +90,7 @@ Hiding Ann gives a b x b c d. Both runs stay intact. While both copies of b show
 names Bob's operation and the provider of the original b (0 for base). This warning is special.
 The operation in `Clash::ops` is still `Applied`. A consumer must read the clash list even
 when every operation applied. Removing the duplicate or unhiding the deletion clears it.
+A line counts only if it was there for Bob: not if just a later identical change keeps it.
 
 **Hide is a switch on a branch or on an edit.** Both switches must allow an edit for it to be in
 merged. Hiding a branch covers edits it writes while hidden. The branch continues to work in its
@@ -108,6 +109,7 @@ clash in `Engine::clashes` and `Engine::status`. Hide and unhide themselves retu
 hidden through a missing dependency and a continuation of an old loser. Keep the original ids for
 attribution. A round trip without a write restores the previous tree and clashes. A write elsewhere
 doesn't reverse an existing contest. Work returning together keeps its internal order.
+A write that is hidden, or builds on a hidden edit, doesn't count as work in between.
 This takes precedence over ordinary role order. Even a human edit written on
 a hidden branch queues behind a conflicting agent edit made during the absence. This holds
 when the agent wrote first during that interval as well.

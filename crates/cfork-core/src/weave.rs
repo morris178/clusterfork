@@ -765,6 +765,14 @@ impl File {
             && !line.cut.iter().any(|&h| r.kept(h) && !self.undone(r, l, h))
     }
 
+    /// Was the line there for the author of `h`, judged by the edits in the view? A later
+    /// identical change keeps the identity after its first author is hidden, but what `h`
+    /// recorded about the line came through an earlier one.
+    pub fn there_for(&self, r: &Resolved, l: LineIx, h: HunkIx) -> bool {
+        let by = &self.lines[l].by;
+        by.is_empty() || by.iter().any(|&p| p < h && r.active[self.hunks[p].edit])
+    }
+
     /// Direct cuts refer to an identity the writer read. For a reused
     /// identity they must also have read the restoration. A shared
     /// insertion needs only one participating provider.

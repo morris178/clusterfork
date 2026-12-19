@@ -17,8 +17,9 @@ pub struct Engine {
     /// Files that ever had a path colliding with another file's.
     pub(crate) contested: BTreeSet<usize>,
     switches: Vec<(Id, BTreeSet<Target>)>,
-    // Only switch states under which someone actually wrote affect return order.
-    periods: Vec<(Id, BTreeSet<Target>)>,
+    // Only switch states under which someone actually wrote affect return order:
+    // the switch, its state and the edits written while it was the last one.
+    periods: Vec<(Id, BTreeSet<Target>, Vec<Id>)>,
     yields: Vec<Id>,
     /// Where each edit is: file, and index in that file's edits.
     edits: HashMap<Id, (usize, usize)>,
@@ -473,10 +474,11 @@ impl Engine {
         match &mut event {
             Event::Edit(e) => {
                 self.index_edit(id, e, shown)?;
-                if let Some((time, state)) = self.switches.last()
-                    && self.periods.last().map_or(!state.is_empty(), |(_, prev)| prev != state)
-                {
-                    self.periods.push((*time, state.clone()));
+                if let Some((time, state)) = self.switches.last() {
+                    match self.periods.last_mut() {
+                        Some((t, _, ids)) if t == time => ids.push(id),
+                        _ => self.periods.push((*time, state.clone(), vec![id])),
+                    }
                 }
             }
             Event::Hide { target, .. } | Event::Unhide { target, .. } => {
@@ -648,27 +650,44 @@ impl Engine {
             }
         }
         if matches!(at.view, View::Merged) && !self.periods.is_empty() {
-            for file in self.files.iter().filter(|file| !file.edits.is_empty()) {
-                let active = file.active(&sel);
+            let active: Vec<Vec<bool>> = self.files.iter().map(|file| file.active(&sel)).collect();
+            // A write that is hidden, or builds on what is, counts as never made. So does the
+            // state it was written under, unless something written then is still in the view.
+            let wrote = |ids: &[Id]| {
+                ids.iter()
+                    .take_while(|&&id| id <= at.pos)
+                    .any(|id| self.edits.get(id).is_some_and(|&(f, e)| active[f][e]))
+            };
+            let mut periods: Vec<(Id, &BTreeSet<Target>)> = Vec::new();
+            for (time, state, ids) in self.periods.iter().take_while(|(t, ..)| *t <= at.pos) {
+                if periods.last().map_or(!state.is_empty(), |(_, prev)| *prev != state)
+                    && wrote(ids)
+                {
+                    periods.push((*time, state));
+                }
+            }
+            let last = last.map(|(time, state)| (*time, state));
+            for (file, active) in self.files.iter().zip(&active) {
+                if file.edits.is_empty() {
+                    continue;
+                }
                 let mut past = Sel::default();
                 let mut away = vec![None; active.len()];
-                for (time, state) in
-                    self.periods.iter().take_while(|(t, _)| *t <= at.pos).chain(last)
-                {
+                for &(time, state) in periods.iter().chain(&last) {
                     if past.hidden == *state {
                         continue;
                     }
                     past.hidden.clone_from(state);
                     // A branch returns behind all competing work done in its
                     // absence, even if it wrote its own change later still.
-                    let then = file.restrict(&past, &active);
+                    let then = file.restrict(&past, active);
                     for (i, e) in file.edits.iter().enumerate().filter(|(i, _)| active[*i]) {
                         if !then[i] {
-                            away[i].get_or_insert(*time);
+                            away[i].get_or_insert(time);
                         } else if let Some(start) = away[i].take()
-                            && e.id < *time
+                            && e.id < time
                         {
-                            sel.returns.entry(e.id).or_default().push(start..*time);
+                            sel.returns.entry(e.id).or_default().push(start..time);
                         }
                     }
                 }
@@ -898,6 +917,7 @@ impl Engine {
                 if r.kept(h) && !op.repeated.is_empty() && file.path_line(&r).is_some() {
                     for &old in &op.repeated {
                         if file.visible(&r, old)
+                            && file.there_for(&r, old, h)
                             && op.insert.iter().any(|&l| {
                                 l != old && file.text(old) == file.text(l) && file.visible(&r, l)
                             })

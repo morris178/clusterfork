@@ -406,6 +406,60 @@ fn compare_hide(s: &mut Session, omit: Id) -> proptest::test_runner::TestCaseRes
     Ok(())
 }
 
+/// Found by `hiding_an_edit_is_as_if_it_had_never_been`. Ann's only write while
+/// she alone was hidden made Bob's branch return before hers. Hiding that write
+/// must also forget the switch state it was written under: then both branches
+/// return together and Bob's stale copy of Ann's change loses to her next one.
+#[test]
+fn a_hidden_write_does_not_separate_two_returns() {
+    use Action::*;
+    use Do::*;
+    use Read::*;
+    let base: Files = vec![("f".into(), vec![]), ("g".into(), b"cr\r".to_vec())];
+    let actions = [
+        Write(0, Fresh, 1, vec![Replace(0, 2)]),
+        HideBranch(1),
+        Write(0, Fresh, 1, vec![Replace(0, 3)]),
+        HideBranch(0),
+        Write(1, Set(0), 1, vec![Replace(0, 2)]),
+        UnhideBranch(1),
+        Write(0, Fresh, 1, vec![Replace(0, 4)]),
+        UnhideBranch(0),
+    ];
+    let mut s = run(base, &actions);
+    compare_hide(&mut s, 7).unwrap();
+}
+
+/// Also found by `hiding_an_edit_is_as_if_it_had_never_been`. Edit 8 puts back
+/// an empty line it had read as cut, an identity first inserted by edit 1. Edit 10
+/// later makes edit 1's change again, so the identity outlives hiding edit 1.
+/// Edit 8 never saw it then, so it warns about the base line alone.
+#[test]
+fn a_put_back_does_not_repeat_a_line_from_after_it() {
+    use Action::*;
+    use Do::*;
+    use Read::*;
+    let base: Files =
+        vec![("f".into(), b"cr\r\nline 10\ncr\r\n\nline 7".to_vec()), ("g".into(), vec![])];
+    let actions = [
+        Write(35, Fresh, 6, vec![Insert(153, 84), Remove(161, 21)]),
+        Write(31, Fresh, 2, vec![Replace(77, 0)]),
+        Write(1, Fresh, 1, vec![Replace(0, 1)]),
+        Write(46, Branch(2), 6, vec![Insert(17, 44)]),
+        HideBranch(7),
+        Write(5, Stale(247), 30, vec![Remove(134, 28)]),
+        Rename(0, Fresh, 0, 32),
+        Write(0, Fresh, 50, vec![Insert(68, 12)]),
+        Write(0, Fresh, 0, vec![Replace(3, 0)]),
+        Write(0, Stale(190), 56, vec![Replace(152, 12)]),
+        Write(0, Fresh, 0, vec![Replace(0, 0)]),
+        Write(0, Fresh, 0, vec![Replace(13, 0)]),
+        Write(0, Fresh, 0, vec![Replace(0, 1)]),
+    ];
+    let mut s = run(base, &actions);
+    compare_hide(&mut s, 1).unwrap();
+}
+
 /// Exhaust every edit in a fixed sample as well as sampling a random
 /// target per proptest case. Include no-op hides and count them separately.
 #[test]
