@@ -15,7 +15,7 @@ relay = []
 [dependencies]
 anyhow = "1"
 blake3 = { version = "1", default-features = false, features = ["std"] }
-cfork-core = { path = "../cfork-core", version = "=0.1.4" }
+cfork-core = { path = "../cfork-core", version = "=0.4.1" }
 clap = { version = "4", features = ["derive"] }
 globset = "0.4"
 ignore = "0.4"
