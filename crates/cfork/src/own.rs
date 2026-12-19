@@ -408,6 +408,14 @@ fn is_sqlite(path: &Path) -> bool {
         && head == *b"SQLite format 3\0"
 }
 
+/// SQLite's own wait tries ever more seldom, in the end ten times a second, so it may miss every
+/// moment between the transactions of a busy writer without a log. This tries every millisecond,
+/// for at least ten seconds.
+fn wait(tries: i32) -> bool {
+    std::thread::sleep(Duration::from_millis(1));
+    tries < 10_000
+}
+
 fn copy_database(from: &Path, to: &Path) -> Result<()> {
     let beside = |end: &str| Path::new(&format!("{}{end}", from.display())).exists();
     let mut head = [0; 20];
@@ -426,7 +434,7 @@ fn copy_database(from: &Path, to: &Path) -> Result<()> {
     }
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let source = Connection::open_with_flags(from, flags)?;
-    source.busy_timeout(Duration::from_secs(5))?;
+    source.busy_handler(Some(wait))?;
     source.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
     // While this reads, nobody writes to the file itself, or with a log all that is written to it
     // stays in the log, too. So both can be cloned one after the other, however big they are.
